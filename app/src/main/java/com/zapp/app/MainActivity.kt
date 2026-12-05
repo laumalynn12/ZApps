@@ -1,9 +1,12 @@
 package com.zapp.app
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
@@ -22,6 +25,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var menuButtonHidden = false
     private var currentSectionId = 0
+
+    private val storagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,6 +68,13 @@ class MainActivity : AppCompatActivity() {
 
         if (savedInstanceState == null) {
             openSection(R.id.nav_dashboard)
+            if (StorageAccess.shouldPromptOnFirstLaunch(this)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    StorageAccess.openAllFilesSettings(this)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }
         } else {
             // A restored fragment is already on screen; just resync the state.
             currentSectionId = when (supportFragmentManager.findFragmentById(R.id.fragment_container)) {

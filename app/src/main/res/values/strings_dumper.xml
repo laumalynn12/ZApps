@@ -12,9 +12,6 @@
     <string name="dumper_reset">RESET</string>
     <string name="dumper_preparing">Preparing %1$s...</string>
     <string name="dumper_select_first">Select the executable and metadata files first.</string>
-    <string name="dumper_need_access_title">All files access needed</string>
-    <string name="dumper_need_access_body">ZApp needs all files access to write dump results to /storage/emulated/0/ZApp. Grant it, then press DUMP again.</string>
-    <string name="dumper_grant">GRANT</string>
     <string name="prompt_manual_title">Manual mode</string>
     <string name="prompt_manual_body">Auto mode could not find the registrations. Enter them manually:</string>
     <string name="prompt_code_registration">CodeRegistration:</string>

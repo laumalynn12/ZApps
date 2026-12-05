@@ -3,8 +3,6 @@ package com.zapp.app.ui.dumper
 import android.app.Dialog
 import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -14,7 +12,6 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
@@ -28,6 +25,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.R
+import com.zapp.app.StorageAccess
 import com.zapp.app.ui.home.RecentActivity
 import com.zapp.app.databinding.DialogDumperConfigBinding
 import com.zapp.app.databinding.DialogPromptHexBinding
@@ -249,32 +247,13 @@ class Il2CppDumperFragment : Fragment(), DumpCallback {
     // Dump output goes to shared storage, which needs all-files access on
     // Android 11+ and the classic write permission before that.
     private fun ensureStorageAccess(): Boolean {
+        if (StorageAccess.hasAccess(requireContext())) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (Environment.isExternalStorageManager()) return true
-            dialogBuilder(requireContext())
-                .setTitle(R.string.dumper_need_access_title)
-                .setMessage(R.string.dumper_need_access_body)
-                .setPositiveButton(R.string.dumper_grant) { _, _ ->
-                    try {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                Uri.parse("package:${requireContext().packageName}")
-                            )
-                        )
-                    } catch (e: Exception) {
-                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                    }
-                }
-                .setNegativeButton(R.string.dumper_cancel, null)
-                .show()
+            StorageAccess.openAllFilesSettings(requireContext())
+            appendLog(1, "Grant all files access, then press DUMP again.")
             return false
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            ContextCompat.checkSelfPermission(
-                requireContext(), Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 42)
             appendLog(1, "Grant the storage permission, then press DUMP again.")
             return false

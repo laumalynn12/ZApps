@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -13,7 +12,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
@@ -35,6 +33,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
 import com.zapp.app.R
+import com.zapp.app.StorageAccess
 import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitConfig
 import com.zapp.app.antisplit.AntiSplitEngine
@@ -695,33 +694,13 @@ class AntiSplitFragment : Fragment() {
     }
 
     private fun ensureStorageAccess(): Boolean {
+        if (StorageAccess.hasAccess(requireContext())) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (Environment.isExternalStorageManager()) return true
-            dialogBuilder(requireContext())
-                .setTitle(R.string.dumper_need_access_title)
-                .setMessage(R.string.dumper_need_access_body)
-                .setPositiveButton(R.string.dumper_grant) { _, _ ->
-                    try {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                Uri.parse("package:${requireContext().packageName}")
-                            )
-                        )
-                    } catch (e: Exception) {
-                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                    }
-                }
-                .setNegativeButton(R.string.dumper_cancel, null)
-                .show()
+            StorageAccess.openAllFilesSettings(requireContext())
+            appendLog(AntiSplitEngine.LEVEL_WARN, "Grant all files access, then press MERGE again.")
             return false
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            ContextCompat.checkSelfPermission(
-                requireContext(),
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 43)
             appendLog(AntiSplitEngine.LEVEL_WARN, "Grant storage permission, then press MERGE again.")
             return false
