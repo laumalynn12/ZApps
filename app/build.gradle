@@ -56,13 +56,45 @@ android {
     kotlinOptions { jvmTarget = '17' }
 }
 
+configurations {
+    arscLibRaw
+}
+
+def strippedArscJar = layout.buildDirectory.file("libs/ARSCLib-android.jar")
+def stripArscStubs = tasks.register("stripArscStubs") {
+    inputs.files(configurations.arscLibRaw)
+    outputs.file(strippedArscJar)
+    doLast {
+        def out = strippedArscJar.get().asFile
+        out.parentFile.mkdirs()
+        def inJar = configurations.arscLibRaw.singleFile
+        new java.util.zip.ZipInputStream(new FileInputStream(inJar)).withCloseable { zin ->
+            new java.util.zip.ZipOutputStream(new FileOutputStream(out)).withCloseable { zout ->
+                def entry
+                while ((entry = zin.nextEntry) != null) {
+                    if (!entry.isDirectory() &&
+                        !entry.name.startsWith("android/") &&
+                        !entry.name.startsWith("org/xmlpull/")) {
+                        zout.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+                        zin.transferTo(zout)
+                        zout.closeEntry()
+                    }
+                }
+            }
+        }
+    }
+}
+
 dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'androidx.fragment:fragment-ktx:1.8.3'
-    implementation 'io.github.reandroid:ARSCLib:1.4.0'
+    arscLibRaw 'io.github.reandroid:ARSCLib:1.4.0'
+    implementation files(strippedArscJar) {
+        builtBy stripArscStubs
+    }
     implementation 'com.android.tools.build:apksig:8.6.1'
     testImplementation 'junit:junit:4.13.2'
 }
