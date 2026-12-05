@@ -92,7 +92,6 @@ class DexOnCreateInjectorTest {
             null,
             null,
             null,
-            null,
             listOf(method)
         )
         return buildDex(cls)
@@ -220,7 +219,6 @@ class DexOnCreateInjectorTest {
             null,
             null,
             listOf(field),
-            null,
             listOf(method)
         )
         val result = DexOnCreateInjector.injectIntoDexBytes(
@@ -246,7 +244,6 @@ class DexOnCreateInjectorTest {
             "Lcom/example/MyApp;",
             AccessFlags.PUBLIC.value,
             "Landroid/app/Application;",
-            null,
             null,
             null,
             null,

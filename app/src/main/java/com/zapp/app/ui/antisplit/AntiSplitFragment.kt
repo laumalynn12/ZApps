@@ -299,8 +299,8 @@ class AntiSplitFragment : Fragment() {
                 if (dialogBinding.cbSignApk.isChecked) View.VISIBLE else View.GONE
             dialogBinding.tvNativeLibsMode.text = when (nativeMode) {
                 AntiSplitConfig.NativeLibsMode.ORIGINAL -> getString(R.string.antisplit_native_original)
-                AntiSplitConfig.NativeLibsMode.UNCOMPRESSED -> getString(R.string.antisplit_native_uncompressed)
-                AntiSplitConfig.NativeLibsMode.COMPRESSED -> getString(R.string.antisplit_native_compressed)
+                AntiSplitConfig.NativeLibsMode.UNCOMPRESSED -> getString(R.string.antisplit_native_false)
+                AntiSplitConfig.NativeLibsMode.COMPRESSED -> getString(R.string.antisplit_native_true)
             }
         }
 

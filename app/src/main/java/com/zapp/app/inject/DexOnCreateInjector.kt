@@ -540,7 +540,8 @@ object DexOnCreateInjector {
             targetClass.interfaces,
             targetClass.sourceFile,
             targetClass.annotations,
-            targetClass.fields,
+            targetClass.staticFields,
+            targetClass.instanceFields,
             targetClass.directMethods,
             newVirtuals
         )
@@ -560,7 +561,8 @@ object DexOnCreateInjector {
             targetClass.interfaces,
             targetClass.sourceFile,
             targetClass.annotations,
-            targetClass.fields,
+            targetClass.staticFields,
+            targetClass.instanceFields,
             targetClass.directMethods,
             newVirtuals
         )
