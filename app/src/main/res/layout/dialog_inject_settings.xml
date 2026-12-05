@@ -75,22 +75,42 @@
                     android:textSize="14sp" />
             </RadioGroup>
 
-            <EditText
-                android:id="@+id/etCustomClass"
+            <LinearLayout
+                android:id="@+id/layoutCustomClass"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:background="@drawable/bg_input"
-                android:hint="@string/inject_custom_class_hint"
-                android:importantForAutofill="no"
-                android:inputType="text"
-                android:maxLines="1"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_offset"
-                android:textSize="13sp"
-                android:visibility="gone" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <EditText
+                    android:id="@+id/etCustomClass"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_input"
+                    android:hint="@string/inject_custom_class_hint"
+                    android:importantForAutofill="no"
+                    android:inputType="text"
+                    android:maxLines="1"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_offset"
+                    android:textSize="13sp" />
+
+                <ImageButton
+                    android:id="@+id/btnScanApkClasses"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_input"
+                    android:contentDescription="@string/inject_scan_apk"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_search"
+                    app:tint="@color/teal" />
+            </LinearLayout>
 
             <View
                 android:layout_width="match_parent"

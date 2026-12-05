@@ -20,4 +20,10 @@
     <string name="inject_timing_before">Before super.onCreate</string>
 
     <string name="inject_auto_install">Auto-install after inject</string>
+    <string name="inject_scan_apk">Scan classes from APK</string>
+    <string name="inject_picker_title">Target Classes in APK</string>
+    <string name="inject_picker_search">Filter class or type...</string>
+    <string name="inject_picker_scanning">Scanning APK classes...</string>
+    <string name="inject_picker_select_apk_first">Select a Target APK on the main screen first.</string>
+    <string name="inject_picker_empty">No matching classes found.</string>
 </resources>

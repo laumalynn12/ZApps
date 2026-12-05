@@ -3,18 +3,29 @@ package com.zapp.app.ui.inject
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.R
 import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitEngine
 import com.zapp.app.antisplit.KeystoreStore
 import com.zapp.app.antisplit.SplitSelector
+import com.zapp.app.databinding.DialogClassPickerBinding
 import com.zapp.app.databinding.DialogInjectSettingsBinding
 import com.zapp.app.databinding.FragmentInjectLibBinding
+import com.zapp.app.inject.ApkClassScanner
+import com.zapp.app.inject.EntryClassCandidate
 import com.zapp.app.inject.InjectConfig
 import com.zapp.app.inject.InjectEngine
 import com.zapp.app.inject.InjectTiming
@@ -224,7 +235,7 @@ class InjectLibFragment : Fragment() {
                 ?: getString(R.string.antisplit_key_builtin)
             dialogBinding.layoutKeySource.visibility =
                 if (dialogBinding.cbSignApk.isChecked) View.VISIBLE else View.GONE
-            dialogBinding.etCustomClass.visibility =
+            dialogBinding.layoutCustomClass.visibility =
                 if (dialogBinding.rbTargetCustom.isChecked) View.VISIBLE else View.GONE
         }
 
@@ -262,6 +273,11 @@ class InjectLibFragment : Fragment() {
         }
         dialogBinding.btnActiveKeystore.setOnClickListener(openKeystoreManager)
         dialogBinding.btnManageKeystores.setOnClickListener(openKeystoreManager)
+        dialogBinding.btnScanApkClasses.setOnClickListener {
+            showClassPickerDialog { pickedClass ->
+                dialogBinding.etCustomClass.setText(pickedClass)
+            }
+        }
 
         val dialog = ToolUiHelper.customDialog(this, host, dialogBinding.root)
         dialogBinding.btnResetSettings.setOnClickListener {
@@ -286,6 +302,138 @@ class InjectLibFragment : Fragment() {
             dialog.dismiss()
         }
         dialog.show()
+    }
+
+    private fun showClassPickerDialog(onPicked: (String) -> Unit) {
+        val host = activity ?: return
+        val typedApk = binding?.etApkPath?.text?.toString()?.trim().orEmpty()
+        val pickedApkUri = apkUri
+        if (typedApk.isEmpty() && pickedApkUri == null) {
+            Toast.makeText(host, R.string.inject_picker_select_apk_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val pickerBinding = DialogClassPickerBinding.inflate(layoutInflater)
+        val adapter = ClassCandidateAdapter()
+        pickerBinding.lvClasses.adapter = adapter
+        pickerBinding.tvClassPickerStatus.text = getString(R.string.inject_picker_scanning)
+        pickerBinding.progressScan.visibility = View.VISIBLE
+
+        val dialog = ToolUiHelper.customDialog(this, host, pickerBinding.root)
+        val scanCancel = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        var allEntries: List<EntryClassCandidate> = emptyList()
+        var pendingFilter: Runnable? = null
+
+        fun applyFilterNow(query: String) {
+            if (allEntries.isEmpty()) return
+            val source = allEntries
+            worker.execute {
+                val (visible, total) = ApkClassScanner.filterEntries(source, query, maxResults = 250)
+                if (scanCancel.get()) return@execute
+                mainHandler.post {
+                    if (scanCancel.get() || !dialog.isShowing) return@post
+                    adapter.submit(visible)
+                    pickerBinding.tvClassPickerStatus.text = when {
+                        total == 0 -> getString(R.string.inject_picker_empty)
+                        visible.size < total -> "Showing ${visible.size} of $total matches (type to narrow)"
+                        else -> "Found $total target class(es)"
+                    }
+                }
+            }
+        }
+
+        pickerBinding.etSearchClass.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                pendingFilter?.let { mainHandler.removeCallbacks(it) }
+                val q = s?.toString().orEmpty()
+                val task = Runnable { applyFilterNow(q) }
+                pendingFilter = task
+                mainHandler.postDelayed(task, 120L)
+            }
+        })
+
+        pickerBinding.lvClasses.setOnItemClickListener { _, _, position, _ ->
+            val chosen = adapter.getItem(position)
+            onPicked(chosen.className)
+            dialog.dismiss()
+        }
+        pickerBinding.btnCloseClassPicker.setOnClickListener { dialog.dismiss() }
+        dialog.setOnDismissListener {
+            scanCancel.set(true)
+            pendingFilter?.let { mainHandler.removeCallbacks(it) }
+        }
+        dialog.show()
+
+        val appCtx = host.applicationContext
+        worker.execute {
+            try {
+                val result = ApkClassScanner.scanFromUriOrPath(appCtx, typedApk, pickedApkUri, scanCancel)
+                if (scanCancel.get()) return@execute
+                allEntries = result.entries
+                val currentQuery = pickerBinding.etSearchClass.text?.toString().orEmpty()
+                val (visible, total) = ApkClassScanner.filterEntries(allEntries, currentQuery, maxResults = 250)
+                mainHandler.post {
+                    if (scanCancel.get() || !dialog.isShowing) return@post
+                    pickerBinding.progressScan.visibility = View.GONE
+                    adapter.submit(visible)
+                    val pkgLabel = result.packageName?.let { "$it • " } ?: ""
+                    pickerBinding.tvClassPickerStatus.text = when {
+                        total == 0 -> getString(R.string.inject_picker_empty)
+                        visible.size < total -> "${pkgLabel}Showing ${visible.size} of $total (type to filter)"
+                        else -> "${pkgLabel}$total target class(es)"
+                    }
+                }
+            } catch (t: Throwable) {
+                if (scanCancel.get()) return@execute
+                val msg = ToolUiHelper.formatErrorChain(t)
+                mainHandler.post {
+                    if (scanCancel.get() || !dialog.isShowing) return@post
+                    pickerBinding.progressScan.visibility = View.GONE
+                    pickerBinding.tvClassPickerStatus.text = msg
+                }
+            }
+        }
+    }
+
+    private inner class ClassCandidateAdapter : BaseAdapter() {
+        private var items: List<EntryClassCandidate> = emptyList()
+
+        fun submit(list: List<EntryClassCandidate>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): EntryClassCandidate = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val row: View
+            val holder: Pair<TextView, TextView>
+            if (convertView == null) {
+                row = layoutInflater.inflate(R.layout.item_class_candidate, parent, false)
+                holder = row.findViewById<TextView>(R.id.tvClassName) to
+                    row.findViewById<TextView>(R.id.tvClassBadge)
+                row.tag = holder
+            } else {
+                row = convertView
+                @Suppress("UNCHECKED_CAST")
+                holder = row.tag as Pair<TextView, TextView>
+            }
+            val item = items[position]
+            holder.first.text = item.className
+            holder.second.text = item.badge
+            val badgeColor = when (item.rank) {
+                0, 1 -> R.color.pink
+                2, 3 -> R.color.teal
+                else -> R.color.text_secondary
+            }
+            holder.second.setTextColor(ContextCompat.getColor(row.context, badgeColor))
+            return row
+        }
     }
 
     private fun setRunning(value: Boolean) {
