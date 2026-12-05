@@ -74,6 +74,13 @@ object DexOnCreateInjector {
         "V"
     )
 
+    private val CLASS_FOR_NAME_REF = ImmutableMethodReference(
+        "Ljava/lang/Class;",
+        "forName",
+        listOf("Ljava/lang/String;"),
+        "Ljava/lang/Class;"
+    )
+
     fun normalizeClassDescriptor(rawName: String, packageName: String? = null): String {
         val trimmed = rawName.trim()
         require(trimmed.isNotEmpty()) { "Target class name is empty." }
@@ -105,8 +112,21 @@ object DexOnCreateInjector {
     ): DexInjectResult? = injectSpecIntoDexBytes(
         dexBytes = dexBytes,
         targetDescriptor = targetDescriptor,
-        spec = InjectCallSpec.LoadLibrary(libName),
-        timing = timing
+        spec = InjectCallSpec.StringArgStaticCall(libName, LOAD_LIBRARY_REF),
+        timing = timing,
+        createIfMissing = true
+    )
+
+    fun injectClassInitGuard(
+        dexBytes: ByteArray,
+        targetDescriptor: String,
+        classFqcnToInit: String
+    ): DexInjectResult? = injectSpecIntoDexBytes(
+        dexBytes = dexBytes,
+        targetDescriptor = targetDescriptor,
+        spec = InjectCallSpec.StringArgStaticCall(classFqcnToInit, CLASS_FOR_NAME_REF),
+        timing = InjectTiming.AFTER_SUPER,
+        createIfMissing = false
     )
 
     fun injectStaticContextCall(
@@ -127,12 +147,13 @@ object DexOnCreateInjector {
             dexBytes = dexBytes,
             targetDescriptor = targetDescriptor,
             spec = InjectCallSpec.StaticContextCall(ref),
-            timing = timing
+            timing = timing,
+            createIfMissing = true
         )
     }
 
     private sealed interface InjectCallSpec {
-        data class LoadLibrary(val libName: String) : InjectCallSpec
+        data class StringArgStaticCall(val arg: String, val methodRef: MethodReference) : InjectCallSpec
         data class StaticContextCall(val methodRef: MethodReference) : InjectCallSpec
     }
 
@@ -140,7 +161,8 @@ object DexOnCreateInjector {
         dexBytes: ByteArray,
         targetDescriptor: String,
         spec: InjectCallSpec,
-        timing: InjectTiming
+        timing: InjectTiming,
+        createIfMissing: Boolean
     ): DexInjectResult? {
         val dexFile = DexBackedDexFile.fromInputStream(Opcodes.getDefault(), ByteArrayInputStream(dexBytes))
         val targetClass = dexFile.classes.firstOrNull { it.type == targetDescriptor } ?: return null
@@ -151,7 +173,7 @@ object DexOnCreateInjector {
                 ?: throw IllegalStateException("Target onCreate has no code implementation: $targetDescriptor")
 
             val duplicate = when (spec) {
-                is InjectCallSpec.LoadLibrary -> alreadyLoadsLibrary(impl, spec.libName)
+                is InjectCallSpec.StringArgStaticCall -> alreadyCallsStringStatic(impl, spec.arg, spec.methodRef)
                 is InjectCallSpec.StaticContextCall -> alreadyCallsStaticContext(impl, spec.methodRef)
             }
             if (duplicate) {
@@ -185,6 +207,8 @@ object DexOnCreateInjector {
             )
         }
 
+        if (!createIfMissing) return null
+
         val (syntheticMethod, usedReg) = buildSyntheticOnCreate(targetClass, spec, timing)
         val updatedBytes = rewriteDexAddingVirtualMethod(dexFile, targetClass, syntheticMethod)
         return DexInjectResult(
@@ -206,13 +230,17 @@ object DexOnCreateInjector {
         }
     }
 
-    private fun alreadyLoadsLibrary(impl: MethodImplementation, libName: String): Boolean {
+    private fun alreadyCallsStringStatic(
+        impl: MethodImplementation,
+        expectedArg: String,
+        targetRef: MethodReference
+    ): Boolean {
         val insns = impl.instructions.toList()
         for (i in 0 until insns.size - 1) {
             val first = insns[i]
             if (first.opcode == Opcode.CONST_STRING || first.opcode == Opcode.CONST_STRING_JUMBO) {
                 val ref = (first as? ReferenceInstruction)?.reference as? StringReference ?: continue
-                if (ref.string != libName) continue
+                if (ref.string != expectedArg) continue
                 val strReg = (first as OneRegisterInstruction).registerA
                 val next = insns[i + 1]
                 if (next.opcode == Opcode.INVOKE_STATIC) {
@@ -220,9 +248,9 @@ object DexOnCreateInjector {
                     val five = next as FiveRegisterInstruction
                     if (five.registerCount == 1 &&
                         five.registerC == strReg &&
-                        mRef.definingClass == "Ljava/lang/System;" &&
-                        mRef.name == "loadLibrary" &&
-                        mRef.parameterTypes == listOf("Ljava/lang/String;")
+                        mRef.definingClass == targetRef.definingClass &&
+                        mRef.name == targetRef.name &&
+                        mRef.parameterTypes == targetRef.parameterTypes
                     ) {
                         return true
                     }
@@ -259,7 +287,7 @@ object DexOnCreateInjector {
         val paramRegs = MethodUtil.getParameterRegisterCount(method)
 
         return when (spec) {
-            is InjectCallSpec.LoadLibrary -> {
+            is InjectCallSpec.StringArgStaticCall -> {
                 val localCount = (origImpl.registerCount - paramRegs).coerceAtLeast(0)
                 val freeLocal = findDeadLocalRegister(origImpl, insnList, insertIdx, localCount)
 
@@ -282,13 +310,13 @@ object DexOnCreateInjector {
                 val insnLoad = BuilderInstruction21c(
                     Opcode.CONST_STRING,
                     targetReg,
-                    ImmutableStringReference(spec.libName)
+                    ImmutableStringReference(spec.arg)
                 )
                 val insnCall = BuilderInstruction35c(
                     Opcode.INVOKE_STATIC,
                     1,
                     targetReg, 0, 0, 0, 0,
-                    LOAD_LIBRARY_REF
+                    spec.methodRef
                 )
                 mutable.addInstruction(insertIdx, insnCall)
                 mutable.addInstruction(insertIdx, insnLoad)
@@ -549,7 +577,7 @@ object DexOnCreateInjector {
             AccessFlags.PROTECTED.value
         }
 
-        val needsScratch = spec is InjectCallSpec.LoadLibrary
+        val needsScratch = spec is InjectCallSpec.StringArgStaticCall
         val thisReg = if (needsScratch) 1 else 0
         val regCount = (if (isApplication) 1 else 2) + if (needsScratch) 1 else 0
 
@@ -572,9 +600,9 @@ object DexOnCreateInjector {
             BuilderInstruction35c(Opcode.INVOKE_SUPER, 2, thisReg, thisReg + 1, 0, 0, 0, superRef)
         }
         val injectInsns: List<BuilderInstruction> = when (spec) {
-            is InjectCallSpec.LoadLibrary -> listOf(
-                BuilderInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(spec.libName)),
-                BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, LOAD_LIBRARY_REF)
+            is InjectCallSpec.StringArgStaticCall -> listOf(
+                BuilderInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(spec.arg)),
+                BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, spec.methodRef)
             )
             is InjectCallSpec.StaticContextCall -> listOf(
                 BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, thisReg, 0, 0, 0, 0, spec.methodRef)

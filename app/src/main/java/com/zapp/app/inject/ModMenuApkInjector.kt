@@ -160,6 +160,20 @@ object ModMenuApkInjector {
             callback.onLog(LEVEL_INFO, "Copied $copiedAssets asset file(s) from Mod Menu APK.")
         }
 
+        val isNoPermMode = options.modMenuMode == ModMenuLaunchMode.START_WITHOUT_PERMISSION ||
+            chosenEntry.methodName == "StartWithoutPermission"
+
+        val entryFqcn = chosenEntry.classDescriptor.removePrefix("L").removeSuffix(";").replace('/', '.')
+        val serviceDescriptors = if (isNoPermMode) {
+            emptyList()
+        } else {
+            bundle.services.mapNotNull { el ->
+                val raw = el.searchAttributeByResourceId(ATTR_ANDROID_NAME)?.valueAsString
+                    ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                DexOnCreateInjector.normalizeClassDescriptor(resolveFqcn(raw, bundle.modPackageName))
+            }
+        }
+
         val existingDescriptors = collectExistingClassDescriptors(existingDexEntries, cancel)
         var nextDexIdx = highestDexIndex(existingDexEntries.map { it.first }) + 1
         var addedClassCount = 0
@@ -167,8 +181,23 @@ object ModMenuApkInjector {
         for (modDexBytes in bundle.dexFiles) {
             checkCancelled(cancel)
             val filtered = filterModMenuDexClasses(modDexBytes, existingDescriptors) ?: continue
-            val (dexName, newDexBytes, count) = formatDexOutput(nextDexIdx++, filtered)
-            val source = ByteInputSource(newDexBytes, dexName).apply { method = ZipEntry.DEFLATED }
+            val (dexName, rawNewDexBytes, count) = formatDexOutput(nextDexIdx++, filtered)
+            var patchedDexBytes = rawNewDexBytes
+            for (svcDesc in serviceDescriptors) {
+                val guard = DexOnCreateInjector.injectClassInitGuard(
+                    dexBytes = patchedDexBytes,
+                    targetDescriptor = svcDesc,
+                    classFqcnToInit = entryFqcn
+                ) ?: continue
+                patchedDexBytes = guard.modifiedDexBytes
+                if (!guard.alreadyPresent) {
+                    callback.onLog(
+                        LEVEL_INFO,
+                        "Added Class.forName(\"$entryFqcn\") guard to $svcDesc->onCreate."
+                    )
+                }
+            }
+            val source = ByteInputSource(patchedDexBytes, dexName).apply { method = ZipEntry.DEFLATED }
             zipMap.add(source)
             addedClassCount += count
             callback.onLog(LEVEL_INFO, "Added $count Mod Menu class(es) as $dexName.")
@@ -177,8 +206,6 @@ object ModMenuApkInjector {
             callback.onLog(LEVEL_WARN, "All Mod Menu classes already existed in target DEX.")
         }
 
-        val isNoPermMode = options.modMenuMode == ModMenuLaunchMode.START_WITHOUT_PERMISSION ||
-            chosenEntry.methodName == "StartWithoutPermission"
         if (isNoPermMode && options.targetMode == TargetEntryMode.APPLICATION) {
             callback.onLog(
                 LEVEL_WARN,

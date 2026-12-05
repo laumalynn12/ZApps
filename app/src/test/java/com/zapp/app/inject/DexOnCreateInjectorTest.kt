@@ -322,4 +322,58 @@ class DexOnCreateInjectorTest {
         )!!
         assertTrue(repeat.alreadyPresent)
     }
+
+    @Test
+    fun injectClassInitGuard_insertsClassForNameInServiceOnCreate() {
+        val superServiceOnCreate = ImmutableMethodReference(
+            "Landroid/app/Service;",
+            "onCreate",
+            emptyList(),
+            "V"
+        )
+        val impl = emptyImpl(1).apply {
+            addInstruction(BuilderInstruction35c(Opcode.INVOKE_SUPER, 1, 0, 0, 0, 0, 0, superServiceOnCreate))
+            addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
+        }
+        val method = ImmutableMethod(
+            "Lcom/android/support/Launcher;",
+            "onCreate",
+            emptyList(),
+            "V",
+            AccessFlags.PUBLIC.value,
+            null,
+            null,
+            impl
+        )
+        val cls = ImmutableClassDef(
+            "Lcom/android/support/Launcher;",
+            AccessFlags.PUBLIC.value,
+            "Landroid/app/Service;",
+            null,
+            null,
+            null,
+            null,
+            listOf(method)
+        )
+
+        val result = DexOnCreateInjector.injectClassInitGuard(
+            dexBytes = buildDex(cls),
+            targetDescriptor = "Lcom/android/support/Launcher;",
+            classFqcnToInit = "com.android.support.Loader"
+        )!!
+        assertFalse(result.createdOnCreate)
+        assertFalse(result.alreadyPresent)
+
+        val patched = readOnCreate(result.modifiedDexBytes, "Lcom/android/support/Launcher;").implementation!!
+        assertEquals(2, patched.registerCount)
+        val insns = patched.instructions.toList()
+        assertEquals(Opcode.INVOKE_SUPER, insns[0].opcode)
+        assertEquals(Opcode.CONST_STRING, insns[1].opcode)
+        assertEquals("com.android.support.Loader", ((insns[1] as ReferenceInstruction).reference as StringReference).string)
+        assertEquals(Opcode.INVOKE_STATIC, insns[2].opcode)
+        val ref = (insns[2] as ReferenceInstruction).reference as MethodReference
+        assertEquals("Ljava/lang/Class;", ref.definingClass)
+        assertEquals("forName", ref.name)
+        assertEquals(Opcode.RETURN_VOID, insns[3].opcode)
+    }
 }
