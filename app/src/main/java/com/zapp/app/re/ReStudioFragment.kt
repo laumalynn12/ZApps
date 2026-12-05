@@ -3,6 +3,8 @@ package com.zapp.app.re
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,13 +22,14 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
 import com.zapp.app.databinding.FragmentReStudioBinding
 import java.util.concurrent.Executors
 
 /**
  * RE Studio: fast mmap-backed mini radare2 / Ghidra browser & disassembler.
- * Keeps heavy scanning inside native Rust (r2sr in libTools.so) and renders windowed pages.
+ * Uses seamless scroll windowing in native Rust (r2sr in libTools.so) without page controls.
  */
 class ReStudioFragment : Fragment() {
 
@@ -48,8 +51,13 @@ class ReStudioFragment : Fragment() {
     private var functionFilter = 0
     private var symbolFilter = 0
     private var searchQuery = ""
-    private var pageOffset = 0
-    private var lastTotalCount = 0
+
+    // Seamless infinite-scroll state (no manual page 1/2/3 buttons)
+    private var queryGeneration = 0
+    private var loadedCount = 0
+    private var totalCount = 0
+    private var isFetchingMore = false
+    private var hasMoreDisasm = false
 
     // Xref state
     private var xrefTargetVa = 0L
@@ -58,8 +66,6 @@ class ReStudioFragment : Fragment() {
     // Disassembly & full flow state
     private var disasmStartVa = 0L
     private var disasmHighlightVa = 0L
-    private var disasmLastNextVa = 0L
-    private val disasmPageHistory = ArrayDeque<Long>()
     private var currentFlow: FunctionFlowInfo? = null
     private var currentCallers: List<XrefItem> = emptyList()
     private var activeFlowDrawer: FlowKind? = null
@@ -82,7 +88,6 @@ class ReStudioFragment : Fragment() {
     )
 
     private val searchRunnable = Runnable {
-        pageOffset = 0
         refreshActiveTab()
     }
 
@@ -104,10 +109,12 @@ class ReStudioFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        binding.rvContent.layoutManager = LinearLayoutManager(requireContext())
+        val contentLm = LinearLayoutManager(requireContext())
+        binding.rvContent.layoutManager = contentLm
         binding.rvFlowItems.layoutManager = LinearLayoutManager(requireContext())
         binding.rvFlowItems.adapter = flowAdapter
 
+        setupInfiniteScroll(contentLm)
         setupTopControls()
         setupTabs()
         setupSearchAndFilters()
@@ -128,38 +135,26 @@ class ReStudioFragment : Fragment() {
         worker.shutdown()
     }
 
+    private fun setupInfiniteScroll(lm: LinearLayoutManager) {
+        binding.rvContent.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy <= 0 || isFetchingMore) return
+                val totalVisible = lm.itemCount
+                val lastVisible = lm.findLastVisibleItemPosition()
+                if (totalVisible == 0 || lastVisible < totalVisible - SCROLL_PREFETCH_THRESHOLD) return
+
+                if (currentTab == Tab.DISASM) {
+                    if (hasMoreDisasm) loadMoreDisasmChunk()
+                } else if (supportsPagedScroll(currentTab) && loadedCount < totalCount) {
+                    loadMoreListChunk()
+                }
+            }
+        })
+    }
+
     private fun setupTopControls() {
         binding.btnPickLibrary.setOnClickListener {
             pickFileLauncher.launch(arrayOf("*/*"))
-        }
-
-        binding.btnPrevPage.setOnClickListener {
-            if (currentTab == Tab.DISASM) {
-                if (disasmPageHistory.isNotEmpty()) {
-                    disasmStartVa = disasmPageHistory.removeLast()
-                    loadDisasmWindow(disasmStartVa, disasmHighlightVa, inspectFunc = false)
-                } else if (disasmStartVa > 0L) {
-                    val stepBack = if (summary?.bits == 32) 128L * 4L else 128L * 4L
-                    disasmStartVa = (disasmStartVa - stepBack).coerceAtLeast(0L)
-                    loadDisasmWindow(disasmStartVa, disasmHighlightVa, inspectFunc = false)
-                }
-            } else if (pageOffset > 0) {
-                pageOffset = (pageOffset - PAGE_SIZE).coerceAtLeast(0)
-                refreshActiveTab()
-            }
-        }
-
-        binding.btnNextPage.setOnClickListener {
-            if (currentTab == Tab.DISASM) {
-                if (disasmLastNextVa > disasmStartVa) {
-                    disasmPageHistory.addLast(disasmStartVa)
-                    disasmStartVa = disasmLastNextVa
-                    loadDisasmWindow(disasmStartVa, 0L, inspectFunc = false)
-                }
-            } else if (pageOffset + PAGE_SIZE < lastTotalCount) {
-                pageOffset += PAGE_SIZE
-                refreshActiveTab()
-            }
         }
     }
 
@@ -191,7 +186,6 @@ class ReStudioFragment : Fragment() {
         binding.etSearch.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 mainHandler.removeCallbacks(searchRunnable)
-                pageOffset = 0
                 refreshActiveTab()
                 true
             } else false
@@ -206,7 +200,6 @@ class ReStudioFragment : Fragment() {
                 Tab.SYMBOLS -> symbolFilter = idx
                 else -> Unit
             }
-            pageOffset = 0
             updateFilterButtons()
             refreshActiveTab()
         }
@@ -268,7 +261,7 @@ class ReStudioFragment : Fragment() {
                         }
                         is ReLibraryLoader.PickInspection.ApkWithLibs -> {
                             setLoading(false)
-                            showApkSoPickerDialog(uri, result.entries)
+                            showApkSoPickerDialog(uri, result.apkName, result.entries)
                         }
                     }
                 }.onFailure { err ->
@@ -281,44 +274,50 @@ class ReStudioFragment : Fragment() {
 
     private fun showApkSoPickerDialog(
         apkUri: android.net.Uri,
+        apkName: String,
         entries: List<ReLibraryLoader.ApkSoEntry>,
     ) {
         val ctx = context ?: return
-        val labels = entries.map { entry ->
-            if (entry.sizeBytes > 0L) {
-                "${entry.displayLabel}  (${ReTsvParser.formatCompactSize(entry.sizeBytes)})"
-            } else {
-                entry.displayLabel
-            }
-        }.toTypedArray()
+        val options = entries.map { entry ->
+            val sizeBadge = if (entry.sizeBytes > 0L) ReTsvParser.formatCompactSize(entry.sizeBytes) else ""
+            val abi = entry.zipEntryPath.removePrefix("lib/").substringBefore('/', "")
+            val accent = if (abi.contains("64")) R.color.teal else R.color.orange
+            ReDialogOption(
+                title = entry.displayLabel.substringAfterLast('/'),
+                subtitle = entry.zipEntryPath,
+                badge = sizeBadge,
+                accentColorRes = accent,
+            )
+        }
 
-        AlertDialog.Builder(ctx)
-            .setTitle(R.string.re_pick_so_title)
-            .setItems(labels) { _, which ->
-                val chosen = entries[which]
-                setLoading(true)
-                binding.tvLibName.text = chosen.displayLabel
-                binding.tvLibSubtext.text = getString(R.string.re_loading_library)
-                worker.execute {
-                    val extracted = ReLibraryLoader.extractApkEntry(ctx.applicationContext, apkUri, chosen)
-                    mainHandler.post {
-                        if (!isAdded || _binding == null) return@post
-                        extracted.onSuccess { ready ->
-                            openCachedElf(ready.displayName, ready.cachedPath)
-                        }.onFailure { err ->
-                            setLoading(false)
-                            resetLibHeaderOnError(err.message ?: "Error")
-                        }
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel) { _, _ ->
+        showCustomListDialog(
+            title = getString(R.string.re_pick_so_title),
+            subtitle = "$apkName • ${entries.size} libraries",
+            options = options,
+            onCancel = {
                 if (summary == null) {
                     binding.tvLibName.setText(R.string.re_no_library)
                     binding.tvLibSubtext.setText(R.string.re_no_library_sub)
                 }
+            },
+        ) { which ->
+            val chosen = entries[which]
+            setLoading(true)
+            binding.tvLibName.text = chosen.displayLabel
+            binding.tvLibSubtext.text = getString(R.string.re_loading_library)
+            worker.execute {
+                val extracted = ReLibraryLoader.extractApkEntry(ctx.applicationContext, apkUri, chosen)
+                mainHandler.post {
+                    if (!isAdded || _binding == null) return@post
+                    extracted.onSuccess { ready ->
+                        openCachedElf(ready.displayName, ready.cachedPath)
+                    }.onFailure { err ->
+                        setLoading(false)
+                        resetLibHeaderOnError(err.message ?: "Error")
+                    }
+                }
             }
-            .show()
+        }
     }
 
     private fun openCachedElf(displayName: String, cachedPath: String) {
@@ -350,13 +349,15 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun resetSessionViewState() {
-        pageOffset = 0
-        lastTotalCount = 0
+        queryGeneration++
+        loadedCount = 0
+        totalCount = 0
+        isFetchingMore = false
+        hasMoreDisasm = false
         xrefTargetVa = 0L
         xrefTargetLabel = ""
         disasmStartVa = summary?.entryVa ?: 0L
         disasmHighlightVa = disasmStartVa
-        disasmPageHistory.clear()
         currentFlow = null
         currentCallers = emptyList()
         activeFlowDrawer = null
@@ -389,7 +390,6 @@ class ReStudioFragment : Fragment() {
     private fun switchTab(tab: Tab) {
         if (currentTab == tab) return
         currentTab = tab
-        pageOffset = 0
         applyTabChrome()
         refreshActiveTab()
     }
@@ -462,9 +462,15 @@ class ReStudioFragment : Fragment() {
             return
         }
 
+        queryGeneration++
+        val genSnapshot = queryGeneration
+        loadedCount = 0
+        totalCount = 0
+        isFetchingMore = false
+
         if (currentTab == Tab.DISASM) {
             val target = if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L)
-            loadDisasmWindow(target, disasmHighlightVa, inspectFunc = true)
+            loadDisasmInitial(target, disasmHighlightVa, genSnapshot)
             return
         }
 
@@ -472,7 +478,6 @@ class ReStudioFragment : Fragment() {
             binding.tvXrefTarget.setText(R.string.re_xrefs_empty_hint)
             binding.btnJumpXrefTarget.visibility = View.GONE
             listAdapter.submitList(emptyList())
-            binding.rowPagerButtons.visibility = View.GONE
             binding.tvResultStatus.text = ""
             binding.tvEmptyState.setText(R.string.re_xrefs_empty_hint)
             binding.tvEmptyState.visibility = View.VISIBLE
@@ -483,98 +488,18 @@ class ReStudioFragment : Fragment() {
         val qSnapshot = searchQuery
         val fFilter = functionFilter
         val sFilter = symbolFilter
-        val offsetSnapshot = pageOffset
         val xTargetSnapshot = xrefTargetVa
 
         setLoading(true)
         worker.execute {
-            val rows: List<ReRowUi>
-            val total: Int
-
-            when (tabSnapshot) {
-                Tab.SECTIONS -> {
-                    val res = activeSession.querySections()
-                    total = res.totalCount
-                    rows = res.items.map { sec ->
-                        val sizeStr = ReTsvParser.formatCompactSize(sec.sizeBytes)
-                        val isExec = sec.permissions.contains('X')
-                        ReRowUi(
-                            primary = sec.name,
-                            meta = "${sec.permissions} • $sizeStr${if (isExec) " • tap to disasm" else ""}",
-                            rightVa = sec.vaHex,
-                            rightSub = "off ${sec.fileOffsetHex}",
-                            va = sec.va,
-                            tag = if (isExec) TAG_EXEC_SECTION else TAG_DATA_SECTION,
-                        )
-                    }
-                }
-                Tab.STRINGS -> {
-                    val res = activeSession.queryStrings(qSnapshot, offsetSnapshot, PAGE_SIZE)
-                    total = res.totalCount
-                    rows = res.items.map { str ->
-                        ReRowUi(
-                            primary = str.preview,
-                            meta = str.meta,
-                            rightVa = str.vaHex,
-                            rightSub = "off ${str.fileOffsetHex}",
-                            va = str.va,
-                            tag = TAG_STRING,
-                        )
-                    }
-                }
-                Tab.FUNCTIONS -> {
-                    val res = activeSession.queryFunctions(qSnapshot, fFilter, offsetSnapshot, PAGE_SIZE)
-                    total = res.totalCount
-                    rows = res.items.map { fn ->
-                        ReRowUi(
-                            primary = fn.name,
-                            meta = fn.meta,
-                            rightVa = fn.vaHex,
-                            rightSub = "off ${fn.fileOffsetHex}",
-                            va = fn.va,
-                            tag = TAG_FUNCTION,
-                        )
-                    }
-                }
-                Tab.SYMBOLS -> {
-                    val res = activeSession.querySymbols(qSnapshot, sFilter, offsetSnapshot, PAGE_SIZE)
-                    total = res.totalCount
-                    rows = res.items.map { sym ->
-                        ReRowUi(
-                            primary = sym.displayName,
-                            meta = sym.kind,
-                            rightVa = sym.vaHex,
-                            rightSub = if (sym.va != 0L) "off ${sym.fileOffsetHex}" else "undef",
-                            va = sym.va,
-                            tag = if (sym.kind == "Export") TAG_EXPORT_SYMBOL else TAG_IMPORT_SYMBOL,
-                        )
-                    }
-                }
-                Tab.XREFS -> {
-                    val res = activeSession.findXrefsTo(xTargetSnapshot)
-                    total = res.totalCount
-                    rows = res.items.map { xr ->
-                        ReRowUi(
-                            primary = xr.label,
-                            meta = xr.kindAndOp,
-                            rightVa = xr.siteVaHex,
-                            rightSub = "-> ${xr.targetVaHex}",
-                            va = xr.siteVa,
-                            secondaryVa = xr.targetVa,
-                            tag = TAG_XREF,
-                        )
-                    }
-                }
-                Tab.DISASM -> {
-                    total = 0
-                    rows = emptyList()
-                }
-            }
-
+            val (total, rows) = queryTabChunk(
+                activeSession, tabSnapshot, qSnapshot, fFilter, sFilter, xTargetSnapshot, 0
+            )
             mainHandler.post {
-                if (!isAdded || _binding == null || currentTab != tabSnapshot) return@post
+                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
                 setLoading(false)
-                lastTotalCount = total
+                totalCount = total
+                loadedCount = rows.size
                 listAdapter.submitList(rows)
                 binding.rvContent.scrollToPosition(0)
 
@@ -583,7 +508,7 @@ class ReStudioFragment : Fragment() {
                     binding.btnJumpXrefTarget.visibility = View.VISIBLE
                 }
 
-                updatePagerUi(tabSnapshot, offsetSnapshot, rows.size, total)
+                updateStatusLabel(tabSnapshot, total)
                 binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
                 if (rows.isEmpty()) {
                     binding.tvEmptyState.text = if (tabSnapshot == Tab.XREFS) {
@@ -596,26 +521,125 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private fun updatePagerUi(tab: Tab, offset: Int, shownCount: Int, total: Int) {
-        val paged = (tab == Tab.STRINGS || tab == Tab.FUNCTIONS || tab == Tab.SYMBOLS)
-        if (!paged || total <= PAGE_SIZE) {
-            binding.rowPagerButtons.visibility = View.GONE
-            binding.tvResultStatus.text = when (tab) {
-                Tab.SECTIONS -> "$total ELF sections • tap executable section to disassemble"
-                Tab.XREFS -> "$total references (tap any site to jump to disassembly)"
-                else -> "$total items"
+    private fun loadMoreListChunk() {
+        val activeSession = session ?: return
+        val genSnapshot = queryGeneration
+        val tabSnapshot = currentTab
+        val qSnapshot = searchQuery
+        val fFilter = functionFilter
+        val sFilter = symbolFilter
+        val offsetSnapshot = loadedCount
+        isFetchingMore = true
+
+        worker.execute {
+            val (_, moreRows) = queryTabChunk(
+                activeSession, tabSnapshot, qSnapshot, fFilter, sFilter, xrefTargetVa, offsetSnapshot
+            )
+            mainHandler.post {
+                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                isFetchingMore = false
+                if (moreRows.isNotEmpty()) {
+                    loadedCount += moreRows.size
+                    listAdapter.appendList(moreRows)
+                }
             }
-            return
         }
-        val startNum = if (shownCount == 0) 0 else offset + 1
-        val endNum = offset + shownCount
-        val pageIdx = (offset / PAGE_SIZE) + 1
-        val totalPages = ((total + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
-        binding.tvResultStatus.text = "$startNum–$endNum of $total"
-        binding.rowPagerButtons.visibility = View.VISIBLE
-        binding.tvPageNum.text = "$pageIdx/$totalPages"
-        binding.btnPrevPage.alpha = if (offset > 0) 1f else 0.4f
-        binding.btnNextPage.alpha = if (offset + PAGE_SIZE < total) 1f else 0.4f
+    }
+
+    private fun queryTabChunk(
+        activeSession: ReSession,
+        tab: Tab,
+        query: String,
+        fFilter: Int,
+        sFilter: Int,
+        xTarget: Long,
+        offset: Int,
+    ): Pair<Int, List<ReRowUi>> = when (tab) {
+        Tab.SECTIONS -> {
+            val res = activeSession.querySections()
+            val rows = res.items.map { sec ->
+                val sizeStr = ReTsvParser.formatCompactSize(sec.sizeBytes)
+                val isExec = sec.permissions.contains('X')
+                ReRowUi(
+                    primary = sec.name,
+                    meta = "${sec.permissions} • $sizeStr${if (isExec) " • tap to disasm" else ""}",
+                    rightVa = sec.vaHex,
+                    rightSub = "off ${sec.fileOffsetHex}",
+                    va = sec.va,
+                    tag = if (isExec) TAG_EXEC_SECTION else TAG_DATA_SECTION,
+                )
+            }
+            res.totalCount to rows
+        }
+        Tab.STRINGS -> {
+            val res = activeSession.queryStrings(query, offset, LIST_CHUNK_SIZE)
+            val rows = res.items.map { str ->
+                ReRowUi(
+                    primary = str.preview,
+                    meta = str.meta,
+                    rightVa = str.vaHex,
+                    rightSub = "off ${str.fileOffsetHex}",
+                    va = str.va,
+                    tag = TAG_STRING,
+                )
+            }
+            res.totalCount to rows
+        }
+        Tab.FUNCTIONS -> {
+            val res = activeSession.queryFunctions(query, fFilter, offset, LIST_CHUNK_SIZE)
+            val rows = res.items.map { fn ->
+                ReRowUi(
+                    primary = fn.name,
+                    meta = fn.meta,
+                    rightVa = fn.vaHex,
+                    rightSub = "off ${fn.fileOffsetHex}",
+                    va = fn.va,
+                    tag = TAG_FUNCTION,
+                )
+            }
+            res.totalCount to rows
+        }
+        Tab.SYMBOLS -> {
+            val res = activeSession.querySymbols(query, sFilter, offset, LIST_CHUNK_SIZE)
+            val rows = res.items.map { sym ->
+                ReRowUi(
+                    primary = sym.displayName,
+                    meta = sym.kind,
+                    rightVa = sym.vaHex,
+                    rightSub = if (sym.va != 0L) "off ${sym.fileOffsetHex}" else "undef",
+                    va = sym.va,
+                    tag = if (sym.kind == "Export") TAG_EXPORT_SYMBOL else TAG_IMPORT_SYMBOL,
+                )
+            }
+            res.totalCount to rows
+        }
+        Tab.XREFS -> {
+            val res = activeSession.findXrefsTo(xTarget)
+            val rows = res.items.map { xr ->
+                ReRowUi(
+                    primary = xr.label,
+                    meta = xr.kindAndOp,
+                    rightVa = xr.siteVaHex,
+                    rightSub = "-> ${xr.targetVaHex}",
+                    va = xr.siteVa,
+                    secondaryVa = xr.targetVa,
+                    tag = TAG_XREF,
+                )
+            }
+            res.totalCount to rows
+        }
+        Tab.DISASM -> 0 to emptyList()
+    }
+
+    private fun updateStatusLabel(tab: Tab, total: Int) {
+        binding.tvResultStatus.text = when (tab) {
+            Tab.SECTIONS -> "$total sections • tap executable section to disassemble"
+            Tab.STRINGS -> "$total strings • tap to find xrefs"
+            Tab.FUNCTIONS -> "$total functions • tap to follow flow & disasm"
+            Tab.SYMBOLS -> "$total symbols • tap to inspect xrefs or disasm"
+            Tab.XREFS -> "$total references • tap site to open disassembly"
+            Tab.DISASM -> "Tap call / branch / data refs to follow"
+        }
     }
 
     private fun handleListRowClick(row: ReRowUi) {
@@ -670,7 +694,6 @@ class ReStudioFragment : Fragment() {
         xrefTargetVa = targetVa
         xrefTargetLabel = label
         currentTab = Tab.XREFS
-        pageOffset = 0
         applyTabChrome()
         refreshActiveTab()
     }
@@ -686,36 +709,38 @@ class ReStudioFragment : Fragment() {
                 navHistory.add(NavSpot(startVa, highlightVa, label))
                 navIndex = navHistory.lastIndex
             }
-            disasmPageHistory.clear()
         }
         disasmStartVa = startVa
         disasmHighlightVa = highlightVa
         currentTab = Tab.DISASM
         applyTabChrome()
         updateNavButtonsUi()
-        loadDisasmWindow(startVa, highlightVa, inspectFunc = true)
+        queryGeneration++
+        loadDisasmInitial(startVa, highlightVa, queryGeneration)
     }
 
-    private fun loadDisasmWindow(startVa: Long, highlightVa: Long, inspectFunc: Boolean) {
+    private fun loadDisasmInitial(startVa: Long, highlightVa: Long, genSnapshot: Int) {
         val activeSession = session ?: return
         setLoading(true)
+        isFetchingMore = true
         worker.execute {
-            val window = activeSession.disasmWindow(startVa, DISASM_WINDOW_INSNS)
-            val flow = if (inspectFunc) activeSession.inspectFunction(startVa) else currentFlow
-            val callers = if (inspectFunc && flow != null) {
+            val window = activeSession.disasmWindow(startVa, DISASM_CHUNK_INSNS)
+            val flow = activeSession.inspectFunction(startVa)
+            val callers = if (flow != null) {
                 activeSession.findXrefsTo(flow.startVa).items
             } else {
-                currentCallers
+                emptyList()
             }
 
             mainHandler.post {
-                if (!isAdded || _binding == null || currentTab != Tab.DISASM) return@post
+                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
                 setLoading(false)
+                isFetchingMore = false
                 currentFlow = flow
                 currentCallers = callers
 
                 val rows = window.items
-                disasmLastNextVa = rows.lastOrNull()?.let { it.va + 4L } ?: 0L
+                hasMoreDisasm = rows.size >= DISASM_CHUNK_INSNS
                 disasmAdapter.submitWindow(rows, highlightVa)
                 binding.rvContent.scrollToPosition(0)
 
@@ -735,16 +760,34 @@ class ReStudioFragment : Fragment() {
                     populateFlowDrawer(activeFlowDrawer!!)
                 }
 
-                binding.rowPagerButtons.visibility = View.VISIBLE
-                binding.tvPageNum.text = ReTsvParser.formatHex(startVa)
-                binding.tvResultStatus.text = "${rows.size} insns • tap call/branch/data to follow"
-                binding.btnPrevPage.alpha = if (disasmPageHistory.isNotEmpty() || startVa > 0L) 1f else 0.4f
-                binding.btnNextPage.alpha = if (rows.size >= DISASM_WINDOW_INSNS) 1f else 0.4f
+                updateStatusLabel(Tab.DISASM, rows.size)
                 binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
                 if (rows.isEmpty()) {
                     binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
                 }
                 updateNavButtonsUi()
+            }
+        }
+    }
+
+    private fun loadMoreDisasmChunk() {
+        val activeSession = session ?: return
+        val last = disasmAdapter.lastRow() ?: return
+        val insnBytes = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(2, 8).toLong()
+        val nextVa = last.va + insnBytes
+        val genSnapshot = queryGeneration
+        isFetchingMore = true
+
+        worker.execute {
+            val window = activeSession.disasmWindow(nextVa, DISASM_CHUNK_INSNS)
+            mainHandler.post {
+                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                isFetchingMore = false
+                val moreRows = window.items
+                hasMoreDisasm = moreRows.size >= DISASM_CHUNK_INSNS
+                if (moreRows.isNotEmpty()) {
+                    disasmAdapter.appendWindow(moreRows)
+                }
             }
         }
     }
@@ -763,7 +806,7 @@ class ReStudioFragment : Fragment() {
         val flow = currentFlow
         val rows = when (kind) {
             FlowKind.CALLERS -> {
-                binding.tvFlowDrawerTitle.text = "Called By (${currentCallers.size} shown)"
+                binding.tvFlowDrawerTitle.text = "Called By (${currentCallers.size})"
                 currentCallers.map { xr ->
                     ReRowUi(
                         primary = xr.label,
@@ -814,35 +857,80 @@ class ReStudioFragment : Fragment() {
         binding.btnNavForward.alpha = if (navIndex + 1 < navHistory.size) 1f else 0.35f
     }
 
+    private fun showCustomListDialog(
+        title: String,
+        subtitle: String,
+        options: List<ReDialogOption>,
+        onCancel: (() -> Unit)? = null,
+        onSelect: (Int) -> Unit,
+    ) {
+        val ctx = context ?: return
+        val dialogView = LayoutInflater.from(ctx).inflate(R.layout.dialog_re_list, null)
+        val tvTitle = dialogView.findViewById<TextView>(R.id.tvDialogTitle)
+        val tvSub = dialogView.findViewById<TextView>(R.id.tvDialogSubtitle)
+        val rv = dialogView.findViewById<RecyclerView>(R.id.rvDialogOptions)
+        val btnCancel = dialogView.findViewById<TextView>(R.id.btnDialogCancel)
+
+        tvTitle.text = title
+        if (subtitle.isNotBlank()) {
+            tvSub.text = subtitle
+            tvSub.visibility = View.VISIBLE
+        }
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setView(dialogView)
+            .create()
+
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        rv.layoutManager = LinearLayoutManager(ctx)
+        rv.adapter = ReDialogOptionAdapter(options) { index ->
+            dialog.dismiss()
+            onSelect(index)
+        }
+        btnCancel.setOnClickListener {
+            dialog.dismiss()
+            onCancel?.invoke()
+        }
+        dialog.setOnCancelListener { onCancel?.invoke() }
+        dialog.show()
+    }
+
     private fun showGotoDialog() {
         val ctx = context ?: return
-        val input = EditText(ctx).apply {
-            hint = getString(R.string.re_goto_hint)
-            setText(ReTsvParser.formatHex(disasmStartVa))
-            setSelection(text.length)
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(ctx)
-            .setTitle(R.string.re_goto_va)
-            .setView(input)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val raw = input.text.toString().trim()
-                val activeSession = session ?: return@setPositiveButton
+        val view = LayoutInflater.from(ctx).inflate(R.layout.dialog_re_goto, null)
+        val etInput = view.findViewById<EditText>(R.id.etGotoInput)
+        val btnCancel = view.findViewById<TextView>(R.id.btnGotoCancel)
+        val btnJump = view.findViewById<TextView>(R.id.btnGotoJump)
+
+        etInput.setText(ReTsvParser.formatHex(disasmStartVa))
+        etInput.setSelection(etInput.text.length)
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setView(view)
+            .create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val submitAddress = {
+            val raw = etInput.text.toString().trim()
+            val activeSession = session
+            if (activeSession != null) {
                 if (raw.startsWith("file:", ignoreCase = true) || raw.startsWith("+")) {
                     val hexPart = raw.removePrefix("file:").removePrefix("FILE:").removePrefix("+")
                     val off = ReTsvParser.parseHexAddress(hexPart)
                     if (off == null) {
                         Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
-                        return@setPositiveButton
-                    }
-                    worker.execute {
-                        val mappedVa = activeSession.offsetToVa(off)
-                        mainHandler.post {
-                            if (!isAdded) return@post
-                            if (mappedVa == null) {
-                                Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
-                            } else {
-                                navigateToDisasm(mappedVa, mappedVa, ReTsvParser.formatHex(mappedVa), true)
+                    } else {
+                        dialog.dismiss()
+                        worker.execute {
+                            val mappedVa = activeSession.offsetToVa(off)
+                            mainHandler.post {
+                                if (!isAdded) return@post
+                                if (mappedVa == null) {
+                                    Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
+                                } else {
+                                    navigateToDisasm(mappedVa, mappedVa, ReTsvParser.formatHex(mappedVa), true)
+                                }
                             }
                         }
                     }
@@ -851,73 +939,84 @@ class ReStudioFragment : Fragment() {
                     if (va == null) {
                         Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
                     } else {
+                        dialog.dismiss()
                         navigateToDisasm(va, va, ReTsvParser.formatHex(va), true)
                     }
                 }
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        }
+
+        etInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                submitAddress()
+                true
+            } else false
+        }
+        btnJump.setOnClickListener { submitAddress() }
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        dialog.show()
     }
 
     private fun showRowContextActions(row: ReRowUi) {
-        val ctx = context ?: return
-        val actions = arrayOf(
-            "Open in Disassembly",
-            "Find Xrefs To ${row.rightVa}",
-            "Copy Name / Value",
-            "Copy VA (${row.rightVa})",
+        val options = listOf(
+            ReDialogOption("Open in Disassembly", row.rightVa, "ASM", R.color.teal),
+            ReDialogOption("Find Xrefs To", "Cross-references targeting ${row.rightVa}", "XREF", R.color.pink),
+            ReDialogOption("Copy Name / Value", row.primary.take(64), "COPY", R.color.orange),
+            ReDialogOption("Copy VA Address", row.rightVa, "HEX", R.color.violet),
         )
-        AlertDialog.Builder(ctx)
-            .setTitle(row.primary.take(48))
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> if (row.va != 0L) navigateToDisasm(row.va, row.va, row.primary, true)
-                    1 -> {
-                        val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
-                        if (target != 0L) openXrefsForTarget(target, row.primary)
-                    }
-                    2 -> copyToClipboard(row.primary, "value")
-                    3 -> copyToClipboard(row.rightVa, "VA")
+        showCustomListDialog(
+            title = row.primary.take(44),
+            subtitle = "${row.meta} • ${row.rightVa}",
+            options = options,
+        ) { which ->
+            when (which) {
+                0 -> if (row.va != 0L) navigateToDisasm(row.va, row.va, row.primary, true)
+                1 -> {
+                    val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
+                    if (target != 0L) openXrefsForTarget(target, row.primary)
                 }
+                2 -> copyToClipboard(row.primary, "value")
+                3 -> copyToClipboard(row.rightVa, "VA")
             }
-            .show()
+        }
     }
 
     private fun showDisasmContextActions(row: DisasmRow) {
-        val ctx = context ?: return
-        val options = ArrayList<String>()
-        if (row.targetVa != 0L) {
-            options.add("Follow Target (${row.targetVaHex})")
-            options.add("Find Xrefs To Target (${row.targetVaHex})")
-        }
-        options.add("Find Xrefs To This Instruction (${row.vaHex})")
-        options.add("Copy Instruction (${row.mnemonic} ${row.operands})")
-        options.add("Copy VA (${row.vaHex})")
-        options.add("Copy File Offset (${row.fileOffsetHex})")
+        val options = ArrayList<ReDialogOption>()
+        val actions = ArrayList<() -> Unit>()
 
-        AlertDialog.Builder(ctx)
-            .setTitle("${row.vaHex}  ${row.mnemonic}")
-            .setItems(options.toTypedArray()) { _, idx ->
-                val picked = options[idx]
-                when {
-                    picked.startsWith("Follow Target") -> {
-                        val lbl = row.comment.ifBlank { row.targetVaHex }
-                        navigateToDisasm(row.targetVa, row.targetVa, lbl, true)
-                    }
-                    picked.startsWith("Find Xrefs To Target") -> {
-                        openXrefsForTarget(row.targetVa, row.comment.ifBlank { row.targetVaHex })
-                    }
-                    picked.startsWith("Find Xrefs To This") -> {
-                        openXrefsForTarget(row.va, "${row.mnemonic} @ ${row.vaHex}")
-                    }
-                    picked.startsWith("Copy Instruction") -> {
-                        copyToClipboard("${row.mnemonic} ${row.operands}".trim(), "instruction")
-                    }
-                    picked.startsWith("Copy VA") -> copyToClipboard(row.vaHex, "VA")
-                    picked.startsWith("Copy File Offset") -> copyToClipboard(row.fileOffsetHex, "offset")
-                }
+        if (row.targetVa != 0L) {
+            options.add(ReDialogOption("Follow Target", row.comment.ifBlank { row.targetVaHex }, row.targetVaHex, R.color.teal))
+            actions.add {
+                val lbl = row.comment.ifBlank { row.targetVaHex }
+                navigateToDisasm(row.targetVa, row.targetVa, lbl, true)
             }
-            .show()
+            options.add(ReDialogOption("Find Xrefs To Target", row.comment.ifBlank { row.targetVaHex }, "XREF", R.color.pink))
+            actions.add {
+                openXrefsForTarget(row.targetVa, row.comment.ifBlank { row.targetVaHex })
+            }
+        }
+
+        options.add(ReDialogOption("Find Xrefs To This Instruction", row.vaHex, "XREF", R.color.pink))
+        actions.add { openXrefsForTarget(row.va, "${row.mnemonic} @ ${row.vaHex}") }
+
+        val fullInsn = "${row.mnemonic} ${row.operands}".trim()
+        options.add(ReDialogOption("Copy Instruction", fullInsn, "ASM", R.color.orange))
+        actions.add { copyToClipboard(fullInsn, "instruction") }
+
+        options.add(ReDialogOption("Copy VA Address", row.vaHex, "VA", R.color.violet))
+        actions.add { copyToClipboard(row.vaHex, "VA") }
+
+        options.add(ReDialogOption("Copy File Offset", row.fileOffsetHex, "OFF", R.color.text_secondary))
+        actions.add { copyToClipboard(row.fileOffsetHex, "offset") }
+
+        showCustomListDialog(
+            title = "${row.vaHex}  ${row.mnemonic}",
+            subtitle = row.operands + if (row.comment.isNotEmpty()) "  ; ${row.comment}" else "",
+            options = options,
+        ) { idx ->
+            actions[idx]()
+        }
     }
 
     private fun copyToClipboard(text: String, label: String) {
@@ -930,7 +1029,6 @@ class ReStudioFragment : Fragment() {
     private fun renderEmptyState() {
         listAdapter.submitList(emptyList())
         disasmAdapter.submitWindow(emptyList())
-        binding.rowPagerButtons.visibility = View.GONE
         binding.tvResultStatus.text = ""
         binding.tvEmptyState.setText(R.string.re_no_library_sub)
         binding.tvEmptyState.visibility = View.VISIBLE
@@ -940,9 +1038,13 @@ class ReStudioFragment : Fragment() {
         binding.progressLoading.visibility = if (loading) View.VISIBLE else View.GONE
     }
 
+    private fun supportsPagedScroll(tab: Tab): Boolean =
+        tab == Tab.STRINGS || tab == Tab.FUNCTIONS || tab == Tab.SYMBOLS
+
     companion object {
-        private const val PAGE_SIZE = 120
-        private const val DISASM_WINDOW_INSNS = 160
+        private const val LIST_CHUNK_SIZE = 200
+        private const val DISASM_CHUNK_INSNS = 160
+        private const val SCROLL_PREFETCH_THRESHOLD = 30
 
         private const val TAG_EXEC_SECTION = 1
         private const val TAG_DATA_SECTION = 2

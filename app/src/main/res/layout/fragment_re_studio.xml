@@ -19,12 +19,12 @@
         android:orientation="vertical"
         app:layout_constraintGuide_percent="0.95" />
 
-    <!-- Top Library Info Box + Folder Picker -->
+    <!-- Top Library Info Box + Folder Picker (starts below 64dp floating drawer button) -->
     <LinearLayout
         android:id="@+id/panelLibInfo"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="74dp"
         android:background="@drawable/bg_card"
         android:gravity="center_vertical"
         android:orientation="horizontal"
@@ -78,107 +78,130 @@
             app:tint="@color/teal" />
     </LinearLayout>
 
-    <!-- 6 Tabs: Sections, Strings, Functions, Symbols, Xrefs, Disassembly -->
-    <HorizontalScrollView
-        android:id="@+id/tabScroll"
+    <!-- All 6 Tabs fitting screen width without horizontal scrolling -->
+    <LinearLayout
+        android:id="@+id/tabBar"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        android:overScrollMode="never"
-        android:scrollbars="none"
+        android:orientation="horizontal"
         app:layout_constraintEnd_toEndOf="@id/guideOuterRight"
         app:layout_constraintStart_toStartOf="@id/guideOuterLeft"
         app:layout_constraintTop_toBottomOf="@id/panelLibInfo">
 
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabSections"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="8.2"
+            android:background="@drawable/bg_re_tab_active"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_sections"
+            android:textColor="@color/teal"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
 
-            <TextView
-                android:id="@+id/btnTabSections"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_re_tab_active"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_sections"
-                android:textColor="@color/teal"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabStrings"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="7.2"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_strings"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
 
-            <TextView
-                android:id="@+id/btnTabStrings"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_re_tab_inactive"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_strings"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabFunctions"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="9.4"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_functions"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
 
-            <TextView
-                android:id="@+id/btnTabFunctions"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_re_tab_inactive"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_functions"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabSymbols"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="8.2"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_symbols"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
 
-            <TextView
-                android:id="@+id/btnTabSymbols"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_re_tab_inactive"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_symbols"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabXrefs"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="5.8"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_xrefs"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
 
-            <TextView
-                android:id="@+id/btnTabXrefs"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_re_tab_inactive"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_xrefs"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/btnTabDisasm"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
-                android:background="@drawable/bg_re_tab_inactive"
-                android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
-                android:text="@string/re_tab_disasm"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-    </HorizontalScrollView>
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabDisasm"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="11.2"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_disasm"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="7sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
+    </LinearLayout>
 
     <!-- Lower Viewport: exact 5% empty margin left, right, top (below tabs), bottom -->
     <androidx.constraintlayout.widget.ConstraintLayout
@@ -188,7 +211,7 @@
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/tabScroll">
+        app:layout_constraintTop_toBottomOf="@id/tabBar">
 
         <androidx.constraintlayout.widget.Guideline
             android:id="@+id/guideBoxLeft"
@@ -543,67 +566,16 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Result Count & Paging Bar -->
-            <LinearLayout
-                android:id="@+id/rowStatusPage"
+            <!-- Compact Status Strip (no Prev/Next pagination controls) -->
+            <TextView
+                android:id="@+id/tvResultStatus"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="6dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/tvResultStatus"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:singleLine="true"
-                    android:textColor="@color/text_offset"
-                    android:textSize="11sp" />
-
-                <LinearLayout
-                    android:id="@+id/rowPagerButtons"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:visibility="gone">
-
-                    <TextView
-                        android:id="@+id/btnPrevPage"
-                        android:layout_width="wrap_content"
-                        android:layout_height="24dp"
-                        android:background="@drawable/bg_re_tab_inactive"
-                        android:gravity="center"
-                        android:paddingStart="8dp"
-                        android:paddingEnd="8dp"
-                        android:text="@string/re_prev_page"
-                        android:textColor="@color/text_primary"
-                        android:textSize="10.5sp" />
-
-                    <TextView
-                        android:id="@+id/tvPageNum"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:paddingStart="6dp"
-                        android:paddingEnd="6dp"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="10.5sp" />
-
-                    <TextView
-                        android:id="@+id/btnNextPage"
-                        android:layout_width="wrap_content"
-                        android:layout_height="24dp"
-                        android:background="@drawable/bg_re_tab_inactive"
-                        android:gravity="center"
-                        android:paddingStart="8dp"
-                        android:paddingEnd="8dp"
-                        android:text="@string/re_next_page"
-                        android:textColor="@color/text_primary"
-                        android:textSize="10.5sp" />
-                </LinearLayout>
-            </LinearLayout>
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:textColor="@color/text_offset"
+                android:textSize="11sp" />
 
             <ProgressBar
                 android:id="@+id/progressLoading"

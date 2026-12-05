@@ -5,6 +5,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import androidx.annotation.ColorRes
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
@@ -20,16 +21,32 @@ data class ReRowUi(
     val tag: Int = 0,
 )
 
+/** Styled choice item rendered inside Vice Neon list dialogs. */
+data class ReDialogOption(
+    val title: String,
+    val subtitle: String = "",
+    val badge: String = "",
+    @ColorRes val accentColorRes: Int = R.color.teal,
+)
+
 class ReRowListAdapter(
     private val onClick: (ReRowUi) -> Unit,
     private val onLongClick: ((ReRowUi) -> Unit)? = null,
 ) : RecyclerView.Adapter<ReRowListAdapter.Holder>() {
 
-    private var items: List<ReRowUi> = emptyList()
+    private val items = ArrayList<ReRowUi>()
 
     fun submitList(newItems: List<ReRowUi>) {
-        items = newItems
+        items.clear()
+        items.addAll(newItems)
         notifyDataSetChanged()
+    }
+
+    fun appendList(moreItems: List<ReRowUi>) {
+        if (moreItems.isEmpty()) return
+        val start = items.size
+        items.addAll(moreItems)
+        notifyItemRangeInserted(start, moreItems.size)
     }
 
     override fun getItemCount(): Int = items.size
@@ -80,14 +97,24 @@ class ReDisasmAdapter(
     private val onLongClick: (DisasmRow) -> Unit,
 ) : RecyclerView.Adapter<ReDisasmAdapter.Holder>() {
 
-    private var rows: List<DisasmRow> = emptyList()
+    private val rows = ArrayList<DisasmRow>()
     private var highlightVa: Long = 0L
 
     fun submitWindow(newRows: List<DisasmRow>, targetHighlightVa: Long = 0L) {
-        rows = newRows
+        rows.clear()
+        rows.addAll(newRows)
         highlightVa = targetHighlightVa
         notifyDataSetChanged()
     }
+
+    fun appendWindow(moreRows: List<DisasmRow>) {
+        if (moreRows.isEmpty()) return
+        val start = rows.size
+        rows.addAll(moreRows)
+        notifyItemRangeInserted(start, moreRows.size)
+    }
+
+    fun lastRow(): DisasmRow? = rows.lastOrNull()
 
     override fun getItemCount(): Int = rows.size
 
@@ -139,10 +166,10 @@ class ReDisasmAdapter(
                 else -> "JUMP ->"
             }
 
-            if (isHighlighted) {
-                itemView.backgroundTintList = ColorStateList.valueOf(0x2819D3C5)
+            itemView.backgroundTintList = if (isHighlighted) {
+                ColorStateList.valueOf(0x2819D3C5)
             } else {
-                itemView.backgroundTintList = null
+                null
             }
 
             itemView.setOnClickListener { onClick(row) }
@@ -150,6 +177,41 @@ class ReDisasmAdapter(
                 onLongClick(row)
                 true
             }
+        }
+    }
+}
+
+class ReDialogOptionAdapter(
+    private val options: List<ReDialogOption>,
+    private val onPick: (Int) -> Unit,
+) : RecyclerView.Adapter<ReDialogOptionAdapter.Holder>() {
+
+    override fun getItemCount(): Int = options.size
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+        val view = LayoutInflater.from(parent.context)
+            .inflate(R.layout.item_re_dialog_option, parent, false)
+        return Holder(view)
+    }
+
+    override fun onBindViewHolder(holder: Holder, position: Int) {
+        holder.bind(options[position], position, onPick)
+    }
+
+    class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        private val accent: View = view.findViewById(R.id.viewOptionAccent)
+        private val title: TextView = view.findViewById(R.id.tvOptionTitle)
+        private val sub: TextView = view.findViewById(R.id.tvOptionSub)
+        private val badge: TextView = view.findViewById(R.id.tvOptionBadge)
+
+        fun bind(opt: ReDialogOption, pos: Int, onPick: (Int) -> Unit) {
+            accent.setBackgroundColor(ContextCompat.getColor(itemView.context, opt.accentColorRes))
+            title.text = opt.title
+            sub.text = opt.subtitle
+            sub.visibility = if (opt.subtitle.isEmpty()) View.GONE else View.VISIBLE
+            badge.text = opt.badge
+            badge.visibility = if (opt.badge.isEmpty()) View.GONE else View.VISIBLE
+            itemView.setOnClickListener { onPick(pos) }
         }
     }
 }
