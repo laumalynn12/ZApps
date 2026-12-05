@@ -29,9 +29,39 @@
         android:textColor="@color/text_secondary"
         android:textSize="12.5sp" />
 
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/btnPresetDevice"
+            style="@style/DumperDialogButtonAlt"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp"
+            android:text="@string/antisplit_preset_device"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnPresetAll"
+            style="@style/DumperDialogButtonAlt"
+            android:layout_marginStart="8dp"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp"
+            android:text="@string/antisplit_preset_all"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="300dp">
+        android:layout_height="290dp">
 
         <LinearLayout
             android:id="@+id/llSplitItems"
@@ -54,11 +84,6 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:padding="14dp">
-
-        <TextView
-            android:id="@+id/btnInversion"
-            style="@style/DumperDialogButtonAlt"
-            android:text="@string/antisplit_inversion" />
 
         <View
             android:layout_width="0dp"

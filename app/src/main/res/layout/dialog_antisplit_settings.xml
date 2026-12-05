@@ -20,7 +20,7 @@
 
     <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="410dp">
+        android:layout_height="420dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -33,22 +33,155 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/antisplit_sig_file"
-                android:textColor="@color/text_secondary"
-                android:textSize="12.5sp" />
+                android:text="@string/antisplit_section_splits"
+                android:textColor="@color/teal"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
 
-            <LinearLayout
+            <RadioGroup
+                android:id="@+id/rgSplitMode"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
+
+                <RadioButton
+                    android:id="@+id/rbModeDevice"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:minHeight="40dp"
+                    android:text="@string/antisplit_mode_device"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rbModeAll"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:minHeight="40dp"
+                    android:text="@string/antisplit_mode_all"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
+                <RadioButton
+                    android:id="@+id/rbModeAsk"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/accent"
+                    android:minHeight="40dp"
+                    android:text="@string/antisplit_mode_ask"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+            </RadioGroup>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="10dp"
+                android:background="@color/divider" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/antisplit_section_packaging"
+                android:textColor="@color/teal"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/antisplit_native_libs"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/btnNativeLibsMode"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
                 android:layout_marginTop="6dp"
+                android:background="@drawable/bg_input"
                 android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="10dp">
+
+                <TextView
+                    android:id="@+id/tvNativeLibsMode"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13.5sp" />
+
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_arrow_down" />
+            </LinearLayout>
+
+            <CheckBox
+                android:id="@+id/cbCopyObb"
+                style="@style/DumperCheck"
+                android:layout_marginTop="4dp"
+                android:text="@string/antisplit_copy_obb" />
+
+            <CheckBox
+                android:id="@+id/cbCleanMeta"
+                style="@style/DumperCheck"
+                android:text="@string/antisplit_clean_meta" />
+
+            <CheckBox
+                android:id="@+id/cbPromptInstall"
+                style="@style/DumperCheck"
+                android:text="@string/antisplit_prompt_install" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="10dp"
+                android:background="@color/divider" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/antisplit_section_signing"
+                android:textColor="@color/teal"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <CheckBox
+                android:id="@+id/cbSignApk"
+                style="@style/DumperCheck"
+                android:layout_marginTop="4dp"
+                android:text="@string/antisplit_sign_apk" />
+
+            <LinearLayout
+                android:id="@+id/layoutKeySource"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/antisplit_key_source"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
 
                 <LinearLayout
-                    android:id="@+id/btnSigMode"
-                    android:layout_width="0dp"
+                    android:id="@+id/btnKeySource"
+                    android:layout_width="match_parent"
                     android:layout_height="44dp"
-                    android:layout_weight="1"
+                    android:layout_marginTop="6dp"
                     android:background="@drawable/bg_input"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
@@ -56,7 +189,7 @@
                     android:paddingEnd="10dp">
 
                     <TextView
-                        android:id="@+id/tvSigMode"
+                        android:id="@+id/tvKeySource"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
@@ -72,105 +205,54 @@
                         android:src="@drawable/ic_arrow_down" />
                 </LinearLayout>
 
-                <ImageButton
-                    android:id="@+id/btnSigSchemes"
-                    android:layout_width="44dp"
-                    android:layout_height="44dp"
-                    android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_input"
-                    android:contentDescription="@string/antisplit_sig_title"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_settings"
-                    app:tint="@color/teal" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/layoutCustomKeystore"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:orientation="vertical"
-                android:visibility="gone">
-
                 <LinearLayout
+                    android:id="@+id/layoutCustomKeystore"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="horizontal">
+                    android:layout_marginTop="10dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+
+                        <EditText
+                            android:id="@+id/etKeystorePath"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_input"
+                            android:hint="@string/antisplit_keystore_path"
+                            android:importantForAutofill="no"
+                            android:inputType="text"
+                            android:maxLines="1"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:textColor="@color/text_primary"
+                            android:textColorHint="@color/text_offset"
+                            android:textSize="12.5sp" />
+
+                        <ImageButton
+                            android:id="@+id/btnPickKeystore"
+                            android:layout_width="42dp"
+                            android:layout_height="42dp"
+                            android:layout_marginStart="8dp"
+                            android:background="@drawable/bg_input"
+                            android:contentDescription="@string/antisplit_keystore_path"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_folder_open"
+                            app:tint="@color/teal" />
+                    </LinearLayout>
 
                     <EditText
-                        android:id="@+id/etKeystorePath"
-                        android:layout_width="0dp"
+                        android:id="@+id/etKeystorePass"
+                        android:layout_width="match_parent"
                         android:layout_height="42dp"
-                        android:layout_weight="1"
+                        android:layout_marginTop="8dp"
                         android:background="@drawable/bg_input"
-                        android:hint="@string/antisplit_keystore_path"
-                        android:importantForAutofill="no"
-                        android:inputType="text"
-                        android:maxLines="1"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_offset"
-                        android:textSize="12.5sp" />
-
-                    <ImageButton
-                        android:id="@+id/btnPickKeystore"
-                        android:layout_width="42dp"
-                        android:layout_height="42dp"
-                        android:layout_marginStart="8dp"
-                        android:background="@drawable/bg_input"
-                        android:contentDescription="@string/antisplit_keystore_path"
-                        android:padding="10dp"
-                        android:src="@drawable/ic_folder_open"
-                        app:tint="@color/teal" />
-                </LinearLayout>
-
-                <EditText
-                    android:id="@+id/etKeystorePass"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_input"
-                    android:hint="@string/antisplit_keystore_pass"
-                    android:importantForAutofill="no"
-                    android:inputType="textPassword"
-                    android:maxLines="1"
-                    android:paddingStart="10dp"
-                    android:paddingEnd="10dp"
-                    android:textColor="@color/text_primary"
-                    android:textColorHint="@color/text_offset"
-                    android:textSize="12.5sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <EditText
-                        android:id="@+id/etKeyAlias"
-                        android:layout_width="0dp"
-                        android:layout_height="42dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_input"
-                        android:hint="@string/antisplit_key_alias"
-                        android:importantForAutofill="no"
-                        android:inputType="text"
-                        android:maxLines="1"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_offset"
-                        android:textSize="12.5sp" />
-
-                    <EditText
-                        android:id="@+id/etKeyPass"
-                        android:layout_width="0dp"
-                        android:layout_height="42dp"
-                        android:layout_marginStart="8dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_input"
-                        android:hint="@string/antisplit_key_pass"
+                        android:hint="@string/antisplit_keystore_pass"
                         android:importantForAutofill="no"
                         android:inputType="textPassword"
                         android:maxLines="1"
@@ -179,22 +261,48 @@
                         android:textColor="@color/text_primary"
                         android:textColorHint="@color/text_offset"
                         android:textSize="12.5sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <EditText
+                            android:id="@+id/etKeyAlias"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_input"
+                            android:hint="@string/antisplit_key_alias"
+                            android:importantForAutofill="no"
+                            android:inputType="text"
+                            android:maxLines="1"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:textColor="@color/text_primary"
+                            android:textColorHint="@color/text_offset"
+                            android:textSize="12.5sp" />
+
+                        <EditText
+                            android:id="@+id/etKeyPass"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_input"
+                            android:hint="@string/antisplit_key_pass"
+                            android:importantForAutofill="no"
+                            android:inputType="textPassword"
+                            android:maxLines="1"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:textColor="@color/text_primary"
+                            android:textColorHint="@color/text_offset"
+                            android:textSize="12.5sp" />
+                    </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginTop="12dp"
-                android:layout_marginBottom="6dp"
-                android:background="@color/divider" />
-
-            <CheckBox android:id="@+id/cbKeepFolder" style="@style/DumperCheck" android:text="@string/antisplit_keep_folder" />
-            <CheckBox android:id="@+id/cbKeepBroken" style="@style/DumperCheck" android:text="@string/antisplit_keep_broken" />
-            <CheckBox android:id="@+id/cbMergePackages" style="@style/DumperCheck" android:text="@string/antisplit_merge_packages" />
-            <CheckBox android:id="@+id/cbSetDebuggable" style="@style/DumperCheck" android:text="@string/antisplit_set_debuggable" />
-            <CheckBox android:id="@+id/cbNetworkSec" style="@style/DumperCheck" android:text="@string/antisplit_network_sec" />
-            <CheckBox android:id="@+id/cbRemoveProperty" style="@style/DumperCheck" android:text="@string/antisplit_remove_property" />
         </LinearLayout>
     </ScrollView>
 
@@ -211,9 +319,9 @@
         android:padding="14dp">
 
         <TextView
-            android:id="@+id/btnThreads"
+            android:id="@+id/btnResetSettings"
             style="@style/DumperDialogButtonAlt"
-            android:text="@string/antisplit_threads" />
+            android:text="@string/antisplit_reset" />
 
         <View
             android:layout_width="0dp"

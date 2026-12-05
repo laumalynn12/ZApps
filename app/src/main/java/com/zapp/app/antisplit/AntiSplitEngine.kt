@@ -1,15 +1,11 @@
 package com.zapp.app.antisplit
 
 import android.content.Context
+import android.os.Environment
 import com.android.apksig.ApkSigner
 import com.reandroid.apk.APKLogger
 import com.reandroid.apk.ApkBundle
 import com.reandroid.apk.ApkModule
-import com.reandroid.archive.ArchiveFile
-import com.reandroid.archive.ByteInputSource
-import com.reandroid.arsc.chunk.xml.ResXmlDocument
-import com.reandroid.arsc.chunk.xml.ResXmlElement
-import com.reandroid.arsc.value.ValueType
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -17,14 +13,14 @@ import java.io.IOException
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.cert.X509Certificate
-import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
 interface AntiSplitCallback {
     fun onLog(level: Int, message: String)
 }
+
+data class SplitEntryInfo(val name: String, val sizeBytes: Long)
 
 // Merges split APK archives (.apks/.apkm/.xapk) into a standalone APK and signs it.
 object AntiSplitEngine {
@@ -35,18 +31,18 @@ object AntiSplitEngine {
     const val LEVEL_DONE = 3
     const val LEVEL_OUT = 4
 
-    fun listApkEntries(archiveFile: File): List<String> {
-        val entries = ArrayList<String>()
+    fun listApkEntries(archiveFile: File): List<SplitEntryInfo> {
+        val sizes = HashMap<String, Long>()
         ZipFile(archiveFile).use { zip ->
             val enumeration = zip.entries()
             while (enumeration.hasMoreElements()) {
                 val entry = enumeration.nextElement()
                 if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                    entries.add(entry.name)
+                    sizes[entry.name] = entry.size.coerceAtLeast(0L)
                 }
             }
         }
-        return SplitSelector.sortEntries(entries)
+        return SplitSelector.sortEntries(sizes.keys.toList()).map { SplitEntryInfo(it, sizes[it] ?: 0L) }
     }
 
     fun merge(
@@ -64,8 +60,12 @@ object AntiSplitEngine {
 
         try {
             checkCancelled(cancel)
-            callback.onLog(LEVEL_INFO, "Extracting ${selectedEntries.size} split(s) (${options.threads} threads)...")
-            extractSelectedSplits(archiveFile, selectedEntries, extractDir, options, cancel, callback)
+            callback.onLog(
+                LEVEL_INFO,
+                "Source: ${archiveFile.name} (${SplitSelector.formatSize(archiveFile.length())})"
+            )
+            callback.onLog(LEVEL_INFO, "Extracting ${selectedEntries.size} split module(s)...")
+            extractSelectedEntries(archiveFile, selectedEntries, extractDir, options, cancel, callback)
 
             checkCancelled(cancel)
             callback.onLog(LEVEL_INFO, "Loading APK modules...")
@@ -83,21 +83,22 @@ object AntiSplitEngine {
                     }
 
                     override fun logVerbose(msg: String?) {
-                        // Keep console log concise; skip verbose chatter.
+                        // Keep console output concise.
                     }
                 })
                 bundle.loadApkDirectory(extractDir, true)
                 checkCancelled(cancel)
 
+                logPackageSummary(bundle, callback)
                 callback.onLog(LEVEL_INFO, "Merging ${bundle.countModules()} module(s)...")
                 val merged = bundle.mergeModules(false)
                 try {
-                    applyCustomizations(merged, options, callback)
+                    applyPackagingOptions(merged, options, callback)
                     checkCancelled(cancel)
 
                     merged.refreshTable()
                     merged.refreshManifest()
-                    if (!options.keepBrokenResources && merged.hasTableBlock()) {
+                    if (merged.hasTableBlock()) {
                         merged.validateResourcesDir()
                     }
                     checkCancelled(cancel)
@@ -111,13 +112,17 @@ object AntiSplitEngine {
 
             checkCancelled(cancel)
             outputFile.parentFile?.mkdirs()
-            if (options.signatureMode == AntiSplitConfig.SignatureMode.NONE) {
-                callback.onLog(LEVEL_WARN, "Signing skipped (Don't sign).")
+            if (!options.signApk) {
+                callback.onLog(LEVEL_WARN, "Signing disabled; saving unsigned APK.")
                 unsignedFile.copyTo(outputFile, overwrite = true)
             } else {
                 signMergedApk(context, unsignedFile, outputFile, options, callback)
             }
 
+            callback.onLog(
+                LEVEL_INFO,
+                "Output size: ${SplitSelector.formatSize(outputFile.length())}"
+            )
             callback.onLog(LEVEL_OUT, "Out: ${outputFile.absolutePath}")
             callback.onLog(LEVEL_DONE, "Task Completed!")
         } finally {
@@ -125,7 +130,8 @@ object AntiSplitEngine {
         }
     }
 
-    private fun extractSelectedSplits(
+    // Sequential ZipFile reads avoid FileChannel race conditions across threads.
+    private fun extractSelectedEntries(
         archiveFile: File,
         selectedEntries: Set<String>,
         extractDir: File,
@@ -133,67 +139,91 @@ object AntiSplitEngine {
         cancel: AtomicBoolean,
         callback: AntiSplitCallback
     ) {
-        ArchiveFile(archiveFile).use { archive ->
-            val sources = archive.inputSources.filter { it.name in selectedEntries }
-            if (sources.isEmpty()) {
-                throw IOException("No matching APK modules selected.")
-            }
+        val usedNames = HashSet<String>()
+        val extractCanon = extractDir.canonicalFile
+        var extractedCount = 0
 
-            val targets = ArrayList<Pair<com.reandroid.archive.InputSource, File>>(sources.size)
-            val usedNames = HashSet<String>()
-            val extractCanon = extractDir.canonicalFile
+        ZipFile(archiveFile).use { zip ->
+            val enumeration = zip.entries()
+            while (enumeration.hasMoreElements()) {
+                checkCancelled(cancel)
+                val entry = enumeration.nextElement()
+                if (entry.isDirectory) continue
 
-            for (source in sources) {
-                val relativePath = if (options.keepFolderStructure) {
-                    source.name.trimStart('/')
-                } else {
-                    uniqueFlatName(source.name.substringAfterLast('/'), usedNames)
-                }
-                val target = File(extractDir, relativePath).canonicalFile
-                if (!target.path.startsWith(extractCanon.path + File.separator)) {
-                    throw IOException("Blocked unsafe archive entry: ${source.name}")
-                }
-                targets.add(source to target)
-            }
-
-            val threadCount = options.threads.coerceIn(1, targets.size)
-            if (threadCount <= 1) {
-                for ((source, target) in targets) {
-                    checkCancelled(cancel)
-                    copyEntry(source, target, callback)
-                }
-                return
-            }
-
-            val pool = Executors.newFixedThreadPool(threadCount)
-            try {
-                val tasks = targets.map { (source, target) ->
-                    Callable {
-                        checkCancelled(cancel)
-                        copyEntry(source, target, callback)
+                val name = entry.name
+                if (name in selectedEntries) {
+                    val fileName = uniqueFlatName(name.substringAfterLast('/'), usedNames)
+                    val target = File(extractDir, fileName).canonicalFile
+                    if (!target.path.startsWith(extractCanon.path + File.separator)) {
+                        throw IOException("Blocked unsafe archive entry: $name")
                     }
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(target).use { output -> input.copyTo(output) }
+                    }
+                    extractedCount++
+                    callback.onLog(LEVEL_INFO, "Extracted: $name")
+                } else if (options.copyObb && name.endsWith(".obb", ignoreCase = true)) {
+                    copyObbEntry(zip, entry, callback)
                 }
-                for (future in pool.invokeAll(tasks)) {
-                    future.get()
-                }
-            } finally {
-                pool.shutdownNow()
             }
+        }
+
+        if (extractedCount == 0) {
+            throw IOException("No matching APK modules selected.")
         }
     }
 
-    private fun copyEntry(
-        source: com.reandroid.archive.InputSource,
-        target: File,
+    private fun copyObbEntry(
+        zip: ZipFile,
+        entry: java.util.zip.ZipEntry,
         callback: AntiSplitCallback
     ) {
+        val marker = "Android/obb/"
+        val idx = entry.name.indexOf(marker, ignoreCase = true)
+        val rel = if (idx >= 0) entry.name.substring(idx + marker.length) else entry.name.substringAfterLast('/')
+        val obbRoot = File(Environment.getExternalStorageDirectory(), "Android/obb").canonicalFile
+        val target = File(obbRoot, rel).canonicalFile
+        if (!target.path.startsWith(obbRoot.path + File.separator)) return
         target.parentFile?.mkdirs()
-        source.openStream().use { input ->
-            FileOutputStream(target).use { output ->
-                input.copyTo(output)
+        zip.getInputStream(entry).use { input ->
+            FileOutputStream(target).use { output -> input.copyTo(output) }
+        }
+        callback.onLog(LEVEL_INFO, "Copied OBB: $rel")
+    }
+
+    private fun logPackageSummary(bundle: ApkBundle, callback: AntiSplitCallback) {
+        val base = bundle.baseModule ?: return
+        if (!base.hasAndroidManifest()) return
+        val manifest = base.androidManifest
+        val pkg = manifest.packageName ?: "unknown"
+        val verName = manifest.versionName ?: "?"
+        val verCode = manifest.versionCode ?: 0
+        callback.onLog(LEVEL_INFO, "Package: $pkg v$verName ($verCode)")
+    }
+
+    private fun applyPackagingOptions(
+        merged: ApkModule,
+        options: AntiSplitConfig.Options,
+        callback: AntiSplitCallback
+    ) {
+        if (options.cleanMeta) {
+            merged.removeDir("META-INF")
+        }
+        if (!merged.hasAndroidManifest()) return
+        val manifest = merged.androidManifest
+        when (options.nativeLibsMode) {
+            AntiSplitConfig.NativeLibsMode.ORIGINAL -> {
+                merged.setExtractNativeLibs(manifest.isExtractNativeLibs)
+            }
+            AntiSplitConfig.NativeLibsMode.UNCOMPRESSED -> {
+                merged.setExtractNativeLibs(false)
+                callback.onLog(LEVEL_INFO, "Native libs: uncompressed (extractNativeLibs=false)")
+            }
+            AntiSplitConfig.NativeLibsMode.COMPRESSED -> {
+                merged.setExtractNativeLibs(true)
+                callback.onLog(LEVEL_INFO, "Native libs: compressed (extractNativeLibs=true)")
             }
         }
-        callback.onLog(LEVEL_INFO, "Extracted: ${source.name}")
     }
 
     private fun uniqueFlatName(baseName: String, used: MutableSet<String>): String {
@@ -207,72 +237,6 @@ object AntiSplitEngine {
         }
     }
 
-    private fun applyCustomizations(
-        merged: ApkModule,
-        options: AntiSplitConfig.Options,
-        callback: AntiSplitCallback
-    ) {
-        if (!merged.hasAndroidManifest()) return
-        val manifest = merged.androidManifest
-
-        if (options.setApkDebuggable) {
-            manifest.setDebuggable(true)
-            callback.onLog(LEVEL_INFO, "Set android:debuggable=true")
-        }
-
-        if (options.removeProperty) {
-            val app = manifest.applicationElement
-            if (app != null) {
-                val props = ArrayList<ResXmlElement>()
-                val iterator = app.getElements { it.equalsName("property") }
-                while (iterator.hasNext()) {
-                    props.add(iterator.next())
-                }
-                for (prop in props) {
-                    prop.removeSelf()
-                }
-                if (props.isNotEmpty()) {
-                    callback.onLog(LEVEL_INFO, "Removed ${props.size} <property> element(s)")
-                }
-            }
-        }
-
-        if (options.addNetworkSecurityConfig) {
-            injectNetworkSecurityConfig(merged, callback)
-        }
-    }
-
-    private fun injectNetworkSecurityConfig(merged: ApkModule, callback: AntiSplitCallback) {
-        if (!merged.hasTableBlock()) {
-            callback.onLog(LEVEL_WARN, "Skipped network security config: missing resources.arsc")
-            return
-        }
-        val pkg = merged.tableBlock.pickOne() ?: return
-        val xmlPath = "res/xml/network_security_config.xml"
-        val entry = pkg.getOrCreate("", "xml", "network_security_config")
-        entry.setValueAsString(xmlPath)
-
-        val doc = ResXmlDocument()
-        val root = doc.documentElement
-        root.name = "network-security-config"
-        val baseConfig = root.newElement("base-config")
-        baseConfig.newAttribute("cleartextTrafficPermitted", 0).setValueAsBoolean(true)
-        val trustAnchors = baseConfig.newElement("trust-anchors")
-        trustAnchors.newElement("certificates").newAttribute("src", 0).setValueAsString("system")
-        trustAnchors.newElement("certificates").newAttribute("src", 0).setValueAsString("user")
-        doc.refresh()
-
-        merged.zipEntryMap.add(ByteInputSource(doc.bytes, xmlPath))
-        val app = merged.androidManifest.orCreateApplicationElement
-        val attr = app.getOrCreateAndroidAttribute(
-            "networkSecurityConfig",
-            android.R.attr.networkSecurityConfig
-        )
-        attr.valueType = ValueType.REFERENCE
-        attr.data = entry.resourceId
-        callback.onLog(LEVEL_INFO, "Added networkSecurityConfig (system + user CAs)")
-    }
-
     private fun signMergedApk(
         context: Context,
         unsignedFile: File,
@@ -280,48 +244,26 @@ object AntiSplitEngine {
         options: AntiSplitConfig.Options,
         callback: AntiSplitCallback
     ) {
-        var v1 = options.signV1
-        var v2 = options.signV2
-        val v3 = options.signV3
-        val v4 = options.signV4
-        if (!v1 && !v2 && !v3 && !v4) {
-            v2 = true
-            callback.onLog(LEVEL_WARN, "No signature scheme checked; defaulting to v2.")
-        }
-        if (v4 && !v2 && !v3) {
-            v2 = true
-            callback.onLog(LEVEL_WARN, "Signature v4 requires v2 or v3; enabling v2.")
-        }
-
         val (privateKey, certs) = loadSigningCredentials(context, options)
-        callback.onLog(
-            LEVEL_INFO,
-            "Signing APK (v1=$v1, v2=$v2, v3=$v3, v4=$v4)..."
-        )
+        callback.onLog(LEVEL_INFO, "Signing APK (v1 + v2 + v3)...")
 
         val signerConfig = ApkSigner.SignerConfig.Builder("CERT", privateKey, certs).build()
-        val builder = ApkSigner.Builder(listOf(signerConfig))
+        ApkSigner.Builder(listOf(signerConfig))
             .setInputApk(unsignedFile)
             .setOutputApk(outputFile)
             .setCreatedBy("ZApp AntiSplit")
-            .setV1SigningEnabled(v1)
-            .setV2SigningEnabled(v2)
-            .setV3SigningEnabled(v3)
-
-        if (v4) {
-            val idsigFile = File(outputFile.parentFile, "${outputFile.name}.idsig")
-            builder.setV4SigningEnabled(true)
-                .setV4ErrorReportingEnabled(true)
-                .setV4SignatureOutputFile(idsigFile)
-        }
-        builder.build().sign()
+            .setV1SigningEnabled(true)
+            .setV2SigningEnabled(true)
+            .setV3SigningEnabled(true)
+            .build()
+            .sign()
     }
 
     private fun loadSigningCredentials(
         context: Context,
         options: AntiSplitConfig.Options
     ): Pair<PrivateKey, List<X509Certificate>> {
-        if (options.signatureMode == AntiSplitConfig.SignatureMode.TESTKEY) {
+        if (options.keySource == AntiSplitConfig.KeySource.BUILTIN) {
             context.assets.open("testkey.p12").use { stream ->
                 val ks = KeyStore.getInstance("PKCS12")
                 val pass = "android".toCharArray()

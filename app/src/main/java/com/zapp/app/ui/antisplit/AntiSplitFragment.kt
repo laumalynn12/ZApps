@@ -28,15 +28,16 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
 import com.zapp.app.R
+import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitConfig
 import com.zapp.app.antisplit.AntiSplitEngine
+import com.zapp.app.antisplit.SplitEntryInfo
 import com.zapp.app.antisplit.SplitSelector
 import com.zapp.app.databinding.DialogAntisplitSettingsBinding
-import com.zapp.app.databinding.DialogAntisplitSignatureBinding
 import com.zapp.app.databinding.DialogAntisplitSplitsBinding
-import com.zapp.app.databinding.DialogAntisplitThreadsBinding
 import com.zapp.app.databinding.FragmentAntisplitBinding
 import com.zapp.app.ui.home.RecentActivity
 import java.io.File
@@ -56,7 +57,6 @@ class AntiSplitFragment : Fragment() {
     private var running = false
     private var pickedUri: Uri? = null
     private var pickedName: String? = null
-    private var sessionOptions: AntiSplitConfig.Options? = null
     private var pendingKeystoreTarget: EditText? = null
     private var lastAppliedHeight = -1
 
@@ -75,7 +75,6 @@ class AntiSplitFragment : Fragment() {
     ): View {
         val viewBinding = FragmentAntisplitBinding.inflate(inflater, container, false)
         binding = viewBinding
-        sessionOptions = AntiSplitConfig(requireContext()).snapshot()
 
         viewBinding.antiSplitRoot.addOnLayoutChangeListener { root, _, _, _, _, _, _, _, _ ->
             applyProportionalSpacing(viewBinding, root.height)
@@ -164,6 +163,7 @@ class AntiSplitFragment : Fragment() {
         }
         if (!ensureStorageAccess()) return
 
+        val options = AntiSplitConfig(requireContext()).snapshot()
         viewBinding.tvLog.text = ""
         setRunning(true)
         cancelFlag.set(false)
@@ -181,12 +181,28 @@ class AntiSplitFragment : Fragment() {
                     }
                     return@execute
                 }
-                activity?.runOnUiThread {
-                    if (binding == null) {
-                        if (prepared.deleteTemp) prepared.file.delete()
-                        return@runOnUiThread
+
+                when (options.splitMode) {
+                    AntiSplitConfig.SplitMode.DEVICE -> {
+                        val picked = SplitSelector.defaultSelectedSplits(
+                            entries = entries.map { it.name },
+                            supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                            localeLanguage = Locale.getDefault().language
+                        )
+                        runMergeOnWorker(prepared, picked, options)
                     }
-                    showSplitPickerDialog(prepared, entries)
+                    AntiSplitConfig.SplitMode.ALL -> {
+                        runMergeOnWorker(prepared, entries.map { it.name }.toSet(), options)
+                    }
+                    AntiSplitConfig.SplitMode.ASK -> {
+                        activity?.runOnUiThread {
+                            if (binding == null) {
+                                if (prepared.deleteTemp) prepared.file.delete()
+                                return@runOnUiThread
+                            }
+                            showSplitPickerDialog(prepared, entries, options)
+                        }
+                    }
                 }
             } catch (t: Throwable) {
                 activity?.runOnUiThread {
@@ -219,7 +235,11 @@ class AntiSplitFragment : Fragment() {
         return PreparedArchive(temp, display, deleteTemp = true)
     }
 
-    private fun showSplitPickerDialog(prepared: PreparedArchive, entries: List<String>) {
+    private fun showSplitPickerDialog(
+        prepared: PreparedArchive,
+        entries: List<SplitEntryInfo>,
+        options: AntiSplitConfig.Options
+    ) {
         val host = activity ?: run {
             if (prepared.deleteTemp) prepared.file.delete()
             setRunning(false)
@@ -228,36 +248,34 @@ class AntiSplitFragment : Fragment() {
         val dialogBinding = DialogAntisplitSplitsBinding.inflate(layoutInflater)
         dialogBinding.tvSplitsTitle.text = prepared.displayName
 
+        val entryNames = entries.map { it.name }
         val defaults = SplitSelector.defaultSelectedSplits(
-            entries = entries,
+            entries = entryNames,
             supportedAbis = Build.SUPPORTED_ABIS.toList(),
             localeLanguage = Locale.getDefault().language
         )
         val boxes = ArrayList<Pair<String, CheckBox>>(entries.size)
-        for (entry in entries) {
+        for (info in entries) {
             val cb = CheckBox(ContextThemeWrapper(host, R.style.DumperCheck)).apply {
-                text = entry
-                isChecked = entry in defaults
+                text = "${info.name} (${SplitSelector.formatSize(info.sizeBytes)})"
+                isChecked = info.name in defaults
                 setTextColor(ContextCompat.getColor(host, R.color.text_primary))
                 buttonTintList = ContextCompat.getColorStateList(host, R.color.accent)
             }
             dialogBinding.llSplitItems.addView(cb)
-            boxes.add(entry to cb)
+            boxes.add(info.name to cb)
         }
 
         val dialog = customDialog(host, dialogBinding.root)
         var started = false
 
-        dialogBinding.btnInversion.setOnClickListener {
-            val current = boxes.filter { it.second.isChecked }.map { it.first }.toSet()
-            val inverted = SplitSelector.invertSelection(entries, current)
-            for ((name, cb) in boxes) {
-                cb.isChecked = name in inverted
-            }
+        dialogBinding.btnPresetDevice.setOnClickListener {
+            for ((name, cb) in boxes) cb.isChecked = name in defaults
         }
-        dialogBinding.btnSplitsCancel.setOnClickListener {
-            dialog.dismiss()
+        dialogBinding.btnPresetAll.setOnClickListener {
+            for ((_, cb) in boxes) cb.isChecked = true
         }
+        dialogBinding.btnSplitsCancel.setOnClickListener { dialog.dismiss() }
         dialogBinding.btnSplitsMerge.setOnClickListener {
             val chosen = boxes.filter { it.second.isChecked }.map { it.first }.toSet()
             if (chosen.isEmpty()) {
@@ -266,7 +284,7 @@ class AntiSplitFragment : Fragment() {
             }
             started = true
             dialog.dismiss()
-            startMergeJob(prepared, chosen)
+            worker.execute { runMergeOnWorker(prepared, chosen, options) }
         }
         dialog.setOnDismissListener {
             if (!started) {
@@ -278,222 +296,200 @@ class AntiSplitFragment : Fragment() {
         dialog.show()
     }
 
-    private fun startMergeJob(prepared: PreparedArchive, selectedEntries: Set<String>) {
-        val options = sessionOptions ?: AntiSplitConfig(requireContext()).snapshot()
+    private fun runMergeOnWorker(
+        prepared: PreparedArchive,
+        selectedEntries: Set<String>,
+        options: AntiSplitConfig.Options
+    ) {
         val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/AntiSplit")
         val outFile = SplitSelector.uniqueOutputFile(
             outDir,
             SplitSelector.buildOutputFileName(prepared.displayName)
         )
         val appContext = requireContext().applicationContext
-        cancelFlag.set(false)
+        var error: String? = null
 
-        worker.execute {
-            var error: String? = null
-            try {
-                AntiSplitEngine.merge(
-                    context = appContext,
-                    archiveFile = prepared.file,
-                    selectedEntries = selectedEntries,
-                    outputFile = outFile,
-                    options = options,
-                    cancel = cancelFlag,
-                    callback = object : AntiSplitCallbackBridge() {
-                        override fun onLog(level: Int, message: String) {
-                            activity?.runOnUiThread { appendLog(level, message) }
-                        }
+        try {
+            AntiSplitEngine.merge(
+                context = appContext,
+                archiveFile = prepared.file,
+                selectedEntries = selectedEntries,
+                outputFile = outFile,
+                options = options,
+                cancel = cancelFlag,
+                callback = object : AntiSplitCallback {
+                    override fun onLog(level: Int, message: String) {
+                        activity?.runOnUiThread { appendLog(level, message) }
                     }
-                )
-            } catch (t: Throwable) {
-                error = t.message ?: t.toString()
-            } finally {
-                if (prepared.deleteTemp) prepared.file.delete()
-            }
+                }
+            )
+        } catch (t: Throwable) {
+            error = t.message ?: t.toString()
+        } finally {
+            if (prepared.deleteTemp) prepared.file.delete()
+        }
 
-            activity?.runOnUiThread {
-                setRunning(false)
-                when {
-                    error == null -> {
-                        RecentActivity.add(appContext, "AntiSplit - ${outFile.name}")
+        activity?.runOnUiThread {
+            setRunning(false)
+            when {
+                error == null -> {
+                    RecentActivity.add(appContext, "AntiSplit - ${outFile.name}")
+                    if (options.promptInstall && options.signApk) {
+                        promptInstallApk(outFile)
                     }
-                    error!!.contains("cancelled", ignoreCase = true) -> {
-                        appendLog(AntiSplitEngine.LEVEL_WARN, "Task cancelled.")
-                    }
-                    else -> {
-                        appendLog(AntiSplitEngine.LEVEL_ERROR, error!!)
-                    }
+                }
+                error!!.contains("cancelled", ignoreCase = true) -> {
+                    appendLog(AntiSplitEngine.LEVEL_WARN, "Task cancelled.")
+                }
+                else -> {
+                    appendLog(AntiSplitEngine.LEVEL_ERROR, error!!)
                 }
             }
         }
     }
 
-    private abstract class AntiSplitCallbackBridge : com.zapp.app.antisplit.AntiSplitCallback
+    private fun promptInstallApk(apkFile: File) {
+        val host = activity ?: return
+        dialogBuilder(host)
+            .setTitle(R.string.antisplit_install_title)
+            .setMessage(getString(R.string.antisplit_install_body, apkFile.absolutePath))
+            .setPositiveButton(R.string.antisplit_install) { _, _ -> launchApkInstaller(apkFile) }
+            .setNegativeButton(R.string.antisplit_later, null)
+            .show()
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val context = requireContext()
+        try {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast(e.message ?: "Unable to launch package installer")
+        }
+    }
 
     private fun showSettingsDialog() {
         val host = activity ?: return
         val config = AntiSplitConfig(host)
-        val current = sessionOptions ?: config.snapshot()
         val dialogBinding = DialogAntisplitSettingsBinding.inflate(layoutInflater)
 
-        var selectedSigMode = current.signatureMode
-        var signV1 = current.signV1
-        var signV2 = current.signV2
-        var signV3 = current.signV3
-        var signV4 = current.signV4
-        var selectedThreads = current.threads
+        var nativeMode = config.nativeLibsMode
+        var keySource = config.keySource
 
-        fun sigModeLabel(mode: AntiSplitConfig.SignatureMode): String = when (mode) {
-            AntiSplitConfig.SignatureMode.TESTKEY -> getString(R.string.antisplit_sig_testkey)
-            AntiSplitConfig.SignatureMode.NONE -> getString(R.string.antisplit_sig_none)
-            AntiSplitConfig.SignatureMode.CUSTOM -> getString(R.string.antisplit_sig_custom)
+        fun nativeLabel(mode: AntiSplitConfig.NativeLibsMode): String = when (mode) {
+            AntiSplitConfig.NativeLibsMode.ORIGINAL -> getString(R.string.antisplit_native_original)
+            AntiSplitConfig.NativeLibsMode.UNCOMPRESSED -> getString(R.string.antisplit_native_false)
+            AntiSplitConfig.NativeLibsMode.COMPRESSED -> getString(R.string.antisplit_native_true)
         }
 
-        fun syncSigModeUi() {
-            dialogBinding.tvSigMode.text = sigModeLabel(selectedSigMode)
+        fun keyLabel(source: AntiSplitConfig.KeySource): String = when (source) {
+            AntiSplitConfig.KeySource.BUILTIN -> getString(R.string.antisplit_key_builtin)
+            AntiSplitConfig.KeySource.CUSTOM -> getString(R.string.antisplit_key_custom)
+        }
+
+        fun syncDynamicFields() {
+            dialogBinding.tvNativeLibsMode.text = nativeLabel(nativeMode)
+            dialogBinding.tvKeySource.text = keyLabel(keySource)
+            val signingOn = dialogBinding.cbSignApk.isChecked
+            dialogBinding.layoutKeySource.visibility = if (signingOn) View.VISIBLE else View.GONE
             dialogBinding.layoutCustomKeystore.visibility =
-                if (selectedSigMode == AntiSplitConfig.SignatureMode.CUSTOM) View.VISIBLE else View.GONE
-            dialogBinding.btnSigSchemes.isEnabled =
-                selectedSigMode != AntiSplitConfig.SignatureMode.NONE
-            dialogBinding.btnSigSchemes.alpha =
-                if (selectedSigMode == AntiSplitConfig.SignatureMode.NONE) 0.4f else 1f
+                if (signingOn && keySource == AntiSplitConfig.KeySource.CUSTOM) View.VISIBLE else View.GONE
         }
 
-        dialogBinding.etKeystorePath.setText(current.customKeystorePath)
-        dialogBinding.etKeystorePass.setText(current.customKeystorePass)
-        dialogBinding.etKeyAlias.setText(current.customKeyAlias)
-        dialogBinding.etKeyPass.setText(current.customKeyPass)
-        dialogBinding.cbKeepFolder.isChecked = current.keepFolderStructure
-        dialogBinding.cbKeepBroken.isChecked = current.keepBrokenResources
-        dialogBinding.cbMergePackages.isChecked = current.tryMergePackages
-        dialogBinding.cbSetDebuggable.isChecked = current.setApkDebuggable
-        dialogBinding.cbNetworkSec.isChecked = current.addNetworkSecurityConfig
-        dialogBinding.cbRemoveProperty.isChecked = current.removeProperty
-        syncSigModeUi()
+        fun loadFromOptions(opts: AntiSplitConfig.Options) {
+            when (opts.splitMode) {
+                AntiSplitConfig.SplitMode.DEVICE -> dialogBinding.rbModeDevice.isChecked = true
+                AntiSplitConfig.SplitMode.ALL -> dialogBinding.rbModeAll.isChecked = true
+                AntiSplitConfig.SplitMode.ASK -> dialogBinding.rbModeAsk.isChecked = true
+            }
+            nativeMode = opts.nativeLibsMode
+            keySource = opts.keySource
+            dialogBinding.cbCopyObb.isChecked = opts.copyObb
+            dialogBinding.cbCleanMeta.isChecked = opts.cleanMeta
+            dialogBinding.cbPromptInstall.isChecked = opts.promptInstall
+            dialogBinding.cbSignApk.isChecked = opts.signApk
+            dialogBinding.etKeystorePath.setText(opts.customKeystorePath)
+            dialogBinding.etKeystorePass.setText(opts.customKeystorePass)
+            dialogBinding.etKeyAlias.setText(opts.customKeyAlias)
+            dialogBinding.etKeyPass.setText(opts.customKeyPass)
+            syncDynamicFields()
+        }
 
-        val modeLabels = arrayOf(
-            getString(R.string.antisplit_sig_testkey),
-            getString(R.string.antisplit_sig_none),
-            getString(R.string.antisplit_sig_custom)
+        loadFromOptions(config.snapshot())
+
+        val nativeLabels = arrayOf(
+            getString(R.string.antisplit_native_original),
+            getString(R.string.antisplit_native_false),
+            getString(R.string.antisplit_native_true)
         )
-        val modes = AntiSplitConfig.SignatureMode.entries.toTypedArray()
+        val nativeModes = AntiSplitConfig.NativeLibsMode.entries.toTypedArray()
 
-        dialogBinding.btnSigMode.setOnClickListener {
+        dialogBinding.btnNativeLibsMode.setOnClickListener {
             dialogBuilder(host)
-                .setTitle(R.string.antisplit_sig_file)
-                .setItems(modeLabels) { _, which ->
-                    selectedSigMode = modes[which]
-                    syncSigModeUi()
+                .setTitle(R.string.antisplit_native_libs)
+                .setItems(nativeLabels) { _, which ->
+                    nativeMode = nativeModes[which]
+                    syncDynamicFields()
                 }
                 .show()
         }
+
+        val keyLabels = arrayOf(
+            getString(R.string.antisplit_key_builtin),
+            getString(R.string.antisplit_key_custom)
+        )
+        val keySources = AntiSplitConfig.KeySource.entries.toTypedArray()
+
+        dialogBinding.btnKeySource.setOnClickListener {
+            dialogBuilder(host)
+                .setTitle(R.string.antisplit_key_source)
+                .setItems(keyLabels) { _, which ->
+                    keySource = keySources[which]
+                    syncDynamicFields()
+                }
+                .show()
+        }
+
+        dialogBinding.cbSignApk.setOnCheckedChangeListener { _, _ -> syncDynamicFields() }
 
         dialogBinding.btnPickKeystore.setOnClickListener {
             pendingKeystoreTarget = dialogBinding.etKeystorePath
             keystorePicker.launch(arrayOf("*/*"))
         }
 
-        dialogBinding.btnSigSchemes.setOnClickListener {
-            showSignatureDialog(signV1, signV2, signV3, signV4) { v1, v2, v3, v4, persist ->
-                signV1 = v1
-                signV2 = v2
-                signV3 = v3
-                signV4 = v4
-                if (persist) {
-                    config.signV1 = v1
-                    config.signV2 = v2
-                    config.signV3 = v3
-                    config.signV4 = v4
-                }
-            }
-        }
-
-        dialogBinding.btnThreads.setOnClickListener {
-            showThreadsDialog(selectedThreads) { chosen ->
-                selectedThreads = chosen
-            }
-        }
-
         val dialog = customDialog(host, dialogBinding.root)
+        dialogBinding.btnResetSettings.setOnClickListener {
+            config.reset()
+            loadFromOptions(AntiSplitConfig.Options())
+        }
         dialogBinding.btnCancelSettings.setOnClickListener { dialog.dismiss() }
         dialogBinding.btnSaveSettings.setOnClickListener {
-            config.signatureMode = selectedSigMode
+            config.splitMode = when (dialogBinding.rgSplitMode.checkedRadioButtonId) {
+                R.id.rbModeAll -> AntiSplitConfig.SplitMode.ALL
+                R.id.rbModeAsk -> AntiSplitConfig.SplitMode.ASK
+                else -> AntiSplitConfig.SplitMode.DEVICE
+            }
+            config.nativeLibsMode = nativeMode
+            config.copyObb = dialogBinding.cbCopyObb.isChecked
+            config.cleanMeta = dialogBinding.cbCleanMeta.isChecked
+            config.promptInstall = dialogBinding.cbPromptInstall.isChecked
+            config.signApk = dialogBinding.cbSignApk.isChecked
+            config.keySource = keySource
             config.customKeystorePath = dialogBinding.etKeystorePath.text.toString().trim()
             config.customKeystorePass = dialogBinding.etKeystorePass.text.toString()
             config.customKeyAlias = dialogBinding.etKeyAlias.text.toString().trim()
             config.customKeyPass = dialogBinding.etKeyPass.text.toString()
-            config.keepFolderStructure = dialogBinding.cbKeepFolder.isChecked
-            config.keepBrokenResources = dialogBinding.cbKeepBroken.isChecked
-            config.tryMergePackages = dialogBinding.cbMergePackages.isChecked
-            config.setApkDebuggable = dialogBinding.cbSetDebuggable.isChecked
-            config.addNetworkSecurityConfig = dialogBinding.cbNetworkSec.isChecked
-            config.removeProperty = dialogBinding.cbRemoveProperty.isChecked
-            config.threads = selectedThreads
-
-            sessionOptions = config.snapshot().copy(
-                signV1 = signV1,
-                signV2 = signV2,
-                signV3 = signV3,
-                signV4 = signV4
-            )
             dialog.dismiss()
         }
         dialog.setOnDismissListener { pendingKeystoreTarget = null }
-        dialog.show()
-    }
-
-    private fun showSignatureDialog(
-        initV1: Boolean,
-        initV2: Boolean,
-        initV3: Boolean,
-        initV4: Boolean,
-        onDone: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit
-    ) {
-        val host = activity ?: return
-        val sigBinding = DialogAntisplitSignatureBinding.inflate(layoutInflater)
-        sigBinding.cbSigV1.isChecked = initV1
-        sigBinding.cbSigV2.isChecked = initV2
-        sigBinding.cbSigV3.isChecked = initV3
-        sigBinding.cbSigV4.isChecked = initV4
-        sigBinding.cbSigSave.isChecked = false
-
-        val dialog = customDialog(host, sigBinding.root)
-        sigBinding.btnSigInfo.setOnClickListener {
-            dialogBuilder(host)
-                .setTitle(R.string.antisplit_sig_info_title)
-                .setMessage(R.string.antisplit_sig_info_body)
-                .setPositiveButton(R.string.antisplit_ok, null)
-                .show()
-        }
-        sigBinding.btnSigCancel.setOnClickListener { dialog.dismiss() }
-        sigBinding.btnSigOk.setOnClickListener {
-            onDone(
-                sigBinding.cbSigV1.isChecked,
-                sigBinding.cbSigV2.isChecked,
-                sigBinding.cbSigV3.isChecked,
-                sigBinding.cbSigV4.isChecked,
-                sigBinding.cbSigSave.isChecked
-            )
-            dialog.dismiss()
-        }
-        dialog.show()
-    }
-
-    private fun showThreadsDialog(currentThreads: Int, onSaved: (Int) -> Unit) {
-        val host = activity ?: return
-        val threadsBinding = DialogAntisplitThreadsBinding.inflate(layoutInflater)
-        threadsBinding.npThreads.minValue = 1
-        threadsBinding.npThreads.maxValue = AntiSplitConfig.MAX_THREADS
-        threadsBinding.npThreads.value = currentThreads.coerceIn(1, AntiSplitConfig.MAX_THREADS)
-
-        val dialog = customDialog(host, threadsBinding.root)
-        threadsBinding.btnThreadsReset.setOnClickListener {
-            threadsBinding.npThreads.value = AntiSplitConfig.defaultThreads()
-        }
-        threadsBinding.btnThreadsCancel.setOnClickListener { dialog.dismiss() }
-        threadsBinding.btnThreadsSave.setOnClickListener {
-            onSaved(threadsBinding.npThreads.value)
-            dialog.dismiss()
-        }
         dialog.show()
     }
 

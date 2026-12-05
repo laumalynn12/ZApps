@@ -1,8 +1,9 @@
 package com.zapp.app.antisplit
 
 import java.io.File
+import java.util.Locale
 
-// Pure helpers for split APK selection, inversion, and output naming.
+// Pure helpers for split APK selection, formatting, and output naming.
 object SplitSelector {
 
     private val KNOWN_ABIS = listOf("arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86")
@@ -42,9 +43,6 @@ object SplitSelector {
         return if (selected.isEmpty()) entries.toSet() else selected
     }
 
-    fun invertSelection(allEntries: List<String>, currentSelected: Set<String>): Set<String> =
-        allEntries.filterTo(LinkedHashSet()) { it !in currentSelected }
-
     fun sortEntries(entries: List<String>): List<String> =
         entries.sortedWith(compareBy<String> {
             val base = it.substringAfterLast('/').lowercase()
@@ -73,6 +71,14 @@ object SplitSelector {
             if (!numbered.exists()) return numbered
             index++
         }
+    }
+
+    fun formatSize(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        return String.format(Locale.US, "%.2f MB", mb)
     }
 
     private fun entryTag(entry: String): String {

@@ -34,13 +34,6 @@ class SplitSelectorTest {
     }
 
     @Test
-    fun invertSelectionFlipsAllEntries() {
-        val entries = listOf("base.apk", "split_config.in.apk", "split_config.ja.apk")
-        val inverted = SplitSelector.invertSelection(entries, setOf("split_config.in.apk", "split_config.ja.apk"))
-        assertEquals(setOf("base.apk"), inverted)
-    }
-
-    @Test
     fun buildOutputFileNameStripsBundleExtension() {
         assertEquals("Discord_merged.apk", SplitSelector.buildOutputFileName("Discord.apks"))
         assertEquals("Game_merged.apk", SplitSelector.buildOutputFileName("Game.xapk"))
