@@ -173,134 +173,64 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="@string/antisplit_key_source"
+                    android:text="@string/antisplit_active_keystore"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
                 <LinearLayout
-                    android:id="@+id/btnKeySource"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="10dp">
-
-                    <TextView
-                        android:id="@+id/tvKeySource"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:maxLines="1"
-                        android:textColor="@color/text_primary"
-                        android:textSize="13.5sp" />
-
-                    <ImageView
-                        android:layout_width="20dp"
-                        android:layout_height="20dp"
-                        android:contentDescription="@null"
-                        android:src="@drawable/ic_arrow_down" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/layoutCustomKeystore"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:orientation="vertical"
-                    android:visibility="gone">
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
                     <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal">
-
-                        <EditText
-                            android:id="@+id/etKeystorePath"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_input"
-                            android:hint="@string/antisplit_keystore_path"
-                            android:importantForAutofill="no"
-                            android:inputType="text"
-                            android:maxLines="1"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:textColor="@color/text_primary"
-                            android:textColorHint="@color/text_offset"
-                            android:textSize="12.5sp" />
-
-                        <ImageButton
-                            android:id="@+id/btnPickKeystore"
-                            android:layout_width="42dp"
-                            android:layout_height="42dp"
-                            android:layout_marginStart="8dp"
-                            android:background="@drawable/bg_input"
-                            android:contentDescription="@string/antisplit_keystore_path"
-                            android:padding="10dp"
-                            android:src="@drawable/ic_folder_open"
-                            app:tint="@color/teal" />
-                    </LinearLayout>
-
-                    <EditText
-                        android:id="@+id/etKeystorePass"
-                        android:layout_width="match_parent"
-                        android:layout_height="42dp"
-                        android:layout_marginTop="8dp"
+                        android:id="@+id/btnActiveKeystore"
+                        android:layout_width="0dp"
+                        android:layout_height="44dp"
+                        android:layout_weight="1"
                         android:background="@drawable/bg_input"
-                        android:hint="@string/antisplit_keystore_pass"
-                        android:importantForAutofill="no"
-                        android:inputType="textPassword"
-                        android:maxLines="1"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_offset"
-                        android:textSize="12.5sp" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="10dp">
 
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:orientation="horizontal">
+                        <ImageView
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:layout_marginEnd="8dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_key"
+                            app:tint="@color/teal" />
 
-                        <EditText
-                            android:id="@+id/etKeyAlias"
+                        <TextView
+                            android:id="@+id/tvActiveKeystore"
                             android:layout_width="0dp"
-                            android:layout_height="42dp"
+                            android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:background="@drawable/bg_input"
-                            android:hint="@string/antisplit_key_alias"
-                            android:importantForAutofill="no"
-                            android:inputType="text"
+                            android:ellipsize="end"
                             android:maxLines="1"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
                             android:textColor="@color/text_primary"
-                            android:textColorHint="@color/text_offset"
-                            android:textSize="12.5sp" />
+                            android:textSize="13.5sp" />
 
-                        <EditText
-                            android:id="@+id/etKeyPass"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_marginStart="8dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_input"
-                            android:hint="@string/antisplit_key_pass"
-                            android:importantForAutofill="no"
-                            android:inputType="textPassword"
-                            android:maxLines="1"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:textColor="@color/text_primary"
-                            android:textColorHint="@color/text_offset"
-                            android:textSize="12.5sp" />
+                        <ImageView
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_arrow_down" />
                     </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/btnManageKeystores"
+                        style="@style/DumperDialogButtonAlt"
+                        android:layout_marginStart="8dp"
+                        android:minWidth="0dp"
+                        android:paddingStart="12dp"
+                        android:paddingTop="10dp"
+                        android:paddingEnd="12dp"
+                        android:paddingBottom="10dp"
+                        android:text="@string/antisplit_manage_keystores"
+                        android:textSize="12.5sp" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>

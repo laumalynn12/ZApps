@@ -18,12 +18,16 @@ import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.view.ContextThemeWrapper
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.widget.CheckBox
-import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -34,14 +38,21 @@ import com.zapp.app.R
 import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitConfig
 import com.zapp.app.antisplit.AntiSplitEngine
+import com.zapp.app.antisplit.KeystoreCreateParams
+import com.zapp.app.antisplit.KeystoreStore
 import com.zapp.app.antisplit.SplitEntryInfo
 import com.zapp.app.antisplit.SplitSelector
+import com.zapp.app.antisplit.UserKeystore
 import com.zapp.app.databinding.DialogAntisplitSettingsBinding
 import com.zapp.app.databinding.DialogAntisplitSplitsBinding
+import com.zapp.app.databinding.DialogKeystoreCreateBinding
+import com.zapp.app.databinding.DialogKeystoreManagerBinding
 import com.zapp.app.databinding.FragmentAntisplitBinding
 import com.zapp.app.ui.home.RecentActivity
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,15 +68,10 @@ class AntiSplitFragment : Fragment() {
     private var running = false
     private var pickedUri: Uri? = null
     private var pickedName: String? = null
-    private var pendingKeystoreTarget: EditText? = null
     private var lastAppliedHeight = -1
 
     private val bundlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onBundlePicked(uri)
-    }
-
-    private val keystorePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onKeystorePicked(uri)
     }
 
     override fun onCreateView(
@@ -88,7 +94,6 @@ class AntiSplitFragment : Fragment() {
     override fun onDestroyView() {
         cancelFlag.set(true)
         worker.shutdownNow()
-        pendingKeystoreTarget = null
         super.onDestroyView()
         binding = null
     }
@@ -127,25 +132,6 @@ class AntiSplitFragment : Fragment() {
         pickedUri = uri
         pickedName = name
         viewBinding.etInputPath.setText(realPath ?: name)
-    }
-
-    private fun onKeystorePicked(uri: Uri) {
-        val target = pendingKeystoreTarget ?: return
-        val realPath = resolveRealPath(uri)
-        if (realPath != null && File(realPath).canRead()) {
-            target.setText(realPath)
-            return
-        }
-        val name = queryDisplayName(uri) ?: "custom.keystore"
-        val dest = File(requireContext().filesDir, "antisplit_keystore_$name")
-        try {
-            requireContext().contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { output -> input.copyTo(output) }
-            }
-            target.setText(dest.absolutePath)
-        } catch (e: Exception) {
-            toast(e.message ?: "Failed to import keystore")
-        }
     }
 
     private fun onMergeClicked() {
@@ -207,7 +193,7 @@ class AntiSplitFragment : Fragment() {
             } catch (t: Throwable) {
                 activity?.runOnUiThread {
                     setRunning(false)
-                    appendLog(AntiSplitEngine.LEVEL_ERROR, t.message ?: t.toString())
+                    appendLog(AntiSplitEngine.LEVEL_ERROR, formatErrorChain(t))
                 }
             }
         }
@@ -382,7 +368,7 @@ class AntiSplitFragment : Fragment() {
         val dialogBinding = DialogAntisplitSettingsBinding.inflate(layoutInflater)
 
         var nativeMode = config.nativeLibsMode
-        var keySource = config.keySource
+        var activeKeystoreId = config.activeKeystoreId
 
         fun nativeLabel(mode: AntiSplitConfig.NativeLibsMode): String = when (mode) {
             AntiSplitConfig.NativeLibsMode.ORIGINAL -> getString(R.string.antisplit_native_original)
@@ -390,18 +376,20 @@ class AntiSplitFragment : Fragment() {
             AntiSplitConfig.NativeLibsMode.COMPRESSED -> getString(R.string.antisplit_native_true)
         }
 
-        fun keyLabel(source: AntiSplitConfig.KeySource): String = when (source) {
-            AntiSplitConfig.KeySource.BUILTIN -> getString(R.string.antisplit_key_builtin)
-            AntiSplitConfig.KeySource.CUSTOM -> getString(R.string.antisplit_key_custom)
+        fun activeKeystoreLabel(id: String): String {
+            if (id.isEmpty()) return getString(R.string.antisplit_key_builtin)
+            val ks = KeystoreStore.findById(host, id)
+            return if (ks != null) "${ks.name} (${ks.alias})" else getString(R.string.antisplit_key_builtin)
         }
 
         fun syncDynamicFields() {
             dialogBinding.tvNativeLibsMode.text = nativeLabel(nativeMode)
-            dialogBinding.tvKeySource.text = keyLabel(keySource)
-            val signingOn = dialogBinding.cbSignApk.isChecked
-            dialogBinding.layoutKeySource.visibility = if (signingOn) View.VISIBLE else View.GONE
-            dialogBinding.layoutCustomKeystore.visibility =
-                if (signingOn && keySource == AntiSplitConfig.KeySource.CUSTOM) View.VISIBLE else View.GONE
+            if (activeKeystoreId.isNotEmpty() && KeystoreStore.findById(host, activeKeystoreId) == null) {
+                activeKeystoreId = ""
+            }
+            dialogBinding.tvActiveKeystore.text = activeKeystoreLabel(activeKeystoreId)
+            dialogBinding.layoutKeySource.visibility =
+                if (dialogBinding.cbSignApk.isChecked) View.VISIBLE else View.GONE
         }
 
         fun loadFromOptions(opts: AntiSplitConfig.Options) {
@@ -411,15 +399,11 @@ class AntiSplitFragment : Fragment() {
                 AntiSplitConfig.SplitMode.ASK -> dialogBinding.rbModeAsk.isChecked = true
             }
             nativeMode = opts.nativeLibsMode
-            keySource = opts.keySource
+            activeKeystoreId = opts.activeKeystoreId
             dialogBinding.cbCopyObb.isChecked = opts.copyObb
             dialogBinding.cbCleanMeta.isChecked = opts.cleanMeta
             dialogBinding.cbPromptInstall.isChecked = opts.promptInstall
             dialogBinding.cbSignApk.isChecked = opts.signApk
-            dialogBinding.etKeystorePath.setText(opts.customKeystorePath)
-            dialogBinding.etKeystorePass.setText(opts.customKeystorePass)
-            dialogBinding.etKeyAlias.setText(opts.customKeyAlias)
-            dialogBinding.etKeyPass.setText(opts.customKeyPass)
             syncDynamicFields()
         }
 
@@ -442,28 +426,15 @@ class AntiSplitFragment : Fragment() {
                 .show()
         }
 
-        val keyLabels = arrayOf(
-            getString(R.string.antisplit_key_builtin),
-            getString(R.string.antisplit_key_custom)
-        )
-        val keySources = AntiSplitConfig.KeySource.entries.toTypedArray()
-
-        dialogBinding.btnKeySource.setOnClickListener {
-            dialogBuilder(host)
-                .setTitle(R.string.antisplit_key_source)
-                .setItems(keyLabels) { _, which ->
-                    keySource = keySources[which]
-                    syncDynamicFields()
-                }
-                .show()
+        val openKeystoreManager: (View) -> Unit = {
+            showKeystoreManagerDialog(activeKeystoreId) { selectedId ->
+                activeKeystoreId = selectedId
+                syncDynamicFields()
+            }
         }
-
+        dialogBinding.btnActiveKeystore.setOnClickListener(openKeystoreManager)
+        dialogBinding.btnManageKeystores.setOnClickListener(openKeystoreManager)
         dialogBinding.cbSignApk.setOnCheckedChangeListener { _, _ -> syncDynamicFields() }
-
-        dialogBinding.btnPickKeystore.setOnClickListener {
-            pendingKeystoreTarget = dialogBinding.etKeystorePath
-            keystorePicker.launch(arrayOf("*/*"))
-        }
 
         val dialog = customDialog(host, dialogBinding.root)
         dialogBinding.btnResetSettings.setOnClickListener {
@@ -482,14 +453,233 @@ class AntiSplitFragment : Fragment() {
             config.cleanMeta = dialogBinding.cbCleanMeta.isChecked
             config.promptInstall = dialogBinding.cbPromptInstall.isChecked
             config.signApk = dialogBinding.cbSignApk.isChecked
-            config.keySource = keySource
-            config.customKeystorePath = dialogBinding.etKeystorePath.text.toString().trim()
-            config.customKeystorePass = dialogBinding.etKeystorePass.text.toString()
-            config.customKeyAlias = dialogBinding.etKeyAlias.text.toString().trim()
-            config.customKeyPass = dialogBinding.etKeyPass.text.toString()
+            config.activeKeystoreId = activeKeystoreId
             dialog.dismiss()
         }
-        dialog.setOnDismissListener { pendingKeystoreTarget = null }
+        dialog.show()
+    }
+
+    private fun showKeystoreManagerDialog(
+        initialSelectedId: String,
+        onSelectionChanged: (String) -> Unit
+    ) {
+        val host = activity ?: return
+        val mgrBinding = DialogKeystoreManagerBinding.inflate(layoutInflater)
+        val dialog = customDialog(host, mgrBinding.root)
+        var currentId = initialSelectedId
+
+        fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+        fun renderList() {
+            val container = mgrBinding.llKeystoreList
+            container.removeAllViews()
+            val customItems = KeystoreStore.list(host)
+            if (currentId.isNotEmpty() && customItems.none { it.id == currentId }) {
+                currentId = ""
+                onSelectionChanged("")
+            }
+
+            fun addRow(
+                id: String,
+                title: String,
+                subtitle: String,
+                deletable: Boolean
+            ) {
+                val active = id == currentId
+                val row = LinearLayout(host).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(if (active) R.drawable.bg_input else R.drawable.bg_card)
+                    setPadding(dp(12), dp(10), dp(10), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                    setOnClickListener {
+                        currentId = id
+                        onSelectionChanged(id)
+                        renderList()
+                    }
+                }
+
+                val icon = ImageView(host).apply {
+                    setImageResource(if (active) R.drawable.ic_check else R.drawable.ic_key)
+                    imageTintList = ContextCompat.getColorStateList(
+                        host,
+                        if (active) R.color.teal else R.color.text_secondary
+                    )
+                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+                }
+
+                val textBox = LinearLayout(host).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f
+                    ).apply { marginStart = dp(10) }
+                }
+
+                val tvTitle = TextView(host).apply {
+                    text = title
+                    setTextColor(ContextCompat.getColor(host, R.color.text_primary))
+                    textSize = 14f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                }
+                val tvSub = TextView(host).apply {
+                    text = subtitle
+                    setTextColor(ContextCompat.getColor(host, R.color.text_secondary))
+                    textSize = 11.5f
+                }
+                textBox.addView(tvTitle)
+                textBox.addView(tvSub)
+                row.addView(icon)
+                row.addView(textBox)
+
+                if (deletable) {
+                    val btnDel = ImageButton(host).apply {
+                        setImageResource(R.drawable.ic_delete)
+                        imageTintList = ContextCompat.getColorStateList(host, R.color.pink)
+                        background = null
+                        contentDescription = getString(R.string.antisplit_delete_keystore)
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                        setOnClickListener {
+                            KeystoreStore.delete(host, id)
+                            if (currentId == id) {
+                                currentId = ""
+                                onSelectionChanged("")
+                            }
+                            renderList()
+                        }
+                    }
+                    row.addView(btnDel)
+                }
+                container.addView(row)
+            }
+
+            addRow(
+                id = "",
+                title = getString(R.string.antisplit_key_builtin),
+                subtitle = getString(R.string.antisplit_keystore_builtin_sub),
+                deletable = false
+            )
+
+            if (customItems.isEmpty()) {
+                val hint = TextView(host).apply {
+                    text = getString(R.string.antisplit_keystore_empty)
+                    setTextColor(ContextCompat.getColor(host, R.color.text_offset))
+                    textSize = 12f
+                    setPadding(dp(4), dp(12), dp(4), dp(4))
+                }
+                container.addView(hint)
+            } else {
+                for (item in customItems) {
+                    val exp = dateFmt.format(Date(item.expiresAt))
+                    val org = listOf(item.commonName, item.organization)
+                        .filter { it.isNotBlank() }
+                        .joinToString(", ")
+                    val sub = "Alias: ${item.alias} • RSA-${item.keySize} • Exp: $exp" +
+                        if (org.isNotEmpty()) "\n$org" else ""
+                    addRow(
+                        id = item.id,
+                        title = item.name,
+                        subtitle = sub,
+                        deletable = true
+                    )
+                }
+            }
+        }
+
+        renderList()
+
+        mgrBinding.btnCreateKeystore.setOnClickListener {
+            showCreateKeystoreDialog { created ->
+                currentId = created.id
+                onSelectionChanged(created.id)
+                renderList()
+            }
+        }
+        mgrBinding.btnCloseKeystores.setOnClickListener { dialog.dismiss() }
+        dialog.show()
+    }
+
+    private fun showCreateKeystoreDialog(onCreated: (UserKeystore) -> Unit) {
+        val host = activity ?: return
+        val createBinding = DialogKeystoreCreateBinding.inflate(layoutInflater)
+        createBinding.etKsValidity.setText("10000")
+
+        fun fill(params: KeystoreCreateParams) {
+            createBinding.etKsName.setText(params.name)
+            createBinding.etKsAlias.setText(params.alias)
+            createBinding.etKsStorePass.setText(params.storePassword)
+            createBinding.etKsKeyPass.setText(params.keyPassword)
+            createBinding.etKsValidity.setText(params.validityDays.toString())
+            if (params.keySize == 4096) {
+                createBinding.rbRsa4096.isChecked = true
+            } else {
+                createBinding.rbRsa2048.isChecked = true
+            }
+            createBinding.etKsCn.setText(params.commonName)
+            createBinding.etKsOu.setText(params.orgUnit)
+            createBinding.etKsO.setText(params.organization)
+            createBinding.etKsL.setText(params.locality)
+            createBinding.etKsSt.setText(params.state)
+            createBinding.etKsC.setText(params.country)
+        }
+
+        val dialog = customDialog(host, createBinding.root)
+
+        createBinding.btnKsRandom.setOnClickListener {
+            fill(KeystoreStore.randomParams())
+        }
+        createBinding.btnKsCancel.setOnClickListener { dialog.dismiss() }
+        createBinding.btnKsGenerate.setOnClickListener {
+            val name = createBinding.etKsName.text.toString().trim()
+            val alias = createBinding.etKsAlias.text.toString().trim()
+            val storePass = createBinding.etKsStorePass.text.toString()
+            val keyPass = createBinding.etKsKeyPass.text.toString()
+            val validity = createBinding.etKsValidity.text.toString().trim().toIntOrNull() ?: 0
+            if (name.isEmpty() || alias.isEmpty() || storePass.isEmpty() || validity <= 0) {
+                toast(getString(R.string.antisplit_ks_invalid))
+                return@setOnClickListener
+            }
+
+            val params = KeystoreCreateParams(
+                name = name,
+                alias = alias,
+                storePassword = storePass,
+                keyPassword = keyPass,
+                validityDays = validity,
+                keySize = if (createBinding.rbRsa4096.isChecked) 4096 else 2048,
+                commonName = createBinding.etKsCn.text.toString().trim(),
+                orgUnit = createBinding.etKsOu.text.toString().trim(),
+                organization = createBinding.etKsO.text.toString().trim(),
+                locality = createBinding.etKsL.text.toString().trim(),
+                state = createBinding.etKsSt.text.toString().trim(),
+                country = createBinding.etKsC.text.toString().trim()
+            )
+
+            createBinding.btnKsGenerate.isEnabled = false
+            createBinding.btnKsGenerate.alpha = 0.45f
+            val appCtx = host.applicationContext
+            worker.execute {
+                try {
+                    val created = KeystoreStore.generate(appCtx, params)
+                    activity?.runOnUiThread {
+                        dialog.dismiss()
+                        onCreated(created)
+                        toast("Generated ${created.name}")
+                    }
+                } catch (t: Throwable) {
+                    activity?.runOnUiThread {
+                        createBinding.btnKsGenerate.isEnabled = true
+                        createBinding.btnKsGenerate.alpha = 1f
+                        toast(formatErrorChain(t))
+                    }
+                }
+            }
+        }
         dialog.show()
     }
 

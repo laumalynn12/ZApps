@@ -243,8 +243,9 @@ object AntiSplitEngine {
         options: AntiSplitConfig.Options,
         callback: AntiSplitCallback
     ) {
-        val (privateKey, certs) = loadSigningCredentials(context, options)
-        callback.onLog(LEVEL_INFO, "Signing APK (v1 + v2 + v3)...")
+        val (label, creds) = loadSigningCredentials(context, options)
+        val (privateKey, certs) = creds
+        callback.onLog(LEVEL_INFO, "Signing APK ($label, v1 + v2 + v3)...")
 
         val signerConfig = ApkSigner.SignerConfig.Builder("CERT", privateKey, certs).build()
         ApkSigner.Builder(listOf(signerConfig))
@@ -261,49 +262,33 @@ object AntiSplitEngine {
     private fun loadSigningCredentials(
         context: Context,
         options: AntiSplitConfig.Options
-    ): Pair<PrivateKey, List<X509Certificate>> {
-        if (options.keySource == AntiSplitConfig.KeySource.BUILTIN) {
+    ): Pair<String, Pair<PrivateKey, List<X509Certificate>>> {
+        if (options.activeKeystoreId.isEmpty()) {
             context.assets.open("testkey.p12").use { stream ->
                 val ks = KeyStore.getInstance("PKCS12")
                 val pass = "android".toCharArray()
                 ks.load(stream, pass)
-                return extractKeyAndCerts(ks, "testkey", pass)
+                return "Built-in ZApp Key" to extractKeyAndCerts(ks, "testkey", pass)
             }
         }
 
-        val path = options.customKeystorePath.trim()
-        if (path.isEmpty()) throw IOException("Custom keystore path is empty.")
-        val ksFile = File(path)
-        if (!ksFile.canRead()) throw IOException("Cannot read keystore: $path")
-
-        val storePass = options.customKeystorePass.toCharArray()
-        val keyPass = if (options.customKeyPass.isEmpty()) storePass else options.customKeyPass.toCharArray()
+        val entry = KeystoreStore.findById(context, options.activeKeystoreId)
+            ?: throw IOException("Selected custom keystore no longer exists.")
+        val ksFile = KeystoreStore.keystoreFile(context, entry.fileName)
+        if (!ksFile.canRead()) {
+            throw IOException("Keystore file missing: ${entry.name}")
+        }
         val rawBytes = ksFile.readBytes()
-        if (JksLoader.isJks(rawBytes)) {
-            return JksLoader.load(rawBytes, options.customKeyAlias, storePass, keyPass)
+        val storePass = entry.storePassword.toCharArray()
+        val keyPass = entry.keyPassword.ifEmpty { entry.storePassword }.toCharArray()
+        val creds = if (JksLoader.isJks(rawBytes)) {
+            JksLoader.load(rawBytes, entry.alias, storePass, keyPass)
+        } else {
+            val ks = KeyStore.getInstance("PKCS12")
+            rawBytes.inputStream().use { ks.load(it, storePass) }
+            extractKeyAndCerts(ks, entry.alias, keyPass)
         }
-
-        val ks = loadAnyKeystore(rawBytes, storePass)
-        val alias = options.customKeyAlias.trim().ifEmpty {
-            if (ks.aliases().hasMoreElements()) ks.aliases().nextElement()
-            else throw IOException("Keystore contains no key aliases.")
-        }
-        return extractKeyAndCerts(ks, alias, keyPass)
-    }
-
-    private fun loadAnyKeystore(bytes: ByteArray, password: CharArray): KeyStore {
-        val types = listOf("PKCS12", "BKS", "JKS")
-        var lastError: Exception? = null
-        for (type in types) {
-            try {
-                val ks = KeyStore.getInstance(type)
-                bytes.inputStream().use { ks.load(it, password) }
-                return ks
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw IOException("Failed to open keystore (${lastError?.message})")
+        return "${entry.name} (${entry.alias})" to creds
     }
 
     private fun extractKeyAndCerts(

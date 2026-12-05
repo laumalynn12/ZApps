@@ -27,16 +27,6 @@ class AntiSplitConfig(context: Context) {
         }
     }
 
-    enum class KeySource(val prefValue: String) {
-        BUILTIN("builtin"),
-        CUSTOM("custom");
-
-        companion object {
-            fun fromPref(value: String?): KeySource =
-                entries.firstOrNull { it.prefValue == value } ?: BUILTIN
-        }
-    }
-
     data class Options(
         val splitMode: SplitMode = SplitMode.DEVICE,
         val nativeLibsMode: NativeLibsMode = NativeLibsMode.ORIGINAL,
@@ -44,11 +34,7 @@ class AntiSplitConfig(context: Context) {
         val cleanMeta: Boolean = true,
         val promptInstall: Boolean = true,
         val signApk: Boolean = true,
-        val keySource: KeySource = KeySource.BUILTIN,
-        val customKeystorePath: String = "",
-        val customKeystorePass: String = "",
-        val customKeyAlias: String = "",
-        val customKeyPass: String = ""
+        val activeKeystoreId: String = ""
     )
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -66,14 +52,9 @@ class AntiSplitConfig(context: Context) {
     var promptInstall by boolPref("prompt_install", true)
     var signApk by boolPref("sign_apk", true)
 
-    var keySource: KeySource
-        get() = KeySource.fromPref(prefs.getString("key_source", KeySource.BUILTIN.prefValue))
-        set(value) = prefs.edit().putString("key_source", value.prefValue).apply()
-
-    var customKeystorePath by strPref("custom_keystore_path", "")
-    var customKeystorePass by strPref("custom_keystore_pass", "")
-    var customKeyAlias by strPref("custom_key_alias", "")
-    var customKeyPass by strPref("custom_key_pass", "")
+    var activeKeystoreId: String
+        get() = prefs.getString("active_keystore_id", "") ?: ""
+        set(value) = prefs.edit().putString("active_keystore_id", value).apply()
 
     fun reset() {
         splitMode = SplitMode.DEVICE
@@ -82,11 +63,7 @@ class AntiSplitConfig(context: Context) {
         cleanMeta = true
         promptInstall = true
         signApk = true
-        keySource = KeySource.BUILTIN
-        customKeystorePath = ""
-        customKeystorePass = ""
-        customKeyAlias = ""
-        customKeyPass = ""
+        activeKeystoreId = ""
     }
 
     fun snapshot(): Options = Options(
@@ -96,11 +73,7 @@ class AntiSplitConfig(context: Context) {
         cleanMeta = cleanMeta,
         promptInstall = promptInstall,
         signApk = signApk,
-        keySource = keySource,
-        customKeystorePath = customKeystorePath,
-        customKeystorePass = customKeystorePass,
-        customKeyAlias = customKeyAlias,
-        customKeyPass = customKeyPass
+        activeKeystoreId = activeKeystoreId
     )
 
     private fun boolPref(key: String, default: Boolean) =
@@ -113,18 +86,6 @@ class AntiSplitConfig(context: Context) {
                 property: kotlin.reflect.KProperty<*>,
                 value: Boolean
             ) = prefs.edit().putBoolean(key, value).apply()
-        }
-
-    private fun strPref(key: String, default: String) =
-        object : kotlin.properties.ReadWriteProperty<AntiSplitConfig, String> {
-            override fun getValue(thisRef: AntiSplitConfig, property: kotlin.reflect.KProperty<*>) =
-                prefs.getString(key, default) ?: default
-
-            override fun setValue(
-                thisRef: AntiSplitConfig,
-                property: kotlin.reflect.KProperty<*>,
-                value: String
-            ) = prefs.edit().putString(key, value).apply()
         }
 
     companion object {

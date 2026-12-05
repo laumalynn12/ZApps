@@ -30,13 +30,32 @@
 
     <string name="antisplit_section_signing">Output Signing</string>
     <string name="antisplit_sign_apk">Sign Output APK (v1 + v2 + v3)</string>
-    <string name="antisplit_key_source">Keystore</string>
+    <string name="antisplit_active_keystore">Active Keystore</string>
     <string name="antisplit_key_builtin">Built-in ZApp Key</string>
-    <string name="antisplit_key_custom">Custom Keystore</string>
-    <string name="antisplit_keystore_path">Keystore path (.jks / .p12 / .bks)</string>
-    <string name="antisplit_keystore_pass">Store password</string>
-    <string name="antisplit_key_alias">Key alias (optional for first)</string>
-    <string name="antisplit_key_pass">Key password (optional)</string>
+    <string name="antisplit_manage_keystores">Keystores</string>
+    <string name="antisplit_keystore_manager">Keystore Manager</string>
+    <string name="antisplit_keystore_builtin_sub">Default debug key bundled with ZApp</string>
+    <string name="antisplit_keystore_empty">No custom keystores yet. Tap CREATE to generate one.</string>
+    <string name="antisplit_create_keystore">CREATE</string>
+    <string name="antisplit_close">CLOSE</string>
+    <string name="antisplit_delete_keystore">Delete keystore</string>
+
+    <string name="antisplit_create_title">Create Keystore</string>
+    <string name="antisplit_ks_name">Keystore name (e.g. my_release)</string>
+    <string name="antisplit_ks_alias">Key alias (e.g. key0)</string>
+    <string name="antisplit_ks_store_pass">Store password</string>
+    <string name="antisplit_ks_key_pass">Key password (blank = same as store)</string>
+    <string name="antisplit_ks_validity">Validity (days)</string>
+    <string name="antisplit_ks_key_size">Key size</string>
+    <string name="antisplit_ks_cn">Common Name (CN)</string>
+    <string name="antisplit_ks_ou">Organizational Unit (OU)</string>
+    <string name="antisplit_ks_o">Organization (O)</string>
+    <string name="antisplit_ks_l">City / Locality (L)</string>
+    <string name="antisplit_ks_st">State / Province (ST)</string>
+    <string name="antisplit_ks_c">Country code (C, 2 letters)</string>
+    <string name="antisplit_random">RANDOM</string>
+    <string name="antisplit_generate">GENERATE</string>
+    <string name="antisplit_ks_invalid">Fill name, alias, password, and valid days.</string>
 
     <string name="antisplit_save">SAVE</string>
     <string name="antisplit_reset">RESET</string>
