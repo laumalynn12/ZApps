@@ -114,12 +114,13 @@ object DexOnCreateInjector {
         targetDescriptor: String,
         entryClassDescriptor: String,
         methodName: String,
+        paramDescriptor: String = "Landroid/content/Context;",
         timing: InjectTiming
     ): DexInjectResult? {
         val ref = ImmutableMethodReference(
             entryClassDescriptor,
             methodName,
-            listOf("Landroid/content/Context;"),
+            listOf(paramDescriptor),
             "V"
         )
         return injectSpecIntoDexBytes(

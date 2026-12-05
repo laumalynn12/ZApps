@@ -19,9 +19,15 @@
     <string name="inject_timing_after">After super.onCreate (Safe default)</string>
     <string name="inject_timing_before">Before super.onCreate</string>
 
-    <string name="inject_section_modmenu">Mod Menu APK Mode (LGL)</string>
-    <string name="inject_modmenu_start">Start (With overlay permission + Service)</string>
+    <string name="inject_section_modmenu">Mod Menu APK Mode (LGL / R3DNETWORK)</string>
+    <string name="inject_modmenu_auto">Auto (Loader Remap -&gt; Main.Start)</string>
+    <string name="inject_modmenu_main">Main.Start (Direct load, no Remap)</string>
     <string name="inject_modmenu_noperm">StartWithoutPermission (Activity only)</string>
+    <string name="inject_modmenu_custom">Custom Entry Method</string>
+    <string name="inject_mod_entry_hint">Class#Method (e.g. com.mod.Loader#Init)</string>
+    <string name="inject_scan_mod_entry">Scan entry methods from Mod Menu APK</string>
+    <string name="inject_picker_mod_title">Entry Methods in Mod Menu APK</string>
+    <string name="inject_picker_select_mod_first">Select a Mod Menu APK in input 2 first.</string>
 
     <string name="inject_auto_install">Auto-install after inject</string>
     <string name="inject_scan_apk">Scan classes from APK</string>

@@ -1,5 +1,7 @@
 package com.zapp.app.inject
 
+import android.content.Context
+import android.net.Uri
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
@@ -9,61 +11,123 @@ import com.android.tools.smali.dexlib2.writer.pool.DexPool
 import com.reandroid.apk.ApkModule
 import com.reandroid.app.AndroidManifest
 import com.reandroid.arsc.chunk.xml.AndroidManifestBlock
+import com.reandroid.arsc.chunk.xml.ResXmlElement
+import com.reandroid.arsc.value.ValueType
 import com.reandroid.archive.ByteInputSource
 import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitEngine.LEVEL_INFO
 import com.zapp.app.antisplit.AntiSplitEngine.LEVEL_WARN
 import com.zapp.app.antisplit.SplitSelector
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
-data class ModMenuEntryPoint(
+data class ModMenuEntryMethod(
     val classDescriptor: String,
-    val hasStart: Boolean,
-    val hasStartWithoutPermission: Boolean
-)
+    val methodName: String,
+    val paramDescriptor: String,
+    val badge: String,
+    val rank: Int
+) {
+    val displaySpec: String
+        get() {
+            val fqcn = classDescriptor.removePrefix("L").removeSuffix(";").replace('/', '.')
+            val argShort = paramDescriptor.removePrefix("L").removeSuffix(";").substringAfterLast('/')
+            return "$fqcn#$methodName($argShort)"
+        }
+}
 
 data class ModMenuBundle(
-    val entryPoint: ModMenuEntryPoint,
-    val services: List<String>,
-    val wantsOverlayPermission: Boolean,
-    val wantsInternetPermission: Boolean,
+    val methods: List<ModMenuEntryMethod>,
+    val permissions: List<String>,
+    val services: List<ResXmlElement>,
+    val receivers: List<ResXmlElement>,
+    val metaData: List<ResXmlElement>,
+    val modPackageName: String?,
     val dexFiles: List<ByteArray>,
     val abiLibs: Map<String, List<Pair<String, ByteArray>>>,
     val assets: Map<String, ByteArray>
 )
 
-// Handles LGL-style Mod Menu APK inspection, ABI-matched .so copy, DEX append, and Manifest updates.
+data class ModMenuInjectionPlan(
+    val entryClassDescriptor: String,
+    val methodName: String,
+    val paramDescriptor: String,
+    val usesLoaderRemap: Boolean
+)
+
+// Handles universal Mod Menu APK (LGL, R3DNETWORK, custom forks) inspection, DEX merge, and Manifest sync.
 object ModMenuApkInjector {
 
     private const val ATTR_ANDROID_NAME = 0x01010003
-    private const val ATTR_ANDROID_ENABLED = 0x0101000e
-    private const val ATTR_ANDROID_STOP_WITH_TASK = 0x0101036a
     private const val PERM_OVERLAY = "android.permission.SYSTEM_ALERT_WINDOW"
-    private const val PERM_INTERNET = "android.permission.INTERNET"
+    private const val CTX_DESC = "Landroid/content/Context;"
+    private const val ACT_DESC = "Landroid/app/Activity;"
 
     private val DEX_NAME_REGEX = Regex("^classes(\\d*)\\.dex$")
-    private val CONTEXT_PARAM = listOf("Landroid/content/Context;")
+    private val NOISE_PREFIXES = arrayOf(
+        "Ljava/", "Ljavax/", "Lkotlin/", "Lkotlinx/", "Ldalvik/", "Lsun/",
+        "Landroidx/", "Landroid/support/", "Lcom/android/vending/", "Lorg/jetbrains/"
+    )
+
+    fun scanEntryMethodCandidates(
+        context: Context,
+        typedPath: String,
+        uri: Uri?,
+        cancel: AtomicBoolean = AtomicBoolean(false)
+    ): List<ModMenuEntryMethod> {
+        var manifestBytes: ByteArray? = null
+        val dexEntries = ArrayList<Pair<String, ByteArray>>()
+
+        val direct = typedPath.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile && it.canRead() }
+        if (direct != null) {
+            ZipFile(direct).use { zip ->
+                zip.getEntry("AndroidManifest.xml")?.let { e ->
+                    manifestBytes = zip.getInputStream(e).use { it.readBytes() }
+                }
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    checkCancelled(cancel)
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory && DEX_NAME_REGEX.matches(entry.name)) {
+                        dexEntries.add(entry.name to zip.getInputStream(entry).use { it.readBytes() })
+                    }
+                }
+            }
+        } else {
+            val safeUri = uri ?: throw IllegalArgumentException("Select a Mod Menu APK first.")
+            context.contentResolver.openInputStream(safeUri)?.use { raw ->
+                readManifestAndDexFromStream(raw, dexEntries, cancel)?.let { manifestBytes = it }
+            } ?: throw IllegalStateException("Unable to open Mod Menu APK.")
+        }
+
+        dexEntries.sortBy { dexOrderKey(it.first) }
+        val modPkg = parseManifestPackage(manifestBytes)
+        return scanStaticEntryMethods(dexEntries.map { it.second }, modPkg, cancel)
+    }
 
     fun injectIntoModule(
         targetModule: ApkModule,
         modApkFile: File,
-        targetDescriptor: String,
         targetAbis: Set<String>,
         existingDexEntries: List<Pair<String, ByteArray>>,
         options: InjectConfig.Options,
         cancel: AtomicBoolean,
         callback: AntiSplitCallback
-    ): Pair<String, String> {
+    ): ModMenuInjectionPlan {
         val bundle = inspectModMenuApk(modApkFile, cancel)
-        val entryDesc = bundle.entryPoint.classDescriptor
-        val launchMethod = resolveLaunchMethod(bundle.entryPoint, options.modMenuMode, callback)
+        val chosenEntry = resolveEntryMethod(bundle, options, callback)
+        val usesRemap = chosenEntry.classDescriptor.endsWith("/Loader;") ||
+            bundle.abiLibs.values.flatten().any { it.first.equals("libLoader.so", ignoreCase = true) }
 
-        callback.onLog(LEVEL_INFO, "Detected Mod Menu entry: $entryDesc->$launchMethod(Context)")
+        callback.onLog(LEVEL_INFO, "Mod Menu hook target: ${chosenEntry.displaySpec}")
 
         val chosenAbis = selectMatchingAbis(targetAbis, bundle.abiLibs.keys)
         if (chosenAbis.isEmpty()) {
@@ -113,16 +177,22 @@ object ModMenuApkInjector {
             callback.onLog(LEVEL_WARN, "All Mod Menu classes already existed in target DEX.")
         }
 
-        if (options.modMenuMode == ModMenuLaunchMode.START_OVERLAY) {
-            patchTargetManifestForOverlay(targetModule, bundle, callback)
-        } else if (options.targetMode == TargetEntryMode.APPLICATION) {
+        val isNoPermMode = options.modMenuMode == ModMenuLaunchMode.START_WITHOUT_PERMISSION ||
+            chosenEntry.methodName == "StartWithoutPermission"
+        if (isNoPermMode && options.targetMode == TargetEntryMode.APPLICATION) {
             callback.onLog(
                 LEVEL_WARN,
                 "StartWithoutPermission expects an Activity context; Application.onCreate may fail."
             )
         }
+        patchTargetManifest(targetModule, bundle, skipOverlay = isNoPermMode, callback = callback)
 
-        return entryDesc to launchMethod
+        return ModMenuInjectionPlan(
+            entryClassDescriptor = chosenEntry.classDescriptor,
+            methodName = chosenEntry.methodName,
+            paramDescriptor = chosenEntry.paramDescriptor,
+            usesLoaderRemap = usesRemap && chosenEntry.classDescriptor.endsWith("/Loader;")
+        )
     }
 
     fun inspectModMenuApk(modApkFile: File, cancel: AtomicBoolean = AtomicBoolean(false)): ModMenuBundle {
@@ -165,47 +235,147 @@ object ModMenuApkInjector {
         rawDex.sortBy { dexOrderKey(it.first) }
         val dexBuffers = rawDex.map { it.second }
 
-        val entryPoint = findModMenuEntryPoint(dexBuffers, cancel)
-            ?: throw IOException(
-                "Could not find static Start(Context) or StartWithoutPermission(Context) in Mod Menu APK."
-            )
+        val parsedManifest = parseModManifest(manifestBytes)
+        val methods = scanStaticEntryMethods(dexBuffers, parsedManifest.packageName, cancel)
 
-        val manifestInfo = parseModMenuManifest(manifestBytes, dexBuffers)
         return ModMenuBundle(
-            entryPoint = entryPoint,
-            services = manifestInfo.services,
-            wantsOverlayPermission = manifestInfo.wantsOverlay,
-            wantsInternetPermission = manifestInfo.wantsInternet,
+            methods = methods,
+            permissions = parsedManifest.permissions,
+            services = parsedManifest.services,
+            receivers = parsedManifest.receivers,
+            metaData = parsedManifest.metaData,
+            modPackageName = parsedManifest.packageName,
             dexFiles = dexBuffers,
             abiLibs = abiLibs,
             assets = assets
         )
     }
 
-    internal fun findModMenuEntryPoint(
+    internal fun scanStaticEntryMethods(
         dexBuffers: List<ByteArray>,
+        modPackageName: String? = null,
         cancel: AtomicBoolean = AtomicBoolean(false)
-    ): ModMenuEntryPoint? {
-        val candidates = ArrayList<ModMenuEntryPoint>()
+    ): List<ModMenuEntryMethod> {
+        val found = ArrayList<ModMenuEntryMethod>()
+        val appPrefix = modPackageName?.let { "L${it.replace('.', '/')}/" }
+
         for (dexBytes in dexBuffers) {
             checkCancelled(cancel)
             val dex = DexBackedDexFile.fromInputStream(Opcodes.getDefault(), ByteArrayInputStream(dexBytes))
             for (cls in dex.classes) {
-                var hasStart = false
-                var hasNoPerm = false
+                val type = cls.type
+                if (NOISE_PREFIXES.any { type.startsWith(it) }) continue
                 for (m in cls.directMethods) {
                     if (!AccessFlags.STATIC.isSet(m.accessFlags)) continue
-                    if (m.returnType != "V" || m.parameterTypes != CONTEXT_PARAM) continue
-                    if (m.name == "Start") hasStart = true
-                    if (m.name == "StartWithoutPermission") hasNoPerm = true
-                }
-                if (hasStart || hasNoPerm) {
-                    candidates.add(ModMenuEntryPoint(cls.type, hasStart, hasNoPerm))
+                    if (m.returnType != "V") continue
+                    val params = m.parameterTypes
+                    if (params.size != 1) continue
+                    val paramDesc = params[0].toString()
+                    if (paramDesc != CTX_DESC && paramDesc != ACT_DESC) continue
+
+                    val (rank, badge) = classifyCandidate(type, m.name, paramDesc, appPrefix)
+                    found.add(ModMenuEntryMethod(type, m.name, paramDesc, badge, rank))
                 }
             }
         }
-        return candidates.firstOrNull { it.classDescriptor.endsWith("/Main;") }
-            ?: candidates.firstOrNull()
+
+        found.sortWith(
+            compareBy<ModMenuEntryMethod> { it.rank }
+                .thenBy { it.classDescriptor }
+                .thenBy { it.methodName }
+        )
+        return found
+    }
+
+    private fun classifyCandidate(
+        classDesc: String,
+        methodName: String,
+        paramDesc: String,
+        appPrefix: String?
+    ): Pair<Int, String> {
+        val simpleClass = classDesc.removeSuffix(";").substringAfterLast('/')
+        return when {
+            simpleClass == "Loader" && methodName == "Start" -> 0 to "Loader Remap"
+            simpleClass == "Main" && methodName == "Start" -> 1 to "Main Start"
+            methodName == "Start" -> 2 to "Start"
+            methodName == "StartWithoutPermission" -> 3 to "No Overlay"
+            appPrefix != null && classDesc.startsWith(appPrefix) -> {
+                val arg = if (paramDesc == ACT_DESC) "Activity" else "Context"
+                4 to "App Static ($arg)"
+            }
+            else -> {
+                val arg = if (paramDesc == ACT_DESC) "Activity" else "Context"
+                5 to "Static ($arg)"
+            }
+        }
+    }
+
+    internal fun parseCustomEntrySpec(rawSpec: String): Triple<String, String, String>? {
+        val trimmed = rawSpec.trim()
+        if (trimmed.isEmpty()) return null
+        val hashIdx = trimmed.indexOf('#')
+        if (hashIdx <= 0) return null
+        val classPart = trimmed.substring(0, hashIdx).trim()
+        val tail = trimmed.substring(hashIdx + 1).trim()
+        val parenIdx = tail.indexOf('(')
+        val methodName = (if (parenIdx >= 0) tail.substring(0, parenIdx) else tail).trim()
+        if (methodName.isEmpty()) return null
+        val paramDesc = if (parenIdx >= 0 && tail.contains("Activity")) ACT_DESC else CTX_DESC
+        val classDesc = DexOnCreateInjector.normalizeClassDescriptor(classPart)
+        return Triple(classDesc, methodName, paramDesc)
+    }
+
+    private fun resolveEntryMethod(
+        bundle: ModMenuBundle,
+        options: InjectConfig.Options,
+        callback: AntiSplitCallback
+    ): ModMenuEntryMethod {
+        val all = bundle.methods
+        if (options.modMenuMode == ModMenuLaunchMode.CUSTOM) {
+            val parsed = parseCustomEntrySpec(options.customModEntry)
+                ?: throw IOException(
+                    "Invalid Custom Mod Entry format. Use Class#Method (e.g. com.mod.Loader#Init) or pick via Scan APK."
+                )
+            val matched = all.firstOrNull {
+                it.classDescriptor == parsed.first &&
+                    it.methodName == parsed.second &&
+                    it.paramDescriptor == parsed.third
+            } ?: ModMenuEntryMethod(parsed.first, parsed.second, parsed.third, "Custom", 0)
+            return matched
+        }
+
+        if (all.isEmpty()) {
+            throw IOException(
+                "No static (Context) or (Activity) entry method found in Mod Menu APK (possibly minified without keep rules)."
+            )
+        }
+
+        return when (options.modMenuMode) {
+            ModMenuLaunchMode.AUTO_START -> {
+                all.firstOrNull { it.classDescriptor.endsWith("/Loader;") && it.methodName == "Start" }
+                    ?: all.firstOrNull { it.classDescriptor.endsWith("/Main;") && it.methodName == "Start" }
+                    ?: all.firstOrNull { it.methodName == "Start" }
+                    ?: all.first()
+            }
+            ModMenuLaunchMode.MAIN_START -> {
+                all.firstOrNull { it.classDescriptor.endsWith("/Main;") && it.methodName == "Start" }
+                    ?: all.firstOrNull { it.methodName == "Start" && !it.classDescriptor.endsWith("/Loader;") }
+                    ?: all.firstOrNull { it.methodName == "Start" }
+                    ?: all.first()
+            }
+            ModMenuLaunchMode.START_WITHOUT_PERMISSION -> {
+                all.firstOrNull { it.methodName == "StartWithoutPermission" }
+                    ?: run {
+                        val fallback = all.firstOrNull { it.methodName == "Start" } ?: all.first()
+                        callback.onLog(
+                            LEVEL_WARN,
+                            "StartWithoutPermission not found; falling back to ${fallback.displaySpec}."
+                        )
+                        fallback
+                    }
+            }
+            ModMenuLaunchMode.CUSTOM -> all.first()
+        }
     }
 
     internal fun selectMatchingAbis(targetAbis: Set<String>, modAbis: Set<String>): List<String> {
@@ -232,118 +402,206 @@ object ModMenuApkInjector {
         return Triple(name, store.data, dex.classes.size)
     }
 
-    private fun resolveLaunchMethod(
-        entry: ModMenuEntryPoint,
-        mode: ModMenuLaunchMode,
-        callback: AntiSplitCallback
-    ): String {
-        return when (mode) {
-            ModMenuLaunchMode.START_OVERLAY -> {
-                when {
-                    entry.hasStart -> "Start"
-                    entry.hasStartWithoutPermission -> {
-                        callback.onLog(LEVEL_WARN, "Start(Context) not found; falling back to StartWithoutPermission.")
-                        "StartWithoutPermission"
-                    }
-                    else -> throw IOException("Mod Menu entry class lacks Start(Context).")
-                }
-            }
-            ModMenuLaunchMode.START_WITHOUT_PERMISSION -> {
-                when {
-                    entry.hasStartWithoutPermission -> "StartWithoutPermission"
-                    entry.hasStart -> {
-                        callback.onLog(LEVEL_WARN, "StartWithoutPermission not found; falling back to Start.")
-                        "Start"
-                    }
-                    else -> throw IOException("Mod Menu entry class lacks StartWithoutPermission(Context).")
-                }
-            }
-        }
-    }
-
-    private fun patchTargetManifestForOverlay(
+    private fun patchTargetManifest(
         module: ApkModule,
         bundle: ModMenuBundle,
+        skipOverlay: Boolean,
         callback: AntiSplitCallback
     ) {
         if (!module.hasAndroidManifest()) {
-            callback.onLog(LEVEL_WARN, "Target APK has no AndroidManifest.xml; overlay manifest edits skipped.")
+            callback.onLog(LEVEL_WARN, "Target APK has no AndroidManifest.xml; manifest sync skipped.")
             return
         }
-        val manifest = module.androidManifest
-        if (bundle.wantsOverlayPermission || bundle.entryPoint.hasStart) {
-            manifest.addUsesPermission(PERM_OVERLAY)
-            callback.onLog(LEVEL_INFO, "Manifest permission ensured: $PERM_OVERLAY")
+        val targetManifest = module.androidManifest
+        val existingPerms = targetManifest.usesPermissions.toHashSet()
+        for (perm in bundle.permissions) {
+            if (skipOverlay && perm == PERM_OVERLAY) continue
+            if (perm !in existingPerms) {
+                targetManifest.addUsesPermission(perm)
+                existingPerms.add(perm)
+                callback.onLog(LEVEL_INFO, "Manifest permission added: $perm")
+            }
         }
-        if (bundle.wantsInternetPermission) {
-            manifest.addUsesPermission(PERM_INTERNET)
-            callback.onLog(LEVEL_INFO, "Manifest permission ensured: $PERM_INTERNET")
+        if (!skipOverlay && bundle.permissions.isEmpty()) {
+            targetManifest.addUsesPermission(PERM_OVERLAY)
         }
 
-        val servicesToAdd = bundle.services.ifEmpty {
-            listOf(bundle.entryPoint.classDescriptor.removePrefix("L").removeSuffix(";").replace('/', '.')
-                .substringBeforeLast('.') + ".Launcher")
-        }
-        for (serviceFqcn in servicesToAdd) {
-            val el = manifest.getOrCreateNamedElement(
-                AndroidManifest.PATH_APPLICATION.element(AndroidManifest.TAG_service),
-                serviceFqcn
-            )
-            el.getOrCreateAndroidAttribute("enabled", ATTR_ANDROID_ENABLED).setValueAsBoolean(true)
-            el.getOrCreateAndroidAttribute(AndroidManifest.NAME_exported, AndroidManifest.ID_exported)
-                .setValueAsBoolean(false)
-            el.getOrCreateAndroidAttribute("stopWithTask", ATTR_ANDROID_STOP_WITH_TASK)
-                .setValueAsBoolean(true)
-            callback.onLog(LEVEL_INFO, "Manifest service ensured: $serviceFqcn")
-        }
+        val modPkg = bundle.modPackageName
+        val copyServiceList = if (skipOverlay) emptyList() else bundle.services
+        copyComponents(
+            targetManifest = targetManifest,
+            tag = AndroidManifest.TAG_service,
+            sources = copyServiceList,
+            modPackageName = modPkg,
+            defaultExportedFalse = true,
+            callback = callback
+        )
+        copyComponents(
+            targetManifest = targetManifest,
+            tag = AndroidManifest.TAG_receiver,
+            sources = bundle.receivers,
+            modPackageName = modPkg,
+            defaultExportedFalse = true,
+            callback = callback
+        )
+        copyScalarMetaData(targetManifest, bundle.metaData, callback)
         module.refreshManifest()
     }
 
-    private data class ModManifestInfo(
-        val services: List<String>,
-        val wantsOverlay: Boolean,
-        val wantsInternet: Boolean
+    private fun copyComponents(
+        targetManifest: AndroidManifestBlock,
+        tag: String,
+        sources: List<ResXmlElement>,
+        modPackageName: String?,
+        defaultExportedFalse: Boolean,
+        callback: AntiSplitCallback
+    ) {
+        for (src in sources) {
+            val rawName = src.searchAttributeByResourceId(ATTR_ANDROID_NAME)?.valueAsString
+                ?.takeIf { it.isNotBlank() } ?: continue
+            val fqcn = resolveFqcn(rawName, modPackageName)
+            val dst = targetManifest.getOrCreateNamedElement(
+                AndroidManifest.PATH_APPLICATION.element(tag),
+                fqcn
+            )
+            copyScalarAttributes(src, dst)
+            if (defaultExportedFalse && dst.searchAttributeByResourceId(AndroidManifest.ID_exported) == null) {
+                dst.getOrCreateAndroidAttribute(AndroidManifest.NAME_exported, AndroidManifest.ID_exported)
+                    .setValueAsBoolean(false)
+            }
+            callback.onLog(LEVEL_INFO, "Manifest <$tag> synced: $fqcn")
+        }
+    }
+
+    private fun copyScalarMetaData(
+        targetManifest: AndroidManifestBlock,
+        metaList: List<ResXmlElement>,
+        callback: AntiSplitCallback
+    ) {
+        for (src in metaList) {
+            val rawName = src.searchAttributeByResourceId(ATTR_ANDROID_NAME)?.valueAsString
+                ?.takeIf { it.isNotBlank() } ?: continue
+            if (rawName.startsWith("com.android.vending.") || rawName.startsWith("com.android.stamp.")) continue
+            val valAttr = src.searchAttributeByResourceId(AndroidManifest.ID_value) ?: continue
+            if (!isScalarValueType(valAttr.valueType)) continue
+
+            val dst = targetManifest.getOrCreateNamedElement(
+                AndroidManifest.PATH_APPLICATION_META_DATA,
+                rawName
+            )
+            copyScalarAttributes(src, dst)
+            callback.onLog(LEVEL_INFO, "Manifest <meta-data> synced: $rawName")
+        }
+    }
+
+    private fun copyScalarAttributes(src: ResXmlElement, dst: ResXmlElement) {
+        val attrs = src.attributes
+        while (attrs.hasNext()) {
+            val srcAttr = attrs.next()
+            if (srcAttr.nameId == ATTR_ANDROID_NAME) continue
+            val vt = srcAttr.valueType
+            if (!isScalarValueType(vt)) continue
+            val attrName = srcAttr.name?.takeIf { it.isNotBlank() } ?: continue
+            val dstAttr = if (srcAttr.nameId != 0) {
+                dst.getOrCreateAndroidAttribute(attrName, srcAttr.nameId)
+            } else {
+                dst.getOrCreateAttribute(attrName, 0)
+            }
+            when (vt) {
+                ValueType.STRING -> dstAttr.setValueAsString(srcAttr.valueAsString)
+                ValueType.INT_BOOLEAN -> dstAttr.setValueAsBoolean(srcAttr.valueAsBoolean)
+                ValueType.INT_DEC, ValueType.INT_HEX -> {
+                    dstAttr.setValueType(vt)
+                    dstAttr.setData(srcAttr.data)
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun isScalarValueType(vt: ValueType?): Boolean {
+        return vt == ValueType.STRING ||
+            vt == ValueType.INT_BOOLEAN ||
+            vt == ValueType.INT_DEC ||
+            vt == ValueType.INT_HEX
+    }
+
+    private data class ParsedModManifest(
+        val packageName: String?,
+        val permissions: List<String>,
+        val services: List<ResXmlElement>,
+        val receivers: List<ResXmlElement>,
+        val metaData: List<ResXmlElement>
     )
 
-    private fun parseModMenuManifest(manifestBytes: ByteArray?, dexBuffers: List<ByteArray>): ModManifestInfo {
-        val services = ArrayList<String>()
-        var wantsOverlay = true
-        var wantsInternet = false
+    private fun parseModManifest(manifestBytes: ByteArray?): ParsedModManifest {
+        if (manifestBytes == null) {
+            return ParsedModManifest(null, listOf(PERM_OVERLAY), emptyList(), emptyList(), emptyList())
+        }
+        return try {
+            val manifest = AndroidManifestBlock.load(ByteArrayInputStream(manifestBytes))
+            ParsedModManifest(
+                packageName = manifest.packageName?.takeIf { it.isNotBlank() },
+                permissions = manifest.usesPermissions.filter { it.isNotBlank() },
+                services = manifest.listApplicationElementsByTag(AndroidManifest.TAG_service),
+                receivers = manifest.listApplicationElementsByTag(AndroidManifest.TAG_receiver),
+                metaData = manifest.listApplicationElementsByTag(AndroidManifest.TAG_meta_data)
+            )
+        } catch (_: Exception) {
+            ParsedModManifest(null, listOf(PERM_OVERLAY), emptyList(), emptyList(), emptyList())
+        }
+    }
 
-        if (manifestBytes != null) {
-            try {
-                val manifest = AndroidManifestBlock.load(ByteArrayInputStream(manifestBytes))
-                val pkg = manifest.packageName
-                val perms = manifest.usesPermissions.toSet()
-                wantsOverlay = PERM_OVERLAY in perms
-                wantsInternet = PERM_INTERNET in perms
+    private fun parseManifestPackage(manifestBytes: ByteArray?): String? {
+        if (manifestBytes == null) return null
+        return try {
+            AndroidManifestBlock.load(ByteArrayInputStream(manifestBytes)).packageName?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-                for (el in manifest.listApplicationElementsByTag(AndroidManifest.TAG_service)) {
-                    val raw = el.searchAttributeByResourceId(ATTR_ANDROID_NAME)?.valueAsString
-                        ?.takeIf { it.isNotBlank() } ?: continue
-                    val fqcn = when {
-                        raw.startsWith(".") && !pkg.isNullOrBlank() -> "$pkg$raw"
-                        '.' !in raw && !pkg.isNullOrBlank() -> "$pkg.$raw"
-                        else -> raw
+    private fun readManifestAndDexFromStream(
+        raw: InputStream,
+        dexOut: MutableList<Pair<String, ByteArray>>,
+        cancel: AtomicBoolean
+    ): ByteArray? {
+        var manifestBytes: ByteArray? = null
+        ZipInputStream(BufferedInputStream(raw, 64 * 1024)).use { zin ->
+            while (true) {
+                checkCancelled(cancel)
+                val entry = zin.nextEntry ?: break
+                if (!entry.isDirectory) {
+                    val name = entry.name
+                    when {
+                        name == "AndroidManifest.xml" -> manifestBytes = readZipBytes(zin)
+                        DEX_NAME_REGEX.matches(name) -> dexOut.add(name to readZipBytes(zin))
                     }
-                    if (fqcn !in services) services.add(fqcn)
                 }
-            } catch (_: Exception) {
-                // Fallback to DEX service discovery below.
+                zin.closeEntry()
             }
         }
+        return manifestBytes
+    }
 
-        if (services.isEmpty()) {
-            for (dexBytes in dexBuffers) {
-                val dex = DexBackedDexFile.fromInputStream(Opcodes.getDefault(), ByteArrayInputStream(dexBytes))
-                for (cls in dex.classes) {
-                    if (cls.superclass == "Landroid/app/Service;") {
-                        services.add(cls.type.removePrefix("L").removeSuffix(";").replace('/', '.'))
-                    }
-                }
-            }
+    private fun readZipBytes(zin: ZipInputStream): ByteArray {
+        val out = ByteArrayOutputStream(32 * 1024)
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = zin.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
         }
-        return ModManifestInfo(services, wantsOverlay, wantsInternet)
+        return out.toByteArray()
+    }
+
+    private fun resolveFqcn(raw: String, packageName: String?): String {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.startsWith(".") && !packageName.isNullOrBlank() -> "$packageName$trimmed"
+            '.' !in trimmed && !packageName.isNullOrBlank() -> "$packageName.$trimmed"
+            else -> trimmed
+        }
     }
 
     private fun collectExistingClassDescriptors(

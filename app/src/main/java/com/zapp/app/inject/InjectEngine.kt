@@ -6,6 +6,7 @@ import com.reandroid.apk.ApkModule
 import com.reandroid.archive.ByteInputSource
 import com.reandroid.archive.InputSource
 import com.zapp.app.antisplit.AntiSplitCallback
+import com.zapp.app.antisplit.AntiSplitConfig.NativeLibsMode
 import com.zapp.app.antisplit.AntiSplitEngine.LEVEL_DONE
 import com.zapp.app.antisplit.AntiSplitEngine.LEVEL_INFO
 import com.zapp.app.antisplit.AntiSplitEngine.LEVEL_OUT
@@ -75,6 +76,7 @@ object InjectEngine {
             patchDexOnCreate(module, targetDescriptor, options.timing, callback) { dexBytes ->
                 DexOnCreateInjector.injectIntoDexBytes(dexBytes, targetDescriptor, libName, options.timing)
             }
+            false
         }
     }
 
@@ -107,10 +109,9 @@ object InjectEngine {
                 throw IOException("No classes*.dex found inside target APK.")
             }
 
-            val (entryClassDesc, launchMethod) = ModMenuApkInjector.injectIntoModule(
+            val plan = ModMenuApkInjector.injectIntoModule(
                 targetModule = module,
                 modApkFile = modApkFile,
-                targetDescriptor = targetDescriptor,
                 targetAbis = targetAbis,
                 existingDexEntries = dexEntries,
                 options = options,
@@ -122,11 +123,13 @@ object InjectEngine {
                 DexOnCreateInjector.injectStaticContextCall(
                     dexBytes = dexBytes,
                     targetDescriptor = targetDescriptor,
-                    entryClassDescriptor = entryClassDesc,
-                    methodName = launchMethod,
+                    entryClassDescriptor = plan.entryClassDescriptor,
+                    methodName = plan.methodName,
+                    paramDescriptor = plan.paramDescriptor,
                     timing = options.timing
                 )
             }
+            plan.usesLoaderRemap
         }
     }
 
@@ -139,7 +142,7 @@ object InjectEngine {
         callback: AntiSplitCallback,
         abiSummary: String,
         label: String,
-        crossinline applyChanges: (ApkModule, String) -> Unit
+        crossinline applyChanges: (ApkModule, String) -> Boolean
     ): InjectResult {
         val workDir = File(context.cacheDir, "inject_work_${System.currentTimeMillis()}").apply {
             mkdirs()
@@ -177,11 +180,32 @@ object InjectEngine {
                 targetDescriptor = resolveTargetDescriptor(module, options)
                 callback.onLog(LEVEL_INFO, "Target class: $targetDescriptor (${options.timing.name})")
 
-                applyChanges(module, targetDescriptor)
+                val forceExtractForLoader = applyChanges(module, targetDescriptor)
                 checkCancelled(cancel)
 
                 module.removeDir("META-INF")
-                module.setExtractNativeLibs(manifest?.isExtractNativeLibs)
+                when (options.nativeLibsMode) {
+                    NativeLibsMode.ORIGINAL -> {
+                        val origExtract = manifest?.isExtractNativeLibs
+                        if (forceExtractForLoader && origExtract != true) {
+                            module.setExtractNativeLibs(true)
+                            callback.onLog(
+                                LEVEL_INFO,
+                                "Auto-enabled extractNativeLibs=true for Loader Remap compatibility."
+                            )
+                        } else {
+                            module.setExtractNativeLibs(origExtract)
+                        }
+                    }
+                    NativeLibsMode.UNCOMPRESSED -> {
+                        module.setExtractNativeLibs(false)
+                        callback.onLog(LEVEL_INFO, "Native libs: uncompressed (extractNativeLibs=false)")
+                    }
+                    NativeLibsMode.COMPRESSED -> {
+                        module.setExtractNativeLibs(true)
+                        callback.onLog(LEVEL_INFO, "Native libs: compressed (extractNativeLibs=true)")
+                    }
+                }
 
                 callback.onLog(LEVEL_INFO, "Repackaging APK...")
                 module.writeApk(unsignedFile)

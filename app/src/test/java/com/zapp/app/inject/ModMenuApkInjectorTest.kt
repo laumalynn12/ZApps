@@ -34,46 +34,82 @@ class ModMenuApkInjectorTest {
         return store.data
     }
 
-    private fun emptyVoidMethod(desc: String, name: String, isStatic: Boolean, hasCtxParam: Boolean): ImmutableMethod {
-        val regCount = if (isStatic) (if (hasCtxParam) 1 else 0) else 1
+    private fun emptyStaticMethod(
+        desc: String,
+        name: String,
+        paramDesc: String = "Landroid/content/Context;"
+    ): ImmutableMethod {
         val impl = MutableMethodImplementation(object : MethodImplementation {
-            override fun getRegisterCount(): Int = regCount
+            override fun getRegisterCount(): Int = 1
             override fun getInstructions(): Iterable<Instruction> = emptyList()
             override fun getTryBlocks(): List<TryBlock<out ExceptionHandler>> = emptyList()
             override fun getDebugItems(): Iterable<DebugItem> = emptyList()
         }).apply {
             addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
         }
-        val params = if (hasCtxParam) {
-            listOf(ImmutableMethodParameter("Landroid/content/Context;", null, null))
-        } else {
-            emptyList()
-        }
-        val flags = AccessFlags.PUBLIC.value or if (isStatic) AccessFlags.STATIC.value else 0
+        val params = listOf(ImmutableMethodParameter(paramDesc, null, null))
+        val flags = AccessFlags.PUBLIC.value or AccessFlags.STATIC.value
         return ImmutableMethod(desc, name, params, "V", flags, null, null, impl)
     }
 
     @Test
-    fun findModMenuEntryPoint_detectsCustomPackageStartAndStartWithoutPermission() {
-        val entryDesc = "Lcom/custom/mod/MenuEntry;"
-        val start = emptyVoidMethod(entryDesc, "Start", isStatic = true, hasCtxParam = true)
-        val noPerm = emptyVoidMethod(entryDesc, "StartWithoutPermission", isStatic = true, hasCtxParam = true)
-        val cls = ImmutableClassDef(
-            entryDesc,
+    fun scanStaticEntryMethods_ranksLoaderAndMainAndCustomActivityMethods() {
+        val loaderCls = ImmutableClassDef(
+            "Lcom/android/support/Loader;",
             AccessFlags.PUBLIC.value,
             "Ljava/lang/Object;",
             null,
             null,
             null,
             null,
-            listOf(start, noPerm)
+            listOf(emptyStaticMethod("Lcom/android/support/Loader;", "Start"))
+        )
+        val mainCls = ImmutableClassDef(
+            "Lcom/android/support/Main;",
+            AccessFlags.PUBLIC.value,
+            "Ljava/lang/Object;",
+            null,
+            null,
+            null,
+            null,
+            listOf(
+                emptyStaticMethod("Lcom/android/support/Main;", "Start"),
+                emptyStaticMethod("Lcom/android/support/Main;", "StartWithoutPermission")
+            )
+        )
+        val customCls = ImmutableClassDef(
+            "Lcom/custom/menu/HookInit;",
+            AccessFlags.PUBLIC.value,
+            "Ljava/lang/Object;",
+            null,
+            null,
+            null,
+            null,
+            listOf(
+                emptyStaticMethod("Lcom/custom/menu/HookInit;", "Launch", "Landroid/app/Activity;")
+            )
         )
 
-        val found = ModMenuApkInjector.findModMenuEntryPoint(listOf(buildDex(cls)))
-        assertNotNull(found)
-        assertEquals(entryDesc, found!!.classDescriptor)
-        assertTrue(found.hasStart)
-        assertTrue(found.hasStartWithoutPermission)
+        val methods = ModMenuApkInjector.scanStaticEntryMethods(
+            listOf(buildDex(customCls, mainCls, loaderCls)),
+            modPackageName = "com.custom.menu"
+        )
+        assertEquals(4, methods.size)
+        assertEquals("com.android.support.Loader#Start(Context)", methods[0].displaySpec)
+        assertEquals("com.android.support.Main#Start(Context)", methods[1].displaySpec)
+        assertEquals("com.android.support.Main#StartWithoutPermission(Context)", methods[2].displaySpec)
+        assertEquals("com.custom.menu.HookInit#Launch(Activity)", methods[3].displaySpec)
+    }
+
+    @Test
+    fun parseCustomEntrySpec_parsesClassMethodAndParamType() {
+        val actSpec = ModMenuApkInjector.parseCustomEntrySpec("com.mod.Hook#Init(Activity)")
+        assertEquals(Triple("Lcom/mod/Hook;", "Init", "Landroid/app/Activity;"), actSpec)
+
+        val ctxSpec = ModMenuApkInjector.parseCustomEntrySpec("com.mod.Loader#Start")
+        assertEquals(Triple("Lcom/mod/Loader;", "Start", "Landroid/content/Context;"), ctxSpec)
+
+        assertNull(ModMenuApkInjector.parseCustomEntrySpec("InvalidWithoutMethod"))
     }
 
     @Test
@@ -115,10 +151,8 @@ class ModMenuApkInjectorTest {
         assertEquals(1, filtered!!.classes.size)
         assertEquals("Lcom/android/support/Menu;", filtered.classes.first().type)
 
-        // Filtering again when everything already exists returns null.
         assertNull(ModMenuApkInjector.filterModMenuDexClasses(modDex, existing))
 
-        // Verify DexPool serializes the filtered DEX cleanly.
         val store = MemoryDataStore()
         DexPool.writeTo(store, filtered)
         val reloaded = DexBackedDexFile.fromInputStream(Opcodes.getDefault(), ByteArrayInputStream(store.data))
