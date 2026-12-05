@@ -59,6 +59,7 @@ class DashboardFragment : Fragment() {
         viewBinding.cardHex.setOnClickListener { openSection(R.id.nav_hex) }
         viewBinding.cardDumper.setOnClickListener { openSection(R.id.nav_dumper) }
         viewBinding.cardAntiSplit.setOnClickListener { openSection(R.id.nav_antisplit) }
+        viewBinding.cardInject.setOnClickListener { openSection(R.id.nav_inject) }
         viewBinding.cardSettings.setOnClickListener { openSection(R.id.nav_settings) }
         renderRecent(viewBinding)
         return viewBinding.root

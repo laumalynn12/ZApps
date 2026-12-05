@@ -17,6 +17,7 @@ import com.zapp.app.ui.antisplit.AntiSplitFragment
 import com.zapp.app.ui.dashboard.DashboardFragment
 import com.zapp.app.ui.dumper.Il2CppDumperFragment
 import com.zapp.app.ui.hex.HexViewerFragment
+import com.zapp.app.ui.inject.InjectLibFragment
 import com.zapp.app.ui.settings.SettingsFragment
 
 // Hosts the navigation drawer; no action bar, a floating button opens the drawer.
@@ -80,6 +81,7 @@ class MainActivity : AppCompatActivity() {
             currentSectionId = when (supportFragmentManager.findFragmentById(R.id.fragment_container)) {
                 is Il2CppDumperFragment -> R.id.nav_dumper
                 is AntiSplitFragment -> R.id.nav_antisplit
+                is InjectLibFragment -> R.id.nav_inject
                 is HexViewerFragment -> R.id.nav_hex
                 is SettingsFragment -> R.id.nav_settings
                 else -> R.id.nav_dashboard
@@ -118,6 +120,7 @@ class MainActivity : AppCompatActivity() {
             R.id.nav_hex -> HexViewerFragment()
             R.id.nav_dumper -> Il2CppDumperFragment()
             R.id.nav_antisplit -> AntiSplitFragment()
+            R.id.nav_inject -> InjectLibFragment()
             R.id.nav_settings -> SettingsFragment()
             else -> DashboardFragment()
         }

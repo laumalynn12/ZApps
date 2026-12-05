@@ -26,7 +26,7 @@
     <string name="antisplit_native_true">Compressed (Smaller APK)</string>
     <string name="antisplit_copy_obb">Copy OBB files (for .xapk)</string>
     <string name="antisplit_clean_meta">Clean existing META-INF</string>
-    <string name="antisplit_auto_install">Auto-install &amp; delete APK after merge</string>
+    <string name="antisplit_auto_install">Auto-install after merge</string>
 
     <string name="antisplit_section_signing">Output Signing</string>
     <string name="antisplit_sign_apk">Sign Output APK (v1 + v2 + v3)</string>

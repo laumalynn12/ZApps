@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_inject">Inject Lib</string>
+    <string name="inject_hint_apk">Target APK (.apk)</string>
+    <string name="inject_hint_so">Native library (.so)</string>
+    <string name="inject_pick_apk">Pick APK file</string>
+    <string name="inject_pick_so">Pick .so file</string>
+    <string name="inject_action">INJECT</string>
+    <string name="inject_settings">Inject Lib Settings</string>
+    <string name="inject_select_both">Please select both Target APK and .so library first.</string>
+
+    <string name="inject_section_entry">Target onCreate Method</string>
+    <string name="inject_target_main">MainActivity.onCreate (Recommended)</string>
+    <string name="inject_target_app">Application.onCreate</string>
+    <string name="inject_target_custom">Custom Class</string>
+    <string name="inject_custom_class_hint">Class e.g. com.game.MainActivity</string>
+
+    <string name="inject_section_timing">Injection Timing</string>
+    <string name="inject_timing_after">After super.onCreate (Safe default)</string>
+    <string name="inject_timing_before">Before super.onCreate</string>
+
+    <string name="inject_auto_install">Auto-install after inject</string>
+</resources>

@@ -19,5 +19,6 @@
     <string name="home_hex_sub">Inspect hex &amp; bytes</string>
     <string name="home_il2cpp_sub">Dump il2cpp metadata</string>
     <string name="home_antisplit_sub">Merge split APKs</string>
+    <string name="home_inject_sub">Inject .so &amp; smali</string>
     <string name="home_settings_sub">Preferences &amp; config</string>
 </resources>

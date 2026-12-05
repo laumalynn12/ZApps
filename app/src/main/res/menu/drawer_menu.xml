@@ -18,6 +18,10 @@
             android:icon="@drawable/ic_antisplit"
             android:title="@string/menu_antisplit" />
         <item
+            android:id="@+id/nav_inject"
+            android:icon="@drawable/ic_inject"
+            android:title="@string/menu_inject" />
+        <item
             android:id="@+id/nav_settings"
             android:icon="@drawable/ic_settings"
             android:title="@string/menu_settings" />

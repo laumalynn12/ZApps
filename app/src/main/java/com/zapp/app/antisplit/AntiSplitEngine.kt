@@ -2,16 +2,12 @@ package com.zapp.app.antisplit
 
 import android.content.Context
 import android.os.Environment
-import com.android.apksig.ApkSigner
 import com.reandroid.apk.APKLogger
 import com.reandroid.apk.ApkBundle
 import com.reandroid.apk.ApkModule
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.security.KeyStore
-import java.security.PrivateKey
-import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
@@ -118,7 +114,14 @@ object AntiSplitEngine {
                 callback.onLog(LEVEL_WARN, "Signing disabled; saving unsigned APK.")
                 unsignedFile.copyTo(outputFile, overwrite = true)
             } else {
-                signMergedApk(context, unsignedFile, outputFile, options, callback)
+                ApkSigningHelper.signApk(
+                    context = context,
+                    unsignedFile = unsignedFile,
+                    outputFile = outputFile,
+                    keystoreId = options.activeKeystoreId,
+                    createdBy = "ZApp AntiSplit",
+                    onLog = { msg -> callback.onLog(LEVEL_INFO, msg) }
+                )
             }
 
             callback.onLog(
@@ -239,78 +242,6 @@ object AntiSplitEngine {
             if (used.add(candidate)) return candidate
             idx++
         }
-    }
-
-    private fun signMergedApk(
-        context: Context,
-        unsignedFile: File,
-        outputFile: File,
-        options: AntiSplitConfig.Options,
-        callback: AntiSplitCallback
-    ) {
-        val (label, creds) = loadSigningCredentials(context, options)
-        val (privateKey, certs) = creds
-        callback.onLog(LEVEL_INFO, "Signing APK ($label, v1 + v2 + v3)...")
-
-        val signerConfig = ApkSigner.SignerConfig.Builder("CERT", privateKey, certs).build()
-        ApkSigner.Builder(listOf(signerConfig))
-            .setInputApk(unsignedFile)
-            .setOutputApk(outputFile)
-            .setCreatedBy("ZApp AntiSplit")
-            .setV1SigningEnabled(true)
-            .setV2SigningEnabled(true)
-            .setV3SigningEnabled(true)
-            .build()
-            .sign()
-    }
-
-    private fun loadSigningCredentials(
-        context: Context,
-        options: AntiSplitConfig.Options
-    ): Pair<String, Pair<PrivateKey, List<X509Certificate>>> {
-        if (options.activeKeystoreId.isEmpty()) {
-            context.assets.open("testkey.p12").use { stream ->
-                val ks = KeyStore.getInstance("PKCS12")
-                val pass = "android".toCharArray()
-                ks.load(stream, pass)
-                return "Built-in ZApp Key" to extractKeyAndCerts(ks, "testkey", pass)
-            }
-        }
-
-        val entry = KeystoreStore.findById(context, options.activeKeystoreId)
-            ?: throw IOException("Selected custom keystore no longer exists.")
-        val ksFile = KeystoreStore.keystoreFile(context, entry.fileName)
-        if (!ksFile.canRead()) {
-            throw IOException("Keystore file missing: ${entry.name}")
-        }
-        val rawBytes = ksFile.readBytes()
-        val storePass = entry.storePassword.toCharArray()
-        val keyPass = entry.keyPassword.ifEmpty { entry.storePassword }.toCharArray()
-        val creds = if (JksLoader.isJks(rawBytes)) {
-            JksLoader.load(rawBytes, entry.alias, storePass, keyPass)
-        } else {
-            val ks = KeyStore.getInstance("PKCS12")
-            rawBytes.inputStream().use { ks.load(it, storePass) }
-            extractKeyAndCerts(ks, entry.alias, keyPass)
-        }
-        return "${entry.name} (${entry.alias})" to creds
-    }
-
-    private fun extractKeyAndCerts(
-        ks: KeyStore,
-        alias: String,
-        keyPass: CharArray
-    ): Pair<PrivateKey, List<X509Certificate>> {
-        val key = ks.getKey(alias, keyPass) as? PrivateKey
-            ?: throw IOException("Private key not found for alias: $alias")
-        val chain = ks.getCertificateChain(alias)
-            ?.mapNotNull { it as? X509Certificate }
-            ?.takeIf { it.isNotEmpty() }
-            ?: listOf(
-                ks.getCertificate(alias) as? X509Certificate
-                    ?: throw IOException("Certificate not found for alias: $alias")
-            )
-        return key to chain
     }
 
     private fun checkCancelled(cancel: AtomicBoolean) {

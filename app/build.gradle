@@ -46,7 +46,7 @@ android {
             useLegacyPackaging = true
         }
         resources {
-            excludes += ['META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/DEPENDENCIES']
+            excludes += ['META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/DEPENDENCIES', 'META-INF/INDEX.LIST']
         }
     }
 
@@ -96,5 +96,6 @@ dependencies {
         builtBy stripArscStubs
     }
     implementation 'com.android.tools.build:apksig:8.6.1'
+    implementation 'com.android.tools.smali:smali-dexlib2:3.0.8'
     testImplementation 'junit:junit:4.13.2'
 }
