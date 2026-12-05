@@ -1,0 +1,20 @@
+[workspace]
+members = ["core", "cli", "jni"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+# Release size profile: strip symbols, LTO, a single codegen unit and
+# opt-level "z" keep the native libraries small for the APK.
+# panic=abort is intentionally NOT set: the JNI boundary must not abort
+# the app. Build-machine paths in panic messages are sanitized via
+# --remap-path-prefix in .cargo/config.toml (`strip` cannot remove them:
+# they are string literals in .rodata, not symbols).
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "z"

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_dumper">Il2Cpp</string>
+    <string name="dumper_hint_lib">Enter executable path...</string>
+    <string name="dumper_hint_metadata">Enter metadata path...</string>
+    <string name="dumper_panel_title">[OUTPUT PANEL]</string>
+    <string name="dumper_panel_credit">Dumper: Il2CppDumper | GUI: ZApp</string>
+    <string name="dumper_dump">DUMP</string>
+    <string name="dumper_config_title">Configuration</string>
+    <string name="dumper_ok">OK</string>
+    <string name="dumper_cancel">CANCEL</string>
+    <string name="dumper_reset">RESET</string>
+    <string name="dumper_preparing">Preparing %1$s...</string>
+    <string name="dumper_select_first">Select the executable and metadata files first.</string>
+    <string name="dumper_need_access_title">All files access needed</string>
+    <string name="dumper_need_access_body">ZApp needs all files access to write dump results to /storage/emulated/0/ZApp. Grant it, then press DUMP again.</string>
+    <string name="dumper_grant">GRANT</string>
+    <string name="prompt_manual_title">Manual mode</string>
+    <string name="prompt_manual_body">Auto mode could not find the registrations. Enter them manually:</string>
+    <string name="prompt_code_registration">CodeRegistration:</string>
+    <string name="prompt_metadata_registration">MetadataRegistration:</string>
+    <string name="cfg_dump_method">DumpMethod</string>
+    <string name="cfg_dump_field">DumpField</string>
+    <string name="cfg_dump_property">DumpProperty</string>
+    <string name="cfg_dump_attribute">DumpAttribute</string>
+    <string name="cfg_dump_field_offset">DumpFieldOffset</string>
+    <string name="cfg_dump_method_offset">DumpMethodOffset</string>
+    <string name="cfg_dump_type_def_index">DumpTypeDefIndex</string>
+    <string name="cfg_generate_dummy_dll">GenerateDummyDll</string>
+    <string name="cfg_generate_struct">GenerateStruct</string>
+    <string name="cfg_dummy_dll_add_token">DummyDllAddToken</string>
+    <string name="cfg_force_il2cpp_version">ForceIl2CppVersion</string>
+    <string name="cfg_force_version">ForceVersion:</string>
+    <string name="cfg_force_dump">ForceDump</string>
+    <string name="cfg_no_redirected_pointer">NoRedirectedPointer</string>
+</resources>

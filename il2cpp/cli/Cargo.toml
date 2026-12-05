@@ -1,0 +1,14 @@
+[package]
+name = "il2cppdumper-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "il2cppdumper-cli"
+path = "src/main.rs"
+
+[dependencies]
+il2cppdumper_core = { path = "../core" }
+anyhow = "1"
+serde_json = "1"

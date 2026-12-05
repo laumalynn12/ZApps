@@ -1,0 +1,15 @@
+[package]
+name = "il2cppdumper-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Shared library loaded from Kotlin via System.loadLibrary("Tools").
+[lib]
+name = "Tools"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+il2cppdumper_core = { path = "../core" }
+jni = "0.21"

@@ -1,0 +1,19 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+target/
+**/target/
+
+# Large local test fixtures (never commit): sample game pairs and
+# reference outputs. The tests read them from disk; they are not part
+# of the source tree.
+/samples/
+/ref-output/
+.kotlin/
+__pycache__/

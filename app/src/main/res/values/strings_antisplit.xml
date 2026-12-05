@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_antisplit">AntiSplit</string>
+    <string name="antisplit_hint_input">Enter .apks / .apkm / .xapk path...</string>
+    <string name="antisplit_pick_file">Pick split package</string>
+    <string name="antisplit_console_title">[CONSOLE LOG]</string>
+    <string name="antisplit_merge">MERGE</string>
+    <string name="antisplit_cancel">CANCEL</string>
+    <string name="antisplit_settings">AntiSplit Settings</string>
+    <string name="antisplit_select_first">Select or enter a split APK bundle first.</string>
+    <string name="antisplit_no_splits">No APK modules found inside the selected archive.</string>
+    <string name="antisplit_pick_splits_hint">Select split APKs to merge:</string>
+    <string name="antisplit_inversion">INVERSION</string>
+    <string name="antisplit_select_at_least_one">Select at least one APK module.</string>
+
+    <string name="antisplit_sig_file">Signature</string>
+    <string name="antisplit_sig_testkey">Default signature (testkey)</string>
+    <string name="antisplit_sig_none">Don\'t sign</string>
+    <string name="antisplit_sig_custom">Custom keystore</string>
+    <string name="antisplit_keystore_path">Keystore path (.jks / .p12 / .bks)</string>
+    <string name="antisplit_keystore_pass">Store password</string>
+    <string name="antisplit_key_alias">Key alias (optional for first)</string>
+    <string name="antisplit_key_pass">Key password (optional)</string>
+
+    <string name="antisplit_keep_folder">Keep the folder structure</string>
+    <string name="antisplit_keep_broken">Keep broken resources</string>
+    <string name="antisplit_merge_packages">Try to merge packages</string>
+    <string name="antisplit_set_debuggable">Set apk as debuggable</string>
+    <string name="antisplit_network_sec">Add network security config</string>
+    <string name="antisplit_remove_property">Remove &lt;property&gt;</string>
+    <string name="antisplit_threads">THREADS</string>
+    <string name="antisplit_save">SAVE</string>
+    <string name="antisplit_ok">OK</string>
+    <string name="antisplit_reset">RESET</string>
+    <string name="antisplit_info">INFO</string>
+
+    <string name="antisplit_sig_title">Signature</string>
+    <string name="antisplit_sig_v1">Signature v1</string>
+    <string name="antisplit_sig_v2">Signature v2</string>
+    <string name="antisplit_sig_v3">Signature v3</string>
+    <string name="antisplit_sig_v4">Signature v4</string>
+    <string name="antisplit_sig_save">Save</string>
+    <string name="antisplit_sig_info_title">Signature Info</string>
+    <string name="antisplit_sig_info_body">Signature versions for Android:\nV1 - the first scheme, only one up to Android 7.0\nV2 - added in Android 7.0\nV3 - added in Android 9.0\nV4 - added in Android 11\n\nIf targetSdk is 30+ (Android 11+), V2 signature is required. V4 must be used together with V2 or V3.\n\nIf \"Save\" is unchecked, the selected schemes apply only to the current session.</string>
+
+    <string name="antisplit_threads_title">Worker Threads</string>
+</resources>

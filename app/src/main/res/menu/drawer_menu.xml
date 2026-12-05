@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:checkableBehavior="single">
+        <item
+            android:id="@+id/nav_dashboard"
+            android:icon="@drawable/ic_dashboard"
+            android:title="@string/menu_dashboard" />
+        <item
+            android:id="@+id/nav_hex"
+            android:icon="@drawable/ic_hex_file"
+            android:title="@string/menu_hex" />
+        <item
+            android:id="@+id/nav_dumper"
+            android:icon="@drawable/ic_unity"
+            android:title="@string/menu_dumper" />
+        <item
+            android:id="@+id/nav_antisplit"
+            android:icon="@drawable/ic_antisplit"
+            android:title="@string/menu_antisplit" />
+        <item
+            android:id="@+id/nav_settings"
+            android:icon="@drawable/ic_settings"
+            android:title="@string/menu_settings" />
+    </group>
+</menu>

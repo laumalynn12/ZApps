@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="violet">#8A3DC1</color>
+    <color name="magenta">#DB35BB</color>
+    <color name="pink">#FD5C88</color>
+    <color name="orange">#FF954C</color>
+    <color name="navy">#050A1E</color>
+    <color name="night_purple">#1D002E</color>
+    <color name="teal">#19D3C5</color>
+    <!-- Hex viewer palette, mapped to the brand colors. -->
+    <color name="header_bg">#050A1E</color>
+    <color name="grid_bg">#0A0F2A</color>
+    <color name="grid_header_bg">#121A3D</color>
+    <color name="panel_bg">#121A3D</color>
+    <color name="keypad_bg">#1A2450</color>
+    <color name="status_bg">#050A1E</color>
+    <color name="divider">#2A3565</color>
+    <color name="text_primary">#F2F2F7</color>
+    <color name="text_secondary">#A7AEC2</color>
+    <color name="text_offset">#7C86A3</color>
+    <color name="text_byte">#C9A7EB</color>
+    <color name="text_ascii">#7FD8D0</color>
+    <color name="text_modified">#FF954C</color>
+    <color name="key_text">#FD5C88</color>
+    <color name="accent">#DB35BB</color>
+    <color name="selection">#8A3DC1</color>
+    <color name="cursor_row">#1A2450</color>
+    <color name="home_bg">#050A1E</color>
+</resources>

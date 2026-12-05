@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_dashboard">Dashboard</string>
+    <string name="menu_hex">Hex Viewer</string>
+    <string name="hex_logo_text">{ 7F }</string>
+    <string name="hex_tagline">View and edit binary files byte by byte</string>
+    <string name="hex_select_file">SELECT FILE</string>
+    <string name="hex_hint">Pick a .so or any other binary file</string>
+</resources>

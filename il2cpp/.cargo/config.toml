@@ -1,0 +1,11 @@
+# Sanitize build-machine paths embedded in the binary (panic locations
+# live in .rodata as string literals, so `strip` cannot remove them).
+# --remap-path-prefix is a stable rustc flag; it rewrites the paths in
+# panic messages and debuginfo. /home/hatch is the builder's home dir;
+# /cargo is the alternate registry prefix seen in some crates.
+# Applies to every cargo invocation in this workspace (CLI, tests, JNI).
+[build]
+rustflags = [
+  "--remap-path-prefix=/home/hatch=/build",
+  "--remap-path-prefix=/cargo=/build/cargo",
+]

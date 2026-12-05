@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_welcome">Welcome to ZApp</string>
+    <string name="home_banner_body">Your neon corner of Leonida. Pick a section from the menu, or jump in from the shortcuts below.</string>
+    <string name="home_quick_actions">Quick Actions</string>
+    <string name="home_highlight">Highlight</string>
+    <string name="home_feature_title">Vice Neon is live</string>
+    <string name="home_feature_body">The new Z identity is in: violet, magenta and flamingo pink over a night navy sky, finished with a soft teal glow and a scatter of stars.</string>
+    <string name="home_trending">Trending in Leonida</string>
+    <string name="trend_1_title">Ocean Drive Nights</string>
+    <string name="trend_1_sub">Explore \u00b7 Neon strips and late drives</string>
+    <string name="trend_2_title">Sunset Boulevard</string>
+    <string name="trend_2_sub">Featured \u00b7 Golden hour, every hour</string>
+    <string name="trend_3_title">Leonida Keys</string>
+    <string name="trend_3_sub">Home base \u00b7 Quiet beaches, loud skies</string>
+    <string name="home_tools">Tools</string>
+    <string name="home_recent">Recent activity</string>
+    <string name="home_recent_empty">No activity yet</string>
+    <string name="home_hex_sub">Inspect hex &amp; bytes</string>
+    <string name="home_il2cpp_sub">Dump il2cpp metadata</string>
+    <string name="home_antisplit_sub">Merge split APKs</string>
+    <string name="home_settings_sub">Preferences &amp; config</string>
+</resources>
