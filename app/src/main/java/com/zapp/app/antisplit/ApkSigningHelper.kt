@@ -23,6 +23,10 @@ object ApkSigningHelper {
         val (privateKey, certs) = creds
         onLog("Signing APK ($label, v1 + v2 + v3)...")
 
+        if (outputFile.exists() && outputFile.canonicalPath != unsignedFile.canonicalPath) {
+            outputFile.delete()
+        }
+
         val signerConfig = ApkSigner.SignerConfig.Builder("CERT", privateKey, certs).build()
         ApkSigner.Builder(listOf(signerConfig))
             .setInputApk(unsignedFile)

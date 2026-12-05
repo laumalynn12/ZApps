@@ -41,15 +41,37 @@ class SplitSelectorTest {
     }
 
     @Test
-    fun uniqueOutputFileAvoidsCollisions() {
-        val dir = kotlin.io.path.createTempDirectory("zapp_test_").toFile()
-        try {
-            val first = File(dir, "App_merged.apk")
-            first.writeText("x")
-            val next = SplitSelector.uniqueOutputFile(dir, "App_merged.apk")
-            assertEquals("App_merged(2).apk", next.name)
-        } finally {
-            dir.deleteRecursively()
-        }
+    fun buildOverwriteOutputFile_overwritesSameKeystoreAndSeparatesDifferentKeystore() {
+        val dir = File("/tmp/zapp_out_test")
+        val builtIn = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apks", "merged", signApk = true, keystoreId = "", keystoreName = null
+        )
+        val builtInRepeat = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apks", "merged", signApk = true, keystoreId = "", keystoreName = null
+        )
+        assertEquals("Game_merged.apk", builtIn.name)
+        assertEquals(builtIn.absolutePath, builtInRepeat.absolutePath)
+
+        val customA = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apks", "merged", signApk = true, keystoreId = "id-1", keystoreName = "antisplit"
+        )
+        val customB = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apks", "merged", signApk = true, keystoreId = "id-2", keystoreName = "release key"
+        )
+        val unsigned = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apks", "merged", signApk = false, keystoreId = "", keystoreName = null
+        )
+        assertEquals("Game_merged_antisplit.apk", customA.name)
+        assertEquals("Game_merged_release_key.apk", customB.name)
+        assertEquals("Game_merged_unsigned.apk", unsigned.name)
+
+        val injectBuiltIn = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apk", "injected", signApk = true, keystoreId = "", keystoreName = null
+        )
+        val injectCustom = SplitSelector.buildOverwriteOutputFile(
+            dir, "Game.apk", "injected", signApk = true, keystoreId = "id-1", keystoreName = "antisplit"
+        )
+        assertEquals("Game_injected.apk", injectBuiltIn.name)
+        assertEquals("Game_injected_antisplit.apk", injectCustom.name)
     }
 }

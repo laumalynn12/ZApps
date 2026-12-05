@@ -18,7 +18,6 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.R
 import com.zapp.app.antisplit.AntiSplitCallback
-import com.zapp.app.antisplit.AntiSplitConfig.NativeLibsMode
 import com.zapp.app.antisplit.AntiSplitEngine
 import com.zapp.app.antisplit.KeystoreStore
 import com.zapp.app.antisplit.SplitSelector
@@ -30,8 +29,6 @@ import com.zapp.app.inject.EntryClassCandidate
 import com.zapp.app.inject.InjectConfig
 import com.zapp.app.inject.InjectEngine
 import com.zapp.app.inject.InjectTiming
-import com.zapp.app.inject.ModMenuApkInjector
-import com.zapp.app.inject.ModMenuLaunchMode
 import com.zapp.app.inject.TargetEntryMode
 import com.zapp.app.ui.common.PreparedLocalFile
 import com.zapp.app.ui.common.ToolUiHelper
@@ -166,46 +163,38 @@ class InjectLibFragment : Fragment() {
                     typedPath = typedSo,
                     uri = curSoUri,
                     pickedDisplayName = curSoName,
-                    fallbackName = "payload",
-                    tempPrefix = "inject_payload",
-                    tempExt = "bin"
+                    fallbackName = "libmod.so",
+                    tempPrefix = "inject_lib",
+                    tempExt = "so"
                 )
 
+                val ksName = options.activeKeystoreId.takeIf { it.isNotEmpty() }
+                    ?.let { KeystoreStore.findById(appCtx, it)?.name }
                 val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/Inject")
-                val baseStem = prepApk.displayName.removeSuffix(".apk").removeSuffix(".APK")
-                val isModMenuApk = isApkPayload(prepSo.file, prepSo.displayName)
-                val outName = if (isModMenuApk) "${baseStem}_modmenu.apk" else "${baseStem}_injected.apk"
-                val finalOut = SplitSelector.uniqueOutputFile(outDir, outName)
+                val finalOut = SplitSelector.buildOverwriteOutputFile(
+                    outDir = outDir,
+                    inputName = prepApk.displayName,
+                    actionTag = "injected",
+                    signApk = options.signApk,
+                    keystoreId = options.activeKeystoreId,
+                    keystoreName = ksName
+                )
                 outFile = finalOut
 
-                val callback = object : AntiSplitCallback {
-                    override fun onLog(level: Int, message: String) {
-                        activity?.runOnUiThread { appendLog(level, message) }
+                InjectEngine.inject(
+                    context = appCtx,
+                    apkFile = prepApk.file,
+                    soFile = prepSo.file,
+                    soDisplayName = prepSo.displayName,
+                    outputFile = finalOut,
+                    options = options,
+                    cancel = cancelFlag,
+                    callback = object : AntiSplitCallback {
+                        override fun onLog(level: Int, message: String) {
+                            activity?.runOnUiThread { appendLog(level, message) }
+                        }
                     }
-                }
-                if (isModMenuApk) {
-                    InjectEngine.injectModMenuApk(
-                        context = appCtx,
-                        apkFile = prepApk.file,
-                        modApkFile = prepSo.file,
-                        modDisplayName = prepSo.displayName,
-                        outputFile = finalOut,
-                        options = options,
-                        cancel = cancelFlag,
-                        callback = callback
-                    )
-                } else {
-                    InjectEngine.inject(
-                        context = appCtx,
-                        apkFile = prepApk.file,
-                        soFile = prepSo.file,
-                        soDisplayName = prepSo.displayName,
-                        outputFile = finalOut,
-                        options = options,
-                        cancel = cancelFlag,
-                        callback = callback
-                    )
-                }
+                )
             } catch (t: Throwable) {
                 error = ToolUiHelper.formatErrorChain(t)
             } finally {
@@ -246,7 +235,6 @@ class InjectLibFragment : Fragment() {
         val config = InjectConfig(host)
         val dialogBinding = DialogInjectSettingsBinding.inflate(layoutInflater)
         var activeKeystoreId = config.activeKeystoreId
-        var nativeMode = config.nativeLibsMode
 
         fun syncDynamicFields() {
             val selectedKs = activeKeystoreId.takeIf { it.isNotEmpty() }
@@ -257,13 +245,6 @@ class InjectLibFragment : Fragment() {
                 if (dialogBinding.cbSignApk.isChecked) View.VISIBLE else View.GONE
             dialogBinding.layoutCustomClass.visibility =
                 if (dialogBinding.rbTargetCustom.isChecked) View.VISIBLE else View.GONE
-            dialogBinding.layoutCustomModEntry.visibility =
-                if (dialogBinding.rbModMenuCustom.isChecked) View.VISIBLE else View.GONE
-            dialogBinding.tvNativeLibsMode.text = when (nativeMode) {
-                NativeLibsMode.ORIGINAL -> getString(R.string.antisplit_native_original)
-                NativeLibsMode.UNCOMPRESSED -> getString(R.string.antisplit_native_false)
-                NativeLibsMode.COMPRESSED -> getString(R.string.antisplit_native_true)
-            }
         }
 
         fun loadFromOptions(opts: InjectConfig.Options) {
@@ -281,16 +262,6 @@ class InjectLibFragment : Fragment() {
                     InjectTiming.BEFORE_SUPER -> R.id.rbTimingBefore
                 }
             )
-            dialogBinding.rgModMenuMode.check(
-                when (opts.modMenuMode) {
-                    ModMenuLaunchMode.AUTO_START -> R.id.rbModMenuAuto
-                    ModMenuLaunchMode.MAIN_START -> R.id.rbModMenuMain
-                    ModMenuLaunchMode.START_WITHOUT_PERMISSION -> R.id.rbModMenuNoPerm
-                    ModMenuLaunchMode.CUSTOM -> R.id.rbModMenuCustom
-                }
-            )
-            dialogBinding.etCustomModEntry.setText(opts.customModEntry)
-            nativeMode = opts.nativeLibsMode
             dialogBinding.cbSignApk.isChecked = opts.signApk
             dialogBinding.cbAutoInstall.isChecked = opts.autoInstall
             activeKeystoreId = opts.activeKeystoreId
@@ -300,13 +271,7 @@ class InjectLibFragment : Fragment() {
         loadFromOptions(config.snapshot())
 
         dialogBinding.rgTargetEntry.setOnCheckedChangeListener { _, _ -> syncDynamicFields() }
-        dialogBinding.rgModMenuMode.setOnCheckedChangeListener { _, _ -> syncDynamicFields() }
         dialogBinding.cbSignApk.setOnCheckedChangeListener { _, _ -> syncDynamicFields() }
-        dialogBinding.btnNativeLibsMode.setOnClickListener {
-            val values = NativeLibsMode.values()
-            nativeMode = values[(values.indexOf(nativeMode) + 1) % values.size]
-            syncDynamicFields()
-        }
 
         val openKeystoreManager = View.OnClickListener {
             ToolUiHelper.showKeystoreManagerDialog(this, worker, activeKeystoreId) { selectedId ->
@@ -319,11 +284,6 @@ class InjectLibFragment : Fragment() {
         dialogBinding.btnScanApkClasses.setOnClickListener {
             showClassPickerDialog { pickedClass ->
                 dialogBinding.etCustomClass.setText(pickedClass)
-            }
-        }
-        dialogBinding.btnScanModEntries.setOnClickListener {
-            showModEntryPickerDialog { pickedEntry ->
-                dialogBinding.etCustomModEntry.setText(pickedEntry)
             }
         }
 
@@ -344,14 +304,6 @@ class InjectLibFragment : Fragment() {
                 R.id.rbTimingBefore -> InjectTiming.BEFORE_SUPER
                 else -> InjectTiming.AFTER_SUPER
             }
-            config.modMenuMode = when (dialogBinding.rgModMenuMode.checkedRadioButtonId) {
-                R.id.rbModMenuMain -> ModMenuLaunchMode.MAIN_START
-                R.id.rbModMenuNoPerm -> ModMenuLaunchMode.START_WITHOUT_PERMISSION
-                R.id.rbModMenuCustom -> ModMenuLaunchMode.CUSTOM
-                else -> ModMenuLaunchMode.AUTO_START
-            }
-            config.customModEntry = dialogBinding.etCustomModEntry.text.toString().trim()
-            config.nativeLibsMode = nativeMode
             config.signApk = dialogBinding.cbSignApk.isChecked
             config.autoInstall = dialogBinding.cbAutoInstall.isChecked
             config.activeKeystoreId = activeKeystoreId
@@ -368,47 +320,8 @@ class InjectLibFragment : Fragment() {
             Toast.makeText(host, R.string.inject_picker_select_apk_first, Toast.LENGTH_SHORT).show()
             return
         }
-        showAsyncListPicker(
-            title = getString(R.string.inject_picker_title),
-            scan = { cancel ->
-                val res = ApkClassScanner.scanFromUriOrPath(host.applicationContext, typedApk, pickedApkUri, cancel)
-                res.packageName to res.entries
-            },
-            onPicked = onPicked
-        )
-    }
 
-    private fun showModEntryPickerDialog(onPicked: (String) -> Unit) {
-        val host = activity ?: return
-        val typedMod = binding?.etSoPath?.text?.toString()?.trim().orEmpty()
-        val pickedModUri = soUri
-        if (typedMod.isEmpty() && pickedModUri == null) {
-            Toast.makeText(host, R.string.inject_picker_select_mod_first, Toast.LENGTH_SHORT).show()
-            return
-        }
-        showAsyncListPicker(
-            title = getString(R.string.inject_picker_mod_title),
-            scan = { cancel ->
-                val list = ModMenuApkInjector.scanEntryMethodCandidates(
-                    host.applicationContext,
-                    typedMod,
-                    pickedModUri,
-                    cancel
-                ).map { EntryClassCandidate(it.displaySpec, it.badge, it.rank) }
-                null to list
-            },
-            onPicked = onPicked
-        )
-    }
-
-    private fun showAsyncListPicker(
-        title: String,
-        scan: (AtomicBoolean) -> Pair<String?, List<EntryClassCandidate>>,
-        onPicked: (String) -> Unit
-    ) {
-        val host = activity ?: return
         val pickerBinding = DialogClassPickerBinding.inflate(layoutInflater)
-        pickerBinding.tvClassPickerTitle.text = title
         val adapter = ClassCandidateAdapter()
         pickerBinding.lvClasses.adapter = adapter
         pickerBinding.tvClassPickerStatus.text = getString(R.string.inject_picker_scanning)
@@ -432,7 +345,7 @@ class InjectLibFragment : Fragment() {
                     pickerBinding.tvClassPickerStatus.text = when {
                         total == 0 -> getString(R.string.inject_picker_empty)
                         visible.size < total -> "Showing ${visible.size} of $total matches (type to narrow)"
-                        else -> "Found $total item(s)"
+                        else -> "Found $total target class(es)"
                     }
                 }
             }
@@ -451,7 +364,8 @@ class InjectLibFragment : Fragment() {
         })
 
         pickerBinding.lvClasses.setOnItemClickListener { _, _, position, _ ->
-            onPicked(adapter.getItem(position).className)
+            val chosen = adapter.getItem(position)
+            onPicked(chosen.className)
             dialog.dismiss()
         }
         pickerBinding.btnCloseClassPicker.setOnClickListener { dialog.dismiss() }
@@ -461,22 +375,23 @@ class InjectLibFragment : Fragment() {
         }
         dialog.show()
 
+        val appCtx = host.applicationContext
         worker.execute {
             try {
-                val (pkg, entries) = scan(scanCancel)
+                val result = ApkClassScanner.scanFromUriOrPath(appCtx, typedApk, pickedApkUri, scanCancel)
                 if (scanCancel.get()) return@execute
-                allEntries = entries
+                allEntries = result.entries
                 val currentQuery = pickerBinding.etSearchClass.text?.toString().orEmpty()
                 val (visible, total) = ApkClassScanner.filterEntries(allEntries, currentQuery, maxResults = 250)
                 mainHandler.post {
                     if (scanCancel.get() || !dialog.isShowing) return@post
                     pickerBinding.progressScan.visibility = View.GONE
                     adapter.submit(visible)
-                    val pkgLabel = pkg?.let { "$it • " } ?: ""
+                    val pkgLabel = result.packageName?.let { "$it • " } ?: ""
                     pickerBinding.tvClassPickerStatus.text = when {
                         total == 0 -> getString(R.string.inject_picker_empty)
                         visible.size < total -> "${pkgLabel}Showing ${visible.size} of $total (type to filter)"
-                        else -> "${pkgLabel}$total item(s)"
+                        else -> "${pkgLabel}$total target class(es)"
                     }
                 }
             } catch (t: Throwable) {
@@ -527,13 +442,6 @@ class InjectLibFragment : Fragment() {
             holder.second.setTextColor(ContextCompat.getColor(row.context, badgeColor))
             return row
         }
-    }
-
-    private fun isApkPayload(file: File, displayName: String): Boolean {
-        if (displayName.endsWith(".apk", ignoreCase = true)) return true
-        val head = ByteArray(4)
-        val n = file.inputStream().use { it.read(head) }
-        return n >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
     }
 
     private fun setRunning(value: Boolean) {

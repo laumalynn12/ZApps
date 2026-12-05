@@ -54,23 +54,45 @@ object SplitSelector {
         }.thenBy { it.lowercase() })
 
     fun buildOutputFileName(inputName: String): String {
-        val lower = inputName.lowercase()
-        val ext = BUNDLE_EXTENSIONS.firstOrNull { lower.endsWith(it) }
-        val stem = if (ext != null) inputName.dropLast(ext.length) else inputName
-        val safeStem = stem.ifBlank { "antisplit" }
-        return "${safeStem}_merged.apk"
+        val stem = stripArchiveExtension(inputName).ifBlank { "antisplit" }
+        return "${stem}_merged.apk"
     }
 
-    fun uniqueOutputFile(outDir: File, baseFileName: String): File {
-        val candidate = File(outDir, baseFileName)
-        if (!candidate.exists()) return candidate
-        val stem = baseFileName.removeSuffix(".apk")
-        var index = 2
-        while (true) {
-            val numbered = File(outDir, "${stem}($index).apk")
-            if (!numbered.exists()) return numbered
-            index++
+    fun buildOverwriteOutputFile(
+        outDir: File,
+        inputName: String,
+        actionTag: String,
+        signApk: Boolean,
+        keystoreId: String,
+        keystoreName: String?
+    ): File {
+        val stem = stripArchiveExtension(inputName).ifBlank { "output" }
+        val ksTag = resolveKeystoreTag(signApk, keystoreId, keystoreName)
+        val fileName = if (ksTag.isEmpty()) {
+            "${stem}_${actionTag}.apk"
+        } else {
+            "${stem}_${actionTag}_${ksTag}.apk"
         }
+        return File(outDir, fileName)
+    }
+
+    fun resolveKeystoreTag(
+        signApk: Boolean,
+        keystoreId: String,
+        keystoreName: String?
+    ): String {
+        if (!signApk) return "unsigned"
+        if (keystoreId.isEmpty()) return ""
+        val raw = keystoreName?.takeIf { it.isNotBlank() } ?: keystoreId.take(8)
+        val sanitized = raw.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_')
+        return sanitized.ifEmpty { keystoreId.take(8) }
+    }
+
+    private fun stripArchiveExtension(inputName: String): String {
+        val lower = inputName.lowercase()
+        val ext = BUNDLE_EXTENSIONS.firstOrNull { lower.endsWith(it) }
+            ?: if (lower.endsWith(".apk")) ".apk" else null
+        return if (ext != null) inputName.dropLast(ext.length) else inputName
     }
 
     fun formatSize(bytes: Long): String {

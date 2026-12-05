@@ -232,12 +232,18 @@ class AntiSplitFragment : Fragment() {
         selectedEntries: Set<String>,
         options: AntiSplitConfig.Options
     ) {
-        val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/AntiSplit")
-        val outFile = SplitSelector.uniqueOutputFile(
-            outDir,
-            SplitSelector.buildOutputFileName(prepared.displayName)
-        )
         val appContext = requireContext().applicationContext
+        val ksName = options.activeKeystoreId.takeIf { it.isNotEmpty() }
+            ?.let { KeystoreStore.findById(appContext, it)?.name }
+        val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/AntiSplit")
+        val outFile = SplitSelector.buildOverwriteOutputFile(
+            outDir = outDir,
+            inputName = prepared.displayName,
+            actionTag = "merged",
+            signApk = options.signApk,
+            keystoreId = options.activeKeystoreId,
+            keystoreName = ksName
+        )
         var error: String? = null
 
         try {
