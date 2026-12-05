@@ -7,7 +7,6 @@ import com.reandroid.apk.APKLogger
 import com.reandroid.apk.ApkBundle
 import com.reandroid.apk.ApkModule
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
@@ -278,22 +277,27 @@ object AntiSplitEngine {
         if (!ksFile.canRead()) throw IOException("Cannot read keystore: $path")
 
         val storePass = options.customKeystorePass.toCharArray()
-        val ks = loadAnyKeystore(ksFile, storePass)
+        val keyPass = if (options.customKeyPass.isEmpty()) storePass else options.customKeyPass.toCharArray()
+        val rawBytes = ksFile.readBytes()
+        if (JksLoader.isJks(rawBytes)) {
+            return JksLoader.load(rawBytes, options.customKeyAlias, storePass, keyPass)
+        }
+
+        val ks = loadAnyKeystore(rawBytes, storePass)
         val alias = options.customKeyAlias.trim().ifEmpty {
             if (ks.aliases().hasMoreElements()) ks.aliases().nextElement()
             else throw IOException("Keystore contains no key aliases.")
         }
-        val keyPass = if (options.customKeyPass.isEmpty()) storePass else options.customKeyPass.toCharArray()
         return extractKeyAndCerts(ks, alias, keyPass)
     }
 
-    private fun loadAnyKeystore(file: File, password: CharArray): KeyStore {
-        val types = listOf("PKCS12", "JKS", "BKS")
+    private fun loadAnyKeystore(bytes: ByteArray, password: CharArray): KeyStore {
+        val types = listOf("PKCS12", "BKS", "JKS")
         var lastError: Exception? = null
         for (type in types) {
             try {
                 val ks = KeyStore.getInstance(type)
-                FileInputStream(file).use { ks.load(it, password) }
+                bytes.inputStream().use { ks.load(it, password) }
                 return ks
             } catch (e: Exception) {
                 lastError = e
