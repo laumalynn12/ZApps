@@ -1,9 +1,12 @@
 package com.zapp.app.ui.antisplit
 
 import android.Manifest
+import android.app.Activity
 import android.app.Dialog
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -39,6 +42,7 @@ import com.zapp.app.antisplit.AntiSplitConfig
 import com.zapp.app.antisplit.AntiSplitEngine
 import com.zapp.app.antisplit.KeystoreCreateParams
 import com.zapp.app.antisplit.KeystoreStore
+import com.zapp.app.antisplit.MergeResult
 import com.zapp.app.antisplit.SplitEntryInfo
 import com.zapp.app.antisplit.SplitSelector
 import com.zapp.app.antisplit.UserKeystore
@@ -68,10 +72,19 @@ class AntiSplitFragment : Fragment() {
     private var pickedUri: Uri? = null
     private var pickedName: String? = null
     private var lastAppliedHeight = -1
+    private var pendingInstallFile: File? = null
+    private var pendingInstallPkg: String? = null
+    private var installedViaBroadcast = false
+    private var installReceiver: BroadcastReceiver? = null
 
     private val bundlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onBundlePicked(uri)
     }
+
+    private val installLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            onInstallerResult(result.resultCode)
+        }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -91,6 +104,7 @@ class AntiSplitFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        unregisterInstallReceiver()
         cancelFlag.set(true)
         worker.shutdownNow()
         super.onDestroyView()
@@ -292,10 +306,11 @@ class AntiSplitFragment : Fragment() {
             SplitSelector.buildOutputFileName(prepared.displayName)
         )
         val appContext = requireContext().applicationContext
+        var result: MergeResult? = null
         var error: String? = null
 
         try {
-            AntiSplitEngine.merge(
+            result = AntiSplitEngine.merge(
                 context = appContext,
                 archiveFile = prepared.file,
                 selectedEntries = selectedEntries,
@@ -319,8 +334,12 @@ class AntiSplitFragment : Fragment() {
             when {
                 error == null -> {
                     RecentActivity.add(appContext, "AntiSplit - ${outFile.name}")
-                    if (options.promptInstall && options.signApk) {
-                        promptInstallApk(outFile)
+                    if (options.autoInstall) {
+                        if (options.signApk) {
+                            launchSystemInstaller(outFile, result?.packageName)
+                        } else {
+                            appendLog(AntiSplitEngine.LEVEL_WARN, "Auto-install skipped: APK is unsigned.")
+                        }
                     }
                 }
                 error!!.contains("cancelled", ignoreCase = true) -> {
@@ -333,18 +352,31 @@ class AntiSplitFragment : Fragment() {
         }
     }
 
-    private fun promptInstallApk(apkFile: File) {
-        val host = activity ?: return
-        dialogBuilder(host)
-            .setTitle(R.string.antisplit_install_title)
-            .setMessage(getString(R.string.antisplit_install_body, apkFile.absolutePath))
-            .setPositiveButton(R.string.antisplit_install) { _, _ -> launchApkInstaller(apkFile) }
-            .setNegativeButton(R.string.antisplit_later, null)
-            .show()
-    }
+    private fun launchSystemInstaller(apkFile: File, packageName: String?) {
+        val context = context ?: return
+        unregisterInstallReceiver()
+        pendingInstallFile = apkFile
+        pendingInstallPkg = packageName
+        installedViaBroadcast = false
 
-    private fun launchApkInstaller(apkFile: File) {
-        val context = requireContext()
+        if (!packageName.isNullOrBlank()) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val pkg = intent?.data?.schemeSpecificPart
+                    if (pkg == pendingInstallPkg) {
+                        installedViaBroadcast = true
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addDataScheme("package")
+            }
+            ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            installReceiver = receiver
+        }
+
         try {
             val uri = FileProvider.getUriForFile(
                 context,
@@ -353,11 +385,39 @@ class AntiSplitFragment : Fragment() {
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_RETURN_RESULT, true)
             }
-            startActivity(intent)
+            installLauncher.launch(intent)
         } catch (e: Exception) {
+            unregisterInstallReceiver()
+            pendingInstallFile = null
+            pendingInstallPkg = null
             toast(e.message ?: "Unable to launch package installer")
+        }
+    }
+
+    private fun onInstallerResult(resultCode: Int) {
+        unregisterInstallReceiver()
+        val file = pendingInstallFile ?: return
+        pendingInstallFile = null
+        pendingInstallPkg = null
+
+        if (resultCode == Activity.RESULT_OK || installedViaBroadcast) {
+            if (file.exists() && file.delete()) {
+                appendLog(AntiSplitEngine.LEVEL_INFO, "Installed! Removed APK: ${file.name}")
+            }
+        } else {
+            appendLog(AntiSplitEngine.LEVEL_WARN, "Install cancelled or not confirmed; APK kept.")
+        }
+    }
+
+    private fun unregisterInstallReceiver() {
+        val receiver = installReceiver ?: return
+        installReceiver = null
+        try {
+            context?.unregisterReceiver(receiver)
+        } catch (_: Exception) {
         }
     }
 
@@ -401,7 +461,7 @@ class AntiSplitFragment : Fragment() {
             activeKeystoreId = opts.activeKeystoreId
             dialogBinding.cbCopyObb.isChecked = opts.copyObb
             dialogBinding.cbCleanMeta.isChecked = opts.cleanMeta
-            dialogBinding.cbPromptInstall.isChecked = opts.promptInstall
+            dialogBinding.cbAutoInstall.isChecked = opts.autoInstall
             dialogBinding.cbSignApk.isChecked = opts.signApk
             syncDynamicFields()
         }
@@ -450,7 +510,7 @@ class AntiSplitFragment : Fragment() {
             config.nativeLibsMode = nativeMode
             config.copyObb = dialogBinding.cbCopyObb.isChecked
             config.cleanMeta = dialogBinding.cbCleanMeta.isChecked
-            config.promptInstall = dialogBinding.cbPromptInstall.isChecked
+            config.autoInstall = dialogBinding.cbAutoInstall.isChecked
             config.signApk = dialogBinding.cbSignApk.isChecked
             config.activeKeystoreId = activeKeystoreId
             dialog.dismiss()

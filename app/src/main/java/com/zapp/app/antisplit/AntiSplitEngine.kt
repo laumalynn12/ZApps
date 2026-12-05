@@ -21,6 +21,8 @@ interface AntiSplitCallback {
 
 data class SplitEntryInfo(val name: String, val sizeBytes: Long)
 
+data class MergeResult(val outputFile: File, val packageName: String?)
+
 // Merges split APK archives (.apks/.apkm/.xapk) into a standalone APK and signs it.
 object AntiSplitEngine {
 
@@ -52,7 +54,7 @@ object AntiSplitEngine {
         options: AntiSplitConfig.Options,
         cancel: AtomicBoolean,
         callback: AntiSplitCallback
-    ) {
+    ): MergeResult {
         val workDir = File(context.cacheDir, "antisplit_${System.currentTimeMillis()}")
         val extractDir = File(workDir, "splits")
         extractDir.mkdirs()
@@ -69,6 +71,7 @@ object AntiSplitEngine {
             checkCancelled(cancel)
             callback.onLog(LEVEL_INFO, "Loading APK modules...")
             val unsignedFile = File(workDir, "merged_unsigned.apk")
+            var packageName: String? = null
 
             ApkBundle().use { bundle ->
                 bundle.setAPKLogger(object : APKLogger {
@@ -88,7 +91,7 @@ object AntiSplitEngine {
                 bundle.loadApkDirectory(extractDir, true)
                 checkCancelled(cancel)
 
-                logPackageSummary(bundle, callback)
+                packageName = logPackageSummary(bundle, callback)
                 callback.onLog(LEVEL_INFO, "Merging ${bundle.countModules()} module(s)...")
                 val merged = bundle.mergeModules(false)
                 try {
@@ -124,6 +127,7 @@ object AntiSplitEngine {
             )
             callback.onLog(LEVEL_OUT, "Out: ${outputFile.absolutePath}")
             callback.onLog(LEVEL_DONE, "Task Completed!")
+            return MergeResult(outputFile, packageName)
         } finally {
             workDir.deleteRecursively()
         }
@@ -190,14 +194,15 @@ object AntiSplitEngine {
         callback.onLog(LEVEL_INFO, "Copied OBB: $rel")
     }
 
-    private fun logPackageSummary(bundle: ApkBundle, callback: AntiSplitCallback) {
-        val base = bundle.baseModule ?: return
-        if (!base.hasAndroidManifest()) return
+    private fun logPackageSummary(bundle: ApkBundle, callback: AntiSplitCallback): String? {
+        val base = bundle.baseModule ?: return null
+        if (!base.hasAndroidManifest()) return null
         val manifest = base.androidManifest
-        val pkg = manifest.packageName ?: "unknown"
+        val pkg = manifest.packageName
         val verName = manifest.versionName ?: "?"
         val verCode = manifest.versionCode ?: 0
-        callback.onLog(LEVEL_INFO, "Package: $pkg v$verName ($verCode)")
+        callback.onLog(LEVEL_INFO, "Package: ${pkg ?: "unknown"} v$verName ($verCode)")
+        return pkg
     }
 
     private fun applyPackagingOptions(

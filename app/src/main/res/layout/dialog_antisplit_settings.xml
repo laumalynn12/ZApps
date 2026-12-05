@@ -138,9 +138,9 @@
                 android:text="@string/antisplit_clean_meta" />
 
             <CheckBox
-                android:id="@+id/cbPromptInstall"
+                android:id="@+id/cbAutoInstall"
                 style="@style/DumperCheck"
-                android:text="@string/antisplit_prompt_install" />
+                android:text="@string/antisplit_auto_install" />
 
             <View
                 android:layout_width="match_parent"

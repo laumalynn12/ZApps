@@ -32,7 +32,7 @@ class AntiSplitConfig(context: Context) {
         val nativeLibsMode: NativeLibsMode = NativeLibsMode.ORIGINAL,
         val copyObb: Boolean = true,
         val cleanMeta: Boolean = true,
-        val promptInstall: Boolean = true,
+        val autoInstall: Boolean = true,
         val signApk: Boolean = true,
         val activeKeystoreId: String = ""
     )
@@ -49,7 +49,7 @@ class AntiSplitConfig(context: Context) {
 
     var copyObb by boolPref("copy_obb", true)
     var cleanMeta by boolPref("clean_meta", true)
-    var promptInstall by boolPref("prompt_install", true)
+    var autoInstall by boolPref("auto_install", true)
     var signApk by boolPref("sign_apk", true)
 
     var activeKeystoreId: String
@@ -61,7 +61,7 @@ class AntiSplitConfig(context: Context) {
         nativeLibsMode = NativeLibsMode.ORIGINAL
         copyObb = true
         cleanMeta = true
-        promptInstall = true
+        autoInstall = true
         signApk = true
         activeKeystoreId = ""
     }
@@ -71,7 +71,7 @@ class AntiSplitConfig(context: Context) {
         nativeLibsMode = nativeLibsMode,
         copyObb = copyObb,
         cleanMeta = cleanMeta,
-        promptInstall = promptInstall,
+        autoInstall = autoInstall,
         signApk = signApk,
         activeKeystoreId = activeKeystoreId
     )
