@@ -6,6 +6,10 @@
 # The native dumper calls these by name through JNI.
 -keep class com.zapp.app.il2cpp.** { *; }
 
+# apksig uses reflection on ASN.1/PKCS#7 annotated fields and constructors.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.android.apksig.** { *; }
+
 # Optional desktop/AWT references inside binary resource and signing libs.
 -dontwarn com.reandroid.**
 -dontwarn com.android.apksig.**

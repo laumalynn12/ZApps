@@ -324,7 +324,7 @@ class AntiSplitFragment : Fragment() {
                 }
             )
         } catch (t: Throwable) {
-            error = t.message ?: t.toString()
+            error = formatErrorChain(t)
         } finally {
             if (prepared.deleteTemp) prepared.file.delete()
         }
@@ -610,6 +610,19 @@ class AntiSplitFragment : Fragment() {
         )
         viewBinding.tvLog.text = builder
         viewBinding.logScroll.post { viewBinding.logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun formatErrorChain(t: Throwable): String {
+        val parts = ArrayList<String>()
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val msg = cur.message?.takeIf { it.isNotBlank() } ?: cur.javaClass.simpleName
+            if (parts.lastOrNull() != msg) parts.add(msg)
+            cur = cur.cause
+            depth++
+        }
+        return parts.joinToString(" -> ")
     }
 
     private fun toast(message: String) {
