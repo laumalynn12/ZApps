@@ -509,8 +509,8 @@ object ModMenuApkInjector {
             }
             when (vt) {
                 ValueType.STRING -> dstAttr.setValueAsString(srcAttr.valueAsString)
-                ValueType.INT_BOOLEAN -> dstAttr.setValueAsBoolean(srcAttr.valueAsBoolean)
-                ValueType.INT_DEC, ValueType.INT_HEX -> {
+                ValueType.BOOLEAN -> dstAttr.setValueAsBoolean(srcAttr.valueAsBoolean)
+                ValueType.DEC, ValueType.HEX -> {
                     dstAttr.setValueType(vt)
                     dstAttr.setData(srcAttr.data)
                 }
@@ -521,9 +521,9 @@ object ModMenuApkInjector {
 
     private fun isScalarValueType(vt: ValueType?): Boolean {
         return vt == ValueType.STRING ||
-            vt == ValueType.INT_BOOLEAN ||
-            vt == ValueType.INT_DEC ||
-            vt == ValueType.INT_HEX
+            vt == ValueType.BOOLEAN ||
+            vt == ValueType.DEC ||
+            vt == ValueType.HEX
     }
 
     private data class ParsedModManifest(
