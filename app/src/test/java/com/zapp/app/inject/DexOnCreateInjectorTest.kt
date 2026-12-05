@@ -283,4 +283,43 @@ class DexOnCreateInjectorTest {
         )!!
         assertTrue(second.alreadyPresent)
     }
+
+    @Test
+    fun injectStaticContextCall_invokesModMenuStartWithThisRegister() {
+        val dexBytes = activityOnCreateNoLocals()
+        val result = DexOnCreateInjector.injectStaticContextCall(
+            dexBytes = dexBytes,
+            targetDescriptor = "Lcom/example/MainActivity;",
+            entryClassDescriptor = "Lcom/android/support/Main;",
+            methodName = "Start",
+            timing = InjectTiming.AFTER_SUPER
+        )!!
+        assertFalse(result.createdOnCreate)
+        assertFalse(result.alreadyPresent)
+
+        val impl = readOnCreate(result.modifiedDexBytes, "Lcom/example/MainActivity;").implementation!!
+        // Should reuse p0 (register 0) directly without shifting registers.
+        assertEquals(2, impl.registerCount)
+        val insns = impl.instructions.toList()
+        assertEquals(3, insns.size)
+        assertEquals(Opcode.INVOKE_SUPER, insns[0].opcode)
+        assertEquals(Opcode.INVOKE_STATIC, insns[1].opcode)
+        val callInsn = insns[1] as FiveRegisterInstruction
+        assertEquals(0, callInsn.registerC)
+        val callRef = (insns[1] as ReferenceInstruction).reference as MethodReference
+        assertEquals("Lcom/android/support/Main;", callRef.definingClass)
+        assertEquals("Start", callRef.name)
+        assertEquals(listOf("Landroid/content/Context;"), callRef.parameterTypes)
+        assertEquals(Opcode.RETURN_VOID, insns[2].opcode)
+
+        // Idempotent when called a second time.
+        val repeat = DexOnCreateInjector.injectStaticContextCall(
+            dexBytes = result.modifiedDexBytes,
+            targetDescriptor = "Lcom/example/MainActivity;",
+            entryClassDescriptor = "Lcom/android/support/Main;",
+            methodName = "Start",
+            timing = InjectTiming.AFTER_SUPER
+        )!!
+        assertTrue(repeat.alreadyPresent)
+    }
 }

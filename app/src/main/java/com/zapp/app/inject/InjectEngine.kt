@@ -26,7 +26,7 @@ data class InjectResult(
     val targetClassDescriptor: String
 )
 
-// Injects a native .so library into an APK and adds System.loadLibrary("<lib>") into target onCreate.
+// Injects native .so libraries or Mod Menu APKs into a target APK and hooks target onCreate.
 object InjectEngine {
 
     private val DEX_NAME_REGEX = Regex("^classes\\d*\\.dex$")
@@ -47,6 +47,100 @@ object InjectEngine {
         val (entrySoName, libName) = ElfArchDetector.normalizeLibraryNames(soDisplayName)
         callback.onLog(LEVEL_INFO, "Detected ELF ABI: ${elfInfo.abi} (System.loadLibrary(\"$libName\"))")
 
+        return runApkPipeline(
+            context = context,
+            apkFile = apkFile,
+            outputFile = outputFile,
+            options = options,
+            cancel = cancel,
+            callback = callback,
+            abiSummary = elfInfo.abi,
+            label = libName
+        ) { module, targetDescriptor ->
+            val existingAbis = collectExistingAbis(module)
+            if (existingAbis.isNotEmpty() && elfInfo.abi !in existingAbis) {
+                callback.onLog(
+                    LEVEL_WARN,
+                    "APK native libs only contain $existingAbis; adding lib/${elfInfo.abi}/ separately may not load on mismatched devices."
+                )
+            }
+            val path = "lib/${elfInfo.abi}/$entrySoName"
+            val soBytes = soFile.readBytes()
+            module.zipEntryMap.add(ByteInputSource(soBytes, path))
+            callback.onLog(
+                LEVEL_INFO,
+                "Added native lib: $path (${SplitSelector.formatSize(soBytes.size.toLong())})"
+            )
+
+            patchDexOnCreate(module, targetDescriptor, options.timing, callback) { dexBytes ->
+                DexOnCreateInjector.injectIntoDexBytes(dexBytes, targetDescriptor, libName, options.timing)
+            }
+        }
+    }
+
+    fun injectModMenuApk(
+        context: Context,
+        apkFile: File,
+        modApkFile: File,
+        modDisplayName: String,
+        outputFile: File,
+        options: InjectConfig.Options,
+        cancel: AtomicBoolean,
+        callback: AntiSplitCallback
+    ): InjectResult {
+        checkCancelled(cancel)
+        callback.onLog(LEVEL_INFO, "Inspecting Mod Menu APK: $modDisplayName")
+
+        return runApkPipeline(
+            context = context,
+            apkFile = apkFile,
+            outputFile = outputFile,
+            options = options,
+            cancel = cancel,
+            callback = callback,
+            abiSummary = "modmenu",
+            label = modDisplayName
+        ) { module, targetDescriptor ->
+            val targetAbis = collectExistingAbis(module)
+            val dexEntries = readDexEntries(module)
+            if (dexEntries.isEmpty()) {
+                throw IOException("No classes*.dex found inside target APK.")
+            }
+
+            val (entryClassDesc, launchMethod) = ModMenuApkInjector.injectIntoModule(
+                targetModule = module,
+                modApkFile = modApkFile,
+                targetDescriptor = targetDescriptor,
+                targetAbis = targetAbis,
+                existingDexEntries = dexEntries,
+                options = options,
+                cancel = cancel,
+                callback = callback
+            )
+
+            patchDexOnCreate(module, targetDescriptor, options.timing, callback) { dexBytes ->
+                DexOnCreateInjector.injectStaticContextCall(
+                    dexBytes = dexBytes,
+                    targetDescriptor = targetDescriptor,
+                    entryClassDescriptor = entryClassDesc,
+                    methodName = launchMethod,
+                    timing = options.timing
+                )
+            }
+        }
+    }
+
+    private inline fun runApkPipeline(
+        context: Context,
+        apkFile: File,
+        outputFile: File,
+        options: InjectConfig.Options,
+        cancel: AtomicBoolean,
+        callback: AntiSplitCallback,
+        abiSummary: String,
+        label: String,
+        crossinline applyChanges: (ApkModule, String) -> Unit
+    ): InjectResult {
         val workDir = File(context.cacheDir, "inject_work_${System.currentTimeMillis()}").apply {
             mkdirs()
         }
@@ -83,16 +177,11 @@ object InjectEngine {
                 targetDescriptor = resolveTargetDescriptor(module, options)
                 callback.onLog(LEVEL_INFO, "Target class: $targetDescriptor (${options.timing.name})")
 
-                checkExistingAbis(module, elfInfo.abi, callback)
-                addNativeLibrary(module, elfInfo.abi, entrySoName, soFile, callback)
-                checkCancelled(cancel)
-
-                patchDexOnCreate(module, targetDescriptor, libName, options.timing, callback)
+                applyChanges(module, targetDescriptor)
                 checkCancelled(cancel)
 
                 module.removeDir("META-INF")
-                val origExtract = manifest?.isExtractNativeLibs
-                module.setExtractNativeLibs(origExtract)
+                module.setExtractNativeLibs(manifest?.isExtractNativeLibs)
 
                 callback.onLog(LEVEL_INFO, "Repackaging APK...")
                 module.writeApk(unsignedFile)
@@ -122,8 +211,8 @@ object InjectEngine {
             return InjectResult(
                 outputFile = outputFile,
                 packageName = packageName,
-                abi = elfInfo.abi,
-                libName = libName,
+                abi = abiSummary,
+                libName = label,
                 targetClassDescriptor = targetDescriptor
             )
         } finally {
@@ -160,43 +249,33 @@ object InjectEngine {
         }
     }
 
-    private fun checkExistingAbis(module: ApkModule, newAbi: String, callback: AntiSplitCallback) {
-        val zipMap = module.zipEntryMap
+    private fun collectExistingAbis(module: ApkModule): Set<String> {
         val existingAbis = HashSet<String>()
-        for (source in zipMap.listInputSources()) {
+        for (source in module.zipEntryMap.listInputSources()) {
             val alias = source.alias ?: continue
             if (alias.startsWith("lib/") && alias.count { it == '/' } >= 2) {
                 existingAbis.add(alias.substringAfter("lib/").substringBefore('/'))
             }
         }
-        if (existingAbis.isNotEmpty() && newAbi !in existingAbis) {
-            callback.onLog(
-                LEVEL_WARN,
-                "APK native libs only contain $existingAbis; adding lib/$newAbi/ separately may not load on mismatched devices."
-            )
-        }
+        return existingAbis
     }
 
-    private fun addNativeLibrary(
-        module: ApkModule,
-        abi: String,
-        entrySoName: String,
-        soFile: File,
-        callback: AntiSplitCallback
-    ) {
-        val path = "lib/$abi/$entrySoName"
-        val soBytes = soFile.readBytes()
-        val source = ByteInputSource(soBytes, path)
-        module.zipEntryMap.add(source)
-        callback.onLog(LEVEL_INFO, "Added native lib: $path (${SplitSelector.formatSize(soBytes.size.toLong())})")
+    private fun readDexEntries(module: ApkModule): List<Pair<String, ByteArray>> {
+        return module.zipEntryMap.listInputSources()
+            .filter { src ->
+                val alias = src.alias ?: return@filter false
+                DEX_NAME_REGEX.matches(alias)
+            }
+            .sortedBy { it.alias }
+            .map { src -> src.alias!! to readInputSourceBytes(src) }
     }
 
-    private fun patchDexOnCreate(
+    private inline fun patchDexOnCreate(
         module: ApkModule,
         targetDescriptor: String,
-        libName: String,
         timing: InjectTiming,
-        callback: AntiSplitCallback
+        callback: AntiSplitCallback,
+        injector: (ByteArray) -> DexInjectResult?
     ) {
         val zipMap = module.zipEntryMap
         val dexSources = zipMap.listInputSources()
@@ -213,25 +292,17 @@ object InjectEngine {
         for (dexSource in dexSources) {
             val dexName = dexSource.alias!!
             val originalBytes = readInputSourceBytes(dexSource)
-            val result = DexOnCreateInjector.injectIntoDexBytes(
-                dexBytes = originalBytes,
-                targetDescriptor = targetDescriptor,
-                libName = libName,
-                timing = timing
-            ) ?: continue
+            val result = injector(originalBytes) ?: continue
 
             when {
                 result.alreadyPresent -> {
-                    callback.onLog(LEVEL_INFO, "Load call for \"$libName\" already present in $dexName.")
+                    callback.onLog(LEVEL_INFO, "Target call already present in $dexName.")
                 }
                 result.createdOnCreate -> {
                     val patched = ByteInputSource(result.modifiedDexBytes, dexName)
                     patched.method = ZipEntry.DEFLATED
                     zipMap.add(patched)
-                    callback.onLog(
-                        LEVEL_INFO,
-                        "Synthesized onCreate in $dexName with System.loadLibrary(\"$libName\")."
-                    )
+                    callback.onLog(LEVEL_INFO, "Synthesized onCreate in $dexName (${timing.name}).")
                 }
                 else -> {
                     val patched = ByteInputSource(result.modifiedDexBytes, dexName)
@@ -239,7 +310,7 @@ object InjectEngine {
                     zipMap.add(patched)
                     callback.onLog(
                         LEVEL_INFO,
-                        "Injected System.loadLibrary(\"$libName\") into $dexName (v${result.usedRegister})."
+                        "Injected hook into $dexName (reg v${result.usedRegister})."
                     )
                 }
             }

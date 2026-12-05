@@ -3,6 +3,11 @@ package com.zapp.app.inject
 import android.content.Context
 import android.content.SharedPreferences
 
+enum class ModMenuLaunchMode {
+    START_OVERLAY,
+    START_WITHOUT_PERMISSION
+}
+
 // Persists Inject Lib dialog settings using SharedPreferences.
 class InjectConfig(context: Context) {
 
@@ -10,6 +15,7 @@ class InjectConfig(context: Context) {
         val targetMode: TargetEntryMode = TargetEntryMode.MAIN_ACTIVITY,
         val customClass: String = "",
         val timing: InjectTiming = InjectTiming.AFTER_SUPER,
+        val modMenuMode: ModMenuLaunchMode = ModMenuLaunchMode.START_OVERLAY,
         val signApk: Boolean = true,
         val autoInstall: Boolean = false,
         val activeKeystoreId: String = ""
@@ -34,6 +40,12 @@ class InjectConfig(context: Context) {
         }.getOrDefault(InjectTiming.AFTER_SUPER)
         set(value) { prefs.edit().putString(KEY_TIMING, value.name).apply() }
 
+    var modMenuMode: ModMenuLaunchMode
+        get() = runCatching {
+            ModMenuLaunchMode.valueOf(prefs.getString(KEY_MOD_MENU_MODE, ModMenuLaunchMode.START_OVERLAY.name)!!)
+        }.getOrDefault(ModMenuLaunchMode.START_OVERLAY)
+        set(value) { prefs.edit().putString(KEY_MOD_MENU_MODE, value.name).apply() }
+
     var signApk: Boolean
         get() = prefs.getBoolean(KEY_SIGN_APK, true)
         set(value) { prefs.edit().putBoolean(KEY_SIGN_APK, value).apply() }
@@ -50,6 +62,7 @@ class InjectConfig(context: Context) {
         targetMode = targetMode,
         customClass = customClass,
         timing = timing,
+        modMenuMode = modMenuMode,
         signApk = signApk,
         autoInstall = autoInstall,
         activeKeystoreId = activeKeystoreId
@@ -64,6 +77,7 @@ class InjectConfig(context: Context) {
         private const val KEY_TARGET_MODE = "target_mode"
         private const val KEY_CUSTOM_CLASS = "custom_class"
         private const val KEY_TIMING = "timing"
+        private const val KEY_MOD_MENU_MODE = "mod_menu_mode"
         private const val KEY_SIGN_APK = "sign_apk"
         private const val KEY_AUTO_INSTALL = "auto_install"
         private const val KEY_ACTIVE_KS = "active_keystore_id"

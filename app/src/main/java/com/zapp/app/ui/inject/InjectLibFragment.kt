@@ -29,6 +29,7 @@ import com.zapp.app.inject.EntryClassCandidate
 import com.zapp.app.inject.InjectConfig
 import com.zapp.app.inject.InjectEngine
 import com.zapp.app.inject.InjectTiming
+import com.zapp.app.inject.ModMenuLaunchMode
 import com.zapp.app.inject.TargetEntryMode
 import com.zapp.app.ui.common.PreparedLocalFile
 import com.zapp.app.ui.common.ToolUiHelper
@@ -163,30 +164,46 @@ class InjectLibFragment : Fragment() {
                     typedPath = typedSo,
                     uri = curSoUri,
                     pickedDisplayName = curSoName,
-                    fallbackName = "libmod.so",
-                    tempPrefix = "inject_lib",
-                    tempExt = "so"
+                    fallbackName = "payload",
+                    tempPrefix = "inject_payload",
+                    tempExt = "bin"
                 )
 
                 val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/Inject")
                 val baseStem = prepApk.displayName.removeSuffix(".apk").removeSuffix(".APK")
-                val finalOut = SplitSelector.uniqueOutputFile(outDir, "${baseStem}_injected.apk")
+                val isModMenuApk = isApkPayload(prepSo.file, prepSo.displayName)
+                val outName = if (isModMenuApk) "${baseStem}_modmenu.apk" else "${baseStem}_injected.apk"
+                val finalOut = SplitSelector.uniqueOutputFile(outDir, outName)
                 outFile = finalOut
 
-                InjectEngine.inject(
-                    context = appCtx,
-                    apkFile = prepApk.file,
-                    soFile = prepSo.file,
-                    soDisplayName = prepSo.displayName,
-                    outputFile = finalOut,
-                    options = options,
-                    cancel = cancelFlag,
-                    callback = object : AntiSplitCallback {
-                        override fun onLog(level: Int, message: String) {
-                            activity?.runOnUiThread { appendLog(level, message) }
-                        }
+                val callback = object : AntiSplitCallback {
+                    override fun onLog(level: Int, message: String) {
+                        activity?.runOnUiThread { appendLog(level, message) }
                     }
-                )
+                }
+                if (isModMenuApk) {
+                    InjectEngine.injectModMenuApk(
+                        context = appCtx,
+                        apkFile = prepApk.file,
+                        modApkFile = prepSo.file,
+                        modDisplayName = prepSo.displayName,
+                        outputFile = finalOut,
+                        options = options,
+                        cancel = cancelFlag,
+                        callback = callback
+                    )
+                } else {
+                    InjectEngine.inject(
+                        context = appCtx,
+                        apkFile = prepApk.file,
+                        soFile = prepSo.file,
+                        soDisplayName = prepSo.displayName,
+                        outputFile = finalOut,
+                        options = options,
+                        cancel = cancelFlag,
+                        callback = callback
+                    )
+                }
             } catch (t: Throwable) {
                 error = ToolUiHelper.formatErrorChain(t)
             } finally {
@@ -254,6 +271,12 @@ class InjectLibFragment : Fragment() {
                     InjectTiming.BEFORE_SUPER -> R.id.rbTimingBefore
                 }
             )
+            dialogBinding.rgModMenuMode.check(
+                when (opts.modMenuMode) {
+                    ModMenuLaunchMode.START_OVERLAY -> R.id.rbModMenuStart
+                    ModMenuLaunchMode.START_WITHOUT_PERMISSION -> R.id.rbModMenuNoPerm
+                }
+            )
             dialogBinding.cbSignApk.isChecked = opts.signApk
             dialogBinding.cbAutoInstall.isChecked = opts.autoInstall
             activeKeystoreId = opts.activeKeystoreId
@@ -295,6 +318,10 @@ class InjectLibFragment : Fragment() {
             config.timing = when (dialogBinding.rgTiming.checkedRadioButtonId) {
                 R.id.rbTimingBefore -> InjectTiming.BEFORE_SUPER
                 else -> InjectTiming.AFTER_SUPER
+            }
+            config.modMenuMode = when (dialogBinding.rgModMenuMode.checkedRadioButtonId) {
+                R.id.rbModMenuNoPerm -> ModMenuLaunchMode.START_WITHOUT_PERMISSION
+                else -> ModMenuLaunchMode.START_OVERLAY
             }
             config.signApk = dialogBinding.cbSignApk.isChecked
             config.autoInstall = dialogBinding.cbAutoInstall.isChecked
@@ -434,6 +461,13 @@ class InjectLibFragment : Fragment() {
             holder.second.setTextColor(ContextCompat.getColor(row.context, badgeColor))
             return row
         }
+    }
+
+    private fun isApkPayload(file: File, displayName: String): Boolean {
+        if (displayName.endsWith(".apk", ignoreCase = true)) return true
+        val head = ByteArray(4)
+        val n = file.inputStream().use { it.read(head) }
+        return n >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
     }
 
     private fun setRunning(value: Boolean) {
