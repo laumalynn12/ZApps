@@ -1,0 +1,12 @@
+[package]
+name = "r2sr"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "r2sr"
+path = "src/lib.rs"
+
+[dependencies]
+jni = "0.21"
+memmap2 = "0.9"

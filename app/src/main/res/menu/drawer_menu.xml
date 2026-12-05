@@ -10,6 +10,10 @@
             android:icon="@drawable/ic_hex_file"
             android:title="@string/menu_hex" />
         <item
+            android:id="@+id/nav_re_studio"
+            android:icon="@drawable/ic_re_studio"
+            android:title="@string/menu_re_studio" />
+        <item
             android:id="@+id/nav_dumper"
             android:icon="@drawable/ic_unity"
             android:title="@string/menu_dumper" />

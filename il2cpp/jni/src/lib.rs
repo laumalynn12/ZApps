@@ -6,8 +6,8 @@
 //! block inside a prompt while it waits for the user's dialog answer.
 
 use il2cppdumper_core::{run, Config, LogLevel, Logger, Prompter};
-use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::jstring;
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::sys::{jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,4 +195,131 @@ pub extern "system" fn Java_com_zapp_app_il2cpp_NativeTools_nativeCancel(
     _this: JObject,
 ) {
     CANCEL.store(true, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// r2sr (RE Studio) JNI entrypoints — compiled into the single libTools.so
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOpen(
+    env: JNIEnv,
+    cls: JClass,
+    path: JString,
+) -> jlong {
+    r2sr::jni::jni_open(env, cls, path)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeLastError(
+    env: JNIEnv,
+    cls: JClass,
+) -> jstring {
+    r2sr::jni::jni_last_error(env, cls)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeClose(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) {
+    r2sr::jni::jni_close(env, cls, handle);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeGetSummary(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) -> jstring {
+    r2sr::jni::jni_get_summary(env, cls, handle)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeQuerySections(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) -> jstring {
+    r2sr::jni::jni_query_sections(env, cls, handle)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeQueryStrings(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    query: JString,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    r2sr::jni::jni_query_strings(env, cls, handle, query, offset, limit)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeQueryFunctions(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    query: JString,
+    filter: jint,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    r2sr::jni::jni_query_functions(env, cls, handle, query, filter, offset, limit)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeQuerySymbols(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    query: JString,
+    filter: jint,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    r2sr::jni::jni_query_symbols(env, cls, handle, query, filter, offset, limit)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeFindXrefsTo(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    r2sr::jni::jni_find_xrefs_to(env, cls, handle, target_va)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeInspectFunction(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    r2sr::jni::jni_inspect_function(env, cls, handle, target_va)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeDisasmWindow(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    start_va: jlong,
+    count: jint,
+) -> jstring {
+    r2sr::jni::jni_disasm_window(env, cls, handle, start_va, count)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    file_offset: jlong,
+) -> jlong {
+    r2sr::jni::jni_offset_to_va(env, cls, handle, file_offset)
 }

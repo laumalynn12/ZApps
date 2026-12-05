@@ -57,6 +57,7 @@ class DashboardFragment : Fragment() {
             }
         }
         viewBinding.cardHex.setOnClickListener { openSection(R.id.nav_hex) }
+        viewBinding.cardReStudio.setOnClickListener { openSection(R.id.nav_re_studio) }
         viewBinding.cardDumper.setOnClickListener { openSection(R.id.nav_dumper) }
         viewBinding.cardAntiSplit.setOnClickListener { openSection(R.id.nav_antisplit) }
         viewBinding.cardInject.setOnClickListener { openSection(R.id.nav_inject) }

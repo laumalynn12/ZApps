@@ -3,8 +3,9 @@
 -keep class * implements android.view.LayoutInflater$Factory2 { *; }
 -keep class * implements android.view.LayoutInflater$Factory { *; }
 
-# The native dumper calls these by name through JNI.
+# The native library calls these by name through JNI.
 -keep class com.zapp.app.il2cpp.** { *; }
+-keep class com.zapp.app.re.** { *; }
 
 # apksig uses reflection on ASN.1/PKCS#7 annotated fields and constructors.
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

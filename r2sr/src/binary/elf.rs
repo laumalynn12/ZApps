@@ -1,0 +1,834 @@
+//! Custom zero-copy ELF32 & ELF64 parser (sections, segments, symbols, PLT imports, unwind bounds).
+
+use crate::binary::demangle::demangle_symbol;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    AArch64,
+    Arm32,
+    X86,
+    X86_64,
+    Unknown(u16),
+}
+
+impl Arch {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Arch::AArch64 => "ARM64 (AArch64)",
+            Arch::Arm32 => "ARMv7 (32-bit)",
+            Arch::X86 => "x86",
+            Arch::X86_64 => "x86_64",
+            Arch::Unknown(_) => "Unknown Arch",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentInfo {
+    pub p_type: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SectionInfo {
+    pub name: String,
+    pub sh_type: u32,
+    pub flags: u64,
+    pub addr: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub entsize: u64,
+    pub link: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    Import,
+    Export,
+    Local,
+    PltStub,
+}
+
+impl SymbolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SymbolKind::Import => "Import",
+            SymbolKind::Export => "Export",
+            SymbolKind::Local => "Local",
+            SymbolKind::PltStub => "PLT",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolInfo {
+    pub raw_name: String,
+    pub display_name: String,
+    pub va: u64,
+    pub size: u64,
+    pub sym_type: u8,
+    pub bind: u8,
+    pub kind: SymbolKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnwindFunc {
+    pub va: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElfBinary {
+    pub is_64: bool,
+    pub is_le: bool,
+    pub arch: Arch,
+    pub e_type: u16,
+    pub entry_va: u64,
+    pub stripped: bool,
+    pub segments: Vec<SegmentInfo>,
+    pub sections: Vec<SectionInfo>,
+    pub symbols: Vec<SymbolInfo>,
+    pub plt_by_va: HashMap<u64, String>,
+    pub unwind_funcs: Vec<UnwindFunc>,
+}
+
+const PT_LOAD: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_DYNSYM: u32 = 11;
+const SHT_REL: u32 = 9;
+const SHT_RELA: u32 = 4;
+
+impl ElfBinary {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if data.len() < 52 || &data[0..4] != b"\x7FELF" {
+            return Err("Not a valid ELF binary (missing magic bytes).".to_string());
+        }
+        let ei_class = data[4];
+        let is_64 = match ei_class {
+            1 => false,
+            2 => true,
+            _ => return Err(format!("Unsupported ELF class: {ei_class}")),
+        };
+        let is_le = match data[5] {
+            1 => true,
+            2 => false,
+            d => return Err(format!("Unsupported ELF endianness: {d}")),
+        };
+        if !is_le {
+            return Err("Big-endian ELF binaries are not supported.".to_string());
+        }
+
+        let e_type = read_u16(data, 16)?;
+        let e_machine = read_u16(data, 18)?;
+        let arch = match e_machine {
+            0xB7 => Arch::AArch64,
+            0x28 => Arch::Arm32,
+            0x3E => Arch::X86_64,
+            0x03 => Arch::X86,
+            other => Arch::Unknown(other),
+        };
+
+        let (entry_va, phoff, shoff, phentsize, phnum, shentsize, shnum, shstrndx) = if is_64 {
+            if data.len() < 64 {
+                return Err("Truncated ELF64 header.".to_string());
+            }
+            (
+                read_u64(data, 24)?,
+                read_u64(data, 32)?,
+                read_u64(data, 40)?,
+                read_u16(data, 54)? as u64,
+                read_u16(data, 56)? as usize,
+                read_u16(data, 58)? as u64,
+                read_u16(data, 60)? as usize,
+                read_u16(data, 62)? as usize,
+            )
+        } else {
+            (
+                read_u32(data, 24)? as u64,
+                read_u32(data, 28)? as u64,
+                read_u32(data, 32)? as u64,
+                read_u16(data, 42)? as u64,
+                read_u16(data, 44)? as usize,
+                read_u16(data, 46)? as u64,
+                read_u16(data, 48)? as usize,
+                read_u16(data, 50)? as usize,
+            )
+        };
+
+        let mut segments = Vec::with_capacity(phnum.min(64));
+        if phoff > 0 && phentsize >= if is_64 { 56 } else { 32 } {
+            for i in 0..phnum.min(512) {
+                let off = (phoff + i as u64 * phentsize) as usize;
+                if off + (phentsize as usize) > data.len() {
+                    break;
+                }
+                let seg = if is_64 {
+                    SegmentInfo {
+                        p_type: read_u32(data, off)?,
+                        flags: read_u32(data, off + 4)?,
+                        offset: read_u64(data, off + 8)?,
+                        vaddr: read_u64(data, off + 16)?,
+                        filesz: read_u64(data, off + 32)?,
+                        memsz: read_u64(data, off + 40)?,
+                    }
+                } else {
+                    SegmentInfo {
+                        p_type: read_u32(data, off)?,
+                        offset: read_u32(data, off + 4)? as u64,
+                        vaddr: read_u32(data, off + 8)? as u64,
+                        filesz: read_u32(data, off + 16)? as u64,
+                        memsz: read_u32(data, off + 20)? as u64,
+                        flags: read_u32(data, off + 24)?,
+                    }
+                };
+                segments.push(seg);
+            }
+        }
+
+        let mut raw_sections = Vec::new();
+        if shoff > 0 && shentsize >= if is_64 { 64 } else { 40 } && shnum > 0 {
+            for i in 0..shnum.min(4096) {
+                let off = (shoff + i as u64 * shentsize) as usize;
+                if off + (shentsize as usize) > data.len() {
+                    break;
+                }
+                let sec = if is_64 {
+                    RawSection {
+                        sh_name: read_u32(data, off)?,
+                        sh_type: read_u32(data, off + 4)?,
+                        flags: read_u64(data, off + 8)?,
+                        addr: read_u64(data, off + 16)?,
+                        offset: read_u64(data, off + 24)?,
+                        size: read_u64(data, off + 32)?,
+                        link: read_u32(data, off + 40)?,
+                        entsize: read_u64(data, off + 56)?,
+                    }
+                } else {
+                    RawSection {
+                        sh_name: read_u32(data, off)?,
+                        sh_type: read_u32(data, off + 4)?,
+                        flags: read_u32(data, off + 8)? as u64,
+                        addr: read_u32(data, off + 12)? as u64,
+                        offset: read_u32(data, off + 16)? as u64,
+                        size: read_u32(data, off + 20)? as u64,
+                        link: read_u32(data, off + 24)?,
+                        entsize: read_u32(data, off + 36)? as u64,
+                    }
+                };
+                raw_sections.push(sec);
+            }
+        }
+
+        let shstr_slice = raw_sections
+            .get(shstrndx)
+            .and_then(|s| slice_range(data, s.offset, s.size))
+            .unwrap_or(&[]);
+
+        let sections: Vec<SectionInfo> = raw_sections
+            .iter()
+            .map(|r| SectionInfo {
+                name: read_cstr(shstr_slice, r.sh_name as usize),
+                sh_type: r.sh_type,
+                flags: r.flags,
+                addr: r.addr,
+                offset: r.offset,
+                size: r.size,
+                entsize: r.entsize,
+                link: r.link,
+            })
+            .collect();
+
+        let has_symtab = sections.iter().any(|s| s.sh_type == SHT_SYMTAB);
+        let mut symbols = Vec::new();
+        let mut dynsym_names: Vec<String> = Vec::new();
+
+        for sec in &sections {
+            if sec.sh_type != SHT_SYMTAB && sec.sh_type != SHT_DYNSYM {
+                continue;
+            }
+            let str_sec = match sections.get(sec.link as usize) {
+                Some(s) => s,
+                None => continue,
+            };
+            let str_bytes = slice_range(data, str_sec.offset, str_sec.size).unwrap_or(&[]);
+            let sym_bytes = slice_range(data, sec.offset, sec.size).unwrap_or(&[]);
+            let default_ent = if is_64 { 24 } else { 16 };
+            let entsize = if sec.entsize > 0 { sec.entsize as usize } else { default_ent };
+            if entsize < default_ent {
+                continue;
+            }
+
+            let count = sym_bytes.len() / entsize;
+            for idx in 0..count {
+                let base = idx * entsize;
+                let (st_name, info, shndx, value, size) = if is_64 {
+                    (
+                        read_u32(sym_bytes, base)?,
+                        sym_bytes[base + 4],
+                        read_u16(sym_bytes, base + 6)?,
+                        read_u64(sym_bytes, base + 8)?,
+                        read_u64(sym_bytes, base + 16)?,
+                    )
+                } else {
+                    (
+                        read_u32(sym_bytes, base)?,
+                        sym_bytes[base + 12],
+                        read_u16(sym_bytes, base + 14)?,
+                        read_u32(sym_bytes, base + 4)? as u64,
+                        read_u32(sym_bytes, base + 8)? as u64,
+                    )
+                };
+
+                let raw = read_cstr(str_bytes, st_name as usize);
+                if sec.sh_type == SHT_DYNSYM {
+                    dynsym_names.push(raw.clone());
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                let sym_type = info & 0x0F;
+                let bind = info >> 4;
+                // Skip pure file/section markers.
+                if sym_type == 3 || sym_type == 4 {
+                    continue;
+                }
+
+                let kind = if sec.sh_type == SHT_DYNSYM && shndx == 0 {
+                    SymbolKind::Import
+                } else if bind == 0 {
+                    SymbolKind::Local
+                } else {
+                    SymbolKind::Export
+                };
+
+                symbols.push(SymbolInfo {
+                    display_name: demangle_symbol(&raw),
+                    raw_name: raw,
+                    va: value,
+                    size,
+                    sym_type,
+                    bind,
+                    kind,
+                });
+            }
+        }
+
+        let mut bin = ElfBinary {
+            is_64,
+            is_le,
+            arch,
+            e_type,
+            entry_va,
+            stripped: !has_symtab,
+            segments,
+            sections,
+            symbols,
+            plt_by_va: HashMap::new(),
+            unwind_funcs: Vec::new(),
+        };
+
+        bin.resolve_plt_stubs(data, &dynsym_names);
+        bin.parse_unwind_tables(data);
+        Ok(bin)
+    }
+
+    pub fn va_to_offset(&self, va: u64) -> Option<usize> {
+        for seg in &self.segments {
+            if seg.p_type == PT_LOAD && va >= seg.vaddr {
+                let delta = va - seg.vaddr;
+                if delta < seg.filesz {
+                    return Some((seg.offset + delta) as usize);
+                }
+            }
+        }
+        for sec in &self.sections {
+            if sec.addr > 0 && va >= sec.addr && va < sec.addr.saturating_add(sec.size) {
+                return Some((sec.offset + (va - sec.addr)) as usize);
+            }
+        }
+        None
+    }
+
+    pub fn offset_to_va(&self, offset: u64) -> Option<u64> {
+        for seg in &self.segments {
+            if seg.p_type == PT_LOAD && offset >= seg.offset {
+                let delta = offset - seg.offset;
+                if delta < seg.filesz {
+                    return Some(seg.vaddr + delta);
+                }
+            }
+        }
+        for sec in &self.sections {
+            if sec.addr > 0 && offset >= sec.offset && offset < sec.offset.saturating_add(sec.size) {
+                return Some(sec.addr + (offset - sec.offset));
+            }
+        }
+        None
+    }
+
+    pub fn section_by_name(&self, name: &str) -> Option<&SectionInfo> {
+        self.sections.iter().find(|s| s.name == name)
+    }
+
+    pub fn text_range(&self) -> Option<(u64, usize, usize)> {
+        if let Some(sec) = self.section_by_name(".text") {
+            let start = sec.offset as usize;
+            let len = sec.size as usize;
+            if start.checked_add(len).is_some() {
+                return Some((sec.addr, start, len));
+            }
+        }
+        // Fallback for sectionless ELF: first executable PT_LOAD segment.
+        for seg in &self.segments {
+            if seg.p_type == PT_LOAD && (seg.flags & 1) != 0 && seg.filesz > 0 {
+                return Some((seg.vaddr, seg.offset as usize, seg.filesz as usize));
+            }
+        }
+        None
+    }
+
+    fn resolve_plt_stubs(&mut self, data: &[u8], dynsym_names: &[String]) {
+        if dynsym_names.is_empty() {
+            return;
+        }
+        let mut got_to_name: HashMap<u64, String> = HashMap::new();
+        for sec in &self.sections {
+            if sec.sh_type != SHT_RELA && sec.sh_type != SHT_REL {
+                continue;
+            }
+            if !sec.name.contains("plt") && !sec.name.contains("dyn") {
+                continue;
+            }
+            let rel_bytes = slice_range(data, sec.offset, sec.size).unwrap_or(&[]);
+            let entsize = if sec.sh_type == SHT_RELA {
+                if self.is_64 { 24 } else { 12 }
+            } else if self.is_64 {
+                16
+            } else {
+                8
+            };
+            let stride = if sec.entsize > 0 { sec.entsize as usize } else { entsize };
+            if stride < entsize {
+                continue;
+            }
+            for i in 0..(rel_bytes.len() / stride) {
+                let off = i * stride;
+                let (r_offset, sym_idx) = if self.is_64 {
+                    let ro = read_u64(rel_bytes, off).unwrap_or(0);
+                    let info = read_u64(rel_bytes, off + 8).unwrap_or(0);
+                    (ro, (info >> 32) as usize)
+                } else {
+                    let ro = read_u32(rel_bytes, off).unwrap_or(0) as u64;
+                    let info = read_u32(rel_bytes, off + 4).unwrap_or(0);
+                    (ro, (info >> 8) as usize)
+                };
+                if let Some(name) = dynsym_names.get(sym_idx) {
+                    if !name.is_empty() {
+                        got_to_name.insert(r_offset, name.clone());
+                    }
+                }
+            }
+        }
+
+        if got_to_name.is_empty() {
+            return;
+        }
+
+        let plt = match self.section_by_name(".plt") {
+            Some(s) => s.clone(),
+            None => return,
+        };
+        let plt_bytes = match slice_range(data, plt.offset, plt.size) {
+            Some(b) => b,
+            None => return,
+        };
+
+        match self.arch {
+            Arch::AArch64 => {
+                // Match AArch64 PLT stub pattern: ADRP X16, page; LDR X17, [X16, #off].
+                let mut pos = 0usize;
+                while pos + 12 <= plt_bytes.len() {
+                    let w0 = read_u32(plt_bytes, pos).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4).unwrap_or(0);
+                    if let Some(page) = decode_a64_adrp(plt.addr + pos as u64, w0, 16) {
+                        if let Some(lo12) = decode_a64_ldr_uimm64(w1, 16) {
+                            let got_va = page.wrapping_add(lo12);
+                            if let Some(sym_name) = got_to_name.get(&got_va) {
+                                let stub_va = plt.addr + pos as u64;
+                                let label = format!("{sym_name}@plt");
+                                self.plt_by_va.insert(stub_va, label.clone());
+                                self.symbols.push(SymbolInfo {
+                                    raw_name: label.clone(),
+                                    display_name: format!("{}@plt", demangle_symbol(sym_name)),
+                                    va: stub_va,
+                                    size: 16,
+                                    sym_type: 2,
+                                    bind: 1,
+                                    kind: SymbolKind::PltStub,
+                                });
+                            }
+                        }
+                    }
+                    pos += 4;
+                }
+            }
+            Arch::Arm32 => {
+                // Match classic ARM32 PLT stub: ADD ip, pc, #imm1; ADD ip, ip, #imm2; LDR pc, [ip, #imm3]!
+                let mut pos = 0usize;
+                while pos + 12 <= plt_bytes.len() {
+                    let w0 = read_u32(plt_bytes, pos).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4).unwrap_or(0);
+                    let w2 = read_u32(plt_bytes, pos + 8).unwrap_or(0);
+                    if let (Some(imm0), Some(imm1), Some(imm2)) = (
+                        decode_arm32_add_pc_ip(w0),
+                        decode_arm32_add_ip_ip(w1),
+                        decode_arm32_ldr_pc_ip(w2),
+                    ) {
+                        let got_va = (plt.addr + pos as u64 + 8)
+                            .wrapping_add(imm0)
+                            .wrapping_add(imm1)
+                            .wrapping_add(imm2);
+                        if let Some(sym_name) = got_to_name.get(&got_va) {
+                            let stub_va = plt.addr + pos as u64;
+                            let label = format!("{sym_name}@plt");
+                            self.plt_by_va.insert(stub_va, label.clone());
+                            self.symbols.push(SymbolInfo {
+                                raw_name: label.clone(),
+                                display_name: format!("{}@plt", demangle_symbol(sym_name)),
+                                va: stub_va,
+                                size: 12,
+                                sym_type: 2,
+                                bind: 1,
+                                kind: SymbolKind::PltStub,
+                            });
+                        }
+                    }
+                    pos += 4;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_unwind_tables(&mut self, data: &[u8]) {
+        if let Some(exidx) = self.section_by_name(".ARM.exidx").cloned() {
+            if let Some(bytes) = slice_range(data, exidx.offset, exidx.size) {
+                let mut items = Vec::with_capacity(bytes.len() / 8);
+                let mut off = 0usize;
+                while off + 8 <= bytes.len() {
+                    let w0 = read_u32(bytes, off).unwrap_or(0);
+                    if let Some(va) = decode_prel31(exidx.addr + off as u64, w0) {
+                        items.push(va & !1);
+                    }
+                    off += 8;
+                }
+                items.sort_unstable();
+                items.dedup();
+                for i in 0..items.len() {
+                    let start = items[i];
+                    let size = items
+                        .get(i + 1)
+                        .map(|next| next.saturating_sub(start))
+                        .unwrap_or(0);
+                    self.unwind_funcs.push(UnwindFunc { va: start, size });
+                }
+            }
+        }
+
+        if let Some(eh) = self.section_by_name(".eh_frame").cloned() {
+            if let Some(bytes) = slice_range(data, eh.offset, eh.size) {
+                self.parse_eh_frame(eh.addr, bytes);
+            }
+        }
+    }
+
+    fn parse_eh_frame(&mut self, sec_va: u64, bytes: &[u8]) {
+        let mut cie_ptr_encs: HashMap<usize, u8> = HashMap::new();
+        let mut pos = 0usize;
+        while pos + 4 <= bytes.len() {
+            let len32 = read_u32(bytes, pos).unwrap_or(0);
+            if len32 == 0 {
+                break;
+            }
+            let (rec_len, hdr_len) = if len32 == 0xFFFF_FFFF {
+                if pos + 12 > bytes.len() {
+                    break;
+                }
+                (read_u64(bytes, pos + 4).unwrap_or(0) as usize, 12usize)
+            } else {
+                (len32 as usize, 4usize)
+            };
+            let body_start = pos + hdr_len;
+            let rec_end = match body_start.checked_add(rec_len) {
+                Some(e) if e <= bytes.len() && rec_len >= 4 => e,
+                _ => break,
+            };
+
+            let cie_id = read_u32(bytes, body_start).unwrap_or(0);
+            if cie_id == 0 {
+                // CIE record: extract augmentation string and 'R' pointer encoding.
+                let enc = parse_cie_fde_encoding(bytes, body_start + 4, rec_end).unwrap_or(0x00);
+                cie_ptr_encs.insert(pos, enc);
+            } else {
+                // FDE record: cie_id is backward offset from body_start.
+                let cie_pos = body_start.saturating_sub(cie_id as usize);
+                let ptr_enc = cie_ptr_encs.get(&cie_pos).copied().unwrap_or(0x1B);
+                let field_off = body_start + 4;
+                if let Some((start_va, fde_size)) = decode_eh_ptr_pair(bytes, field_off, sec_va, ptr_enc, self.is_64) {
+                    if start_va > 0 {
+                        self.unwind_funcs.push(UnwindFunc { va: start_va, size: fde_size });
+                    }
+                }
+            }
+            pos = rec_end;
+        }
+    }
+}
+
+struct RawSection {
+    sh_name: u32,
+    sh_type: u32,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    entsize: u64,
+}
+
+fn slice_range(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let len = usize::try_from(size).ok()?;
+    let end = start.checked_add(len)?;
+    data.get(start..end)
+}
+
+fn read_cstr(bytes: &[u8], off: usize) -> String {
+    if off >= bytes.len() {
+        return String::new();
+    }
+    let slice = &bytes[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+pub fn read_u16(data: &[u8], off: usize) -> Result<u16, String> {
+    let b = data.get(off..off + 2).ok_or_else(|| "Unexpected EOF (u16)".to_string())?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+pub fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
+    let b = data.get(off..off + 4).ok_or_else(|| "Unexpected EOF (u32)".to_string())?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub fn read_u64(data: &[u8], off: usize) -> Result<u64, String> {
+    let b = data.get(off..off + 8).ok_or_else(|| "Unexpected EOF (u64)".to_string())?;
+    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+fn decode_a64_adrp(pc: u64, w: u32, expected_rd: u32) -> Option<u64> {
+    if (w & 0x9F00_0000) != 0x9000_0000 {
+        return None;
+    }
+    if (w & 0x1F) != expected_rd {
+        return None;
+    }
+    let immlo = ((w >> 29) & 0x3) as i64;
+    let immhi = ((w >> 5) & 0x7_FFFF) as i64;
+    let mut imm = (immhi << 2) | immlo;
+    if (imm & (1 << 20)) != 0 {
+        imm |= !((1 << 21) - 1);
+    }
+    let page = (pc & !0xFFF) as i64;
+    Some((page.wrapping_add(imm << 12)) as u64)
+}
+
+fn decode_a64_ldr_uimm64(w: u32, expected_rn: u32) -> Option<u64> {
+    // LDR Xt, [Xn, #pimm] (64-bit unsigned offset: bits 31..22 = 1111100101)
+    if (w & 0xFFC0_0000) != 0xF940_0000 {
+        return None;
+    }
+    let rn = (w >> 5) & 0x1F;
+    if rn != expected_rn {
+        return None;
+    }
+    let imm12 = ((w >> 10) & 0xFFF) as u64;
+    Some(imm12 * 8)
+}
+
+fn decode_arm32_add_pc_ip(w: u32) -> Option<u64> {
+    if (w & 0xFFFF_F000) != 0xE28F_C000 {
+        return None;
+    }
+    Some(expand_arm_imm12(w & 0xFFF) as u64)
+}
+
+fn decode_arm32_add_ip_ip(w: u32) -> Option<u64> {
+    if (w & 0xFFFF_F000) != 0xE28C_C000 {
+        return None;
+    }
+    Some(expand_arm_imm12(w & 0xFFF) as u64)
+}
+
+fn decode_arm32_ldr_pc_ip(w: u32) -> Option<u64> {
+    if (w & 0xFFFF_F000) != 0xE5BC_F000 && (w & 0xFFFF_F000) != 0xE59C_F000 {
+        return None;
+    }
+    Some((w & 0xFFF) as u64)
+}
+
+fn expand_arm_imm12(imm12: u32) -> u32 {
+    let rot = ((imm12 >> 8) & 0xF) * 2;
+    (imm12 & 0xFF).rotate_right(rot)
+}
+
+fn decode_prel31(entry_va: u64, word: u32) -> Option<u64> {
+    if word == 0 {
+        return None;
+    }
+    let signed = ((word as i32) << 1) >> 1;
+    Some((entry_va as i64).wrapping_add(signed as i64) as u64)
+}
+
+fn parse_cie_fde_encoding(bytes: &[u8], start: usize, end: usize) -> Option<u8> {
+    if start >= end {
+        return None;
+    }
+    let version = bytes[start];
+    let mut pos = start + 1;
+    let aug_start = pos;
+    while pos < end && bytes[pos] != 0 {
+        pos += 1;
+    }
+    let aug = std::str::from_utf8(bytes.get(aug_start..pos)?).ok()?;
+    pos += 1;
+    // Skip extended version fields & code/data alignment factor + return address reg.
+    if version >= 4 {
+        pos = pos.checked_add(2)?;
+    }
+    pos = skip_uleb128(bytes, pos, end)?;
+    pos = skip_uleb128(bytes, pos, end)?;
+    if version == 1 {
+        pos = pos.checked_add(1)?;
+    } else {
+        pos = skip_uleb128(bytes, pos, end)?;
+    }
+    if !aug.starts_with('z') {
+        return Some(0x00);
+    }
+    let (_, next_pos) = read_uleb128(bytes, pos, end)?;
+    pos = next_pos;
+    for ch in aug[1..].bytes() {
+        match ch {
+            b'L' => pos = pos.checked_add(1)?,
+            b'P' => {
+                let penc = *bytes.get(pos)?;
+                pos = skip_eh_value(bytes, pos + 1, end, penc)?;
+            }
+            b'R' => return bytes.get(pos).copied(),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn decode_eh_ptr_pair(
+    bytes: &[u8],
+    pos: usize,
+    sec_va: u64,
+    enc: u8,
+    is_64: bool,
+) -> Option<(u64, u64)> {
+    let base_va = sec_va + pos as u64;
+    let (raw_start, val_size) = read_eh_raw(bytes, pos, enc, is_64)?;
+    let size_pos = pos + val_size;
+    // FDE address range always uses absolute encoding width matching lower 4 bits.
+    let (range_val, _) = read_eh_raw(bytes, size_pos, enc & 0x0F, is_64)?;
+    let start_va = match enc & 0x70 {
+        0x00 => raw_start as u64,
+        0x10 => (base_va as i64).wrapping_add(raw_start) as u64,
+        0x30 => (sec_va as i64).wrapping_add(raw_start) as u64,
+        _ => return None,
+    };
+    Some((start_va, range_val.max(0) as u64))
+}
+
+fn read_eh_raw(bytes: &[u8], pos: usize, enc: u8, is_64: bool) -> Option<(i64, usize)> {
+    let fmt = enc & 0x0F;
+    let actual = if fmt == 0x00 { if is_64 { 0x0C } else { 0x0B } } else { fmt };
+    match actual {
+        0x02 | 0x0A => Some((read_u16(bytes, pos).ok()? as i16 as i64, 2)),
+        0x03 => Some((read_u32(bytes, pos).ok()? as i64, 4)),
+        0x0B => Some((read_u32(bytes, pos).ok()? as i32 as i64, 4)),
+        0x04 | 0x0C => Some((read_u64(bytes, pos).ok()? as i64, 8)),
+        _ => None,
+    }
+}
+
+fn skip_eh_value(bytes: &[u8], pos: usize, end: usize, enc: u8) -> Option<usize> {
+    let sz = match enc & 0x0F {
+        0x02 | 0x0A => 2,
+        0x03 | 0x0B => 4,
+        0x04 | 0x0C => 8,
+        _ => return None,
+    };
+    let next = pos.checked_add(sz)?;
+    if next <= end { Some(next) } else { None }
+}
+
+fn skip_uleb128(bytes: &[u8], pos: usize, end: usize) -> Option<usize> {
+    read_uleb128(bytes, pos, end).map(|(_, p)| p)
+}
+
+fn read_uleb128(bytes: &[u8], mut pos: usize, end: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while pos < end {
+        let b = bytes[pos];
+        pos += 1;
+        val |= ((b & 0x7F) as u64) << shift.min(56);
+        if (b & 0x80) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_elf64_header_and_maps_va() {
+        let mut buf = vec![0u8; 256];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // LE
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&0xB7u16.to_le_bytes()); // AArch64
+        buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum
+
+        // One PT_LOAD segment at offset 0..256, vaddr 0x1000..0x1100.
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[68..72].copy_from_slice(&5u32.to_le_bytes()); // R|X
+        buf[72..80].copy_from_slice(&0u64.to_le_bytes()); // offset
+        buf[80..88].copy_from_slice(&0x1000u64.to_le_bytes()); // vaddr
+        buf[96..104].copy_from_slice(&256u64.to_le_bytes()); // filesz
+        buf[104..112].copy_from_slice(&256u64.to_le_bytes()); // memsz
+
+        let elf = ElfBinary::parse(&buf).expect("parse minimal ELF64");
+        assert_eq!(elf.arch, Arch::AArch64);
+        assert_eq!(elf.va_to_offset(0x1040), Some(0x40));
+        assert_eq!(elf.offset_to_va(0x40), Some(0x1040));
+    }
+}

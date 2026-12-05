@@ -1,0 +1,134 @@
+package com.zapp.app.re
+
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+/**
+ * JNI declarations backed by the single libTools.so native library (r2sr crate).
+ * Keep method names and signatures synced with il2cpp/jni/src/lib.rs.
+ */
+object ReEngineNative {
+    init {
+        System.loadLibrary("Tools")
+    }
+
+    @JvmStatic
+    external fun nativeOpen(path: String): Long
+
+    @JvmStatic
+    external fun nativeLastError(): String
+
+    @JvmStatic
+    external fun nativeClose(handle: Long)
+
+    @JvmStatic
+    external fun nativeGetSummary(handle: Long): String
+
+    @JvmStatic
+    external fun nativeQuerySections(handle: Long): String
+
+    @JvmStatic
+    external fun nativeQueryStrings(handle: Long, query: String, offset: Int, limit: Int): String
+
+    @JvmStatic
+    external fun nativeQueryFunctions(handle: Long, query: String, filter: Int, offset: Int, limit: Int): String
+
+    @JvmStatic
+    external fun nativeQuerySymbols(handle: Long, query: String, filter: Int, offset: Int, limit: Int): String
+
+    @JvmStatic
+    external fun nativeFindXrefsTo(handle: Long, targetVa: Long): String
+
+    @JvmStatic
+    external fun nativeInspectFunction(handle: Long, targetVa: Long): String
+
+    @JvmStatic
+    external fun nativeDisasmWindow(handle: Long, startVa: Long, count: Int): String
+
+    @JvmStatic
+    external fun nativeOffsetToVa(handle: Long, fileOffset: Long): Long
+}
+
+/**
+ * Thread-safe RAII session wrapper preventing use-after-close across background workers.
+ */
+class ReSession private constructor(
+    val displayName: String,
+    val filePath: String,
+    private var handle: Long,
+) {
+    private val lock = ReentrantReadWriteLock()
+    @Volatile
+    private var closed = false
+
+    val isOpen: Boolean get() = !closed && handle != 0L
+
+    fun getSummary(): LibrarySummary? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseSummary(ReEngineNative.nativeGetSummary(handle))
+    }
+
+    fun querySections(): PagedResult<SectionItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseSections(ReEngineNative.nativeQuerySections(handle))
+    }
+
+    fun queryStrings(query: String, offset: Int, limit: Int): PagedResult<StringItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseStrings(ReEngineNative.nativeQueryStrings(handle, query, offset, limit))
+    }
+
+    fun queryFunctions(query: String, filter: Int, offset: Int, limit: Int): PagedResult<FunctionItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseFunctions(ReEngineNative.nativeQueryFunctions(handle, query, filter, offset, limit))
+    }
+
+    fun querySymbols(query: String, filter: Int, offset: Int, limit: Int): PagedResult<SymbolItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseSymbols(ReEngineNative.nativeQuerySymbols(handle, query, filter, offset, limit))
+    }
+
+    fun findXrefsTo(targetVa: Long): PagedResult<XrefItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseXrefs(ReEngineNative.nativeFindXrefsTo(handle, targetVa))
+    }
+
+    fun inspectFunction(targetVa: Long): FunctionFlowInfo? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseFunctionFlow(ReEngineNative.nativeInspectFunction(handle, targetVa))
+    }
+
+    fun disasmWindow(startVa: Long, count: Int): PagedResult<DisasmRow> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseDisasmWindow(ReEngineNative.nativeDisasmWindow(handle, startVa, count))
+    }
+
+    fun offsetToVa(fileOffset: Long): Long? = lock.read {
+        if (!isOpen) return null
+        val va = ReEngineNative.nativeOffsetToVa(handle, fileOffset)
+        if (va == -1L) null else va
+    }
+
+    fun close() {
+        lock.write {
+            if (!closed && handle != 0L) {
+                closed = true
+                val h = handle
+                handle = 0L
+                ReEngineNative.nativeClose(h)
+            }
+        }
+    }
+
+    companion object {
+        fun open(displayName: String, filePath: String): Result<ReSession> {
+            val h = ReEngineNative.nativeOpen(filePath)
+            if (h == 0L) {
+                val err = ReEngineNative.nativeLastError().ifBlank { "Unable to parse ELF binary." }
+                return Result.failure(IllegalStateException(err))
+            }
+            return Result.success(ReSession(displayName, filePath, h))
+        }
+    }
+}

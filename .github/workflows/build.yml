@@ -29,9 +29,10 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
 
-      - name: Test Rust workspace
-        working-directory: il2cpp
-        run: cargo test --locked --workspace --lib
+      - name: Test Rust crates (r2sr & il2cpp)
+        run: |
+          (cd r2sr && cargo test --lib)
+          (cd il2cpp && cargo test --workspace --lib)
 
       - name: Build libTools.so (arm64-v8a)
         working-directory: il2cpp
@@ -41,9 +42,12 @@ jobs:
           linker="$bin/aarch64-linux-android24-clang"
           test -x "$linker" || { echo "Missing NDK linker: $linker"; exit 1; }
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$linker"
-          cargo build --release --locked -p il2cppdumper-jni --target aarch64-linux-android
+          cargo build --release -p il2cppdumper-jni --target aarch64-linux-android
+          so="target/aarch64-linux-android/release/libTools.so"
+          "$bin/llvm-nm" -D "$so" | grep -q "Java_com_zapp_app_re_ReEngineNative_nativeOpen"
+          "$bin/llvm-nm" -D "$so" | grep -q "Java_com_zapp_app_il2cpp_NativeTools_nativeRun"
           mkdir -p ../app/src/main/jniLibs/arm64-v8a
-          cp target/aarch64-linux-android/release/libTools.so ../app/src/main/jniLibs/arm64-v8a/libTools.so
+          cp "$so" ../app/src/main/jniLibs/arm64-v8a/libTools.so
 
       - name: Restore release keystore
         env:

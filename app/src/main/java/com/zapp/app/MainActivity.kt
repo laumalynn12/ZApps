@@ -13,6 +13,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.ActivityMainBinding
+import com.zapp.app.re.ReStudioFragment
 import com.zapp.app.ui.antisplit.AntiSplitFragment
 import com.zapp.app.ui.dashboard.DashboardFragment
 import com.zapp.app.ui.dumper.Il2CppDumperFragment
@@ -83,6 +84,7 @@ class MainActivity : AppCompatActivity() {
                 is AntiSplitFragment -> R.id.nav_antisplit
                 is InjectLibFragment -> R.id.nav_inject
                 is HexViewerFragment -> R.id.nav_hex
+                is ReStudioFragment -> R.id.nav_re_studio
                 is SettingsFragment -> R.id.nav_settings
                 else -> R.id.nav_dashboard
             }
@@ -118,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         currentSectionId = menuId
         val fragment: Fragment = when (menuId) {
             R.id.nav_hex -> HexViewerFragment()
+            R.id.nav_re_studio -> ReStudioFragment()
             R.id.nav_dumper -> Il2CppDumperFragment()
             R.id.nav_antisplit -> AntiSplitFragment()
             R.id.nav_inject -> InjectLibFragment()

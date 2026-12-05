@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_re_studio">RE Studio</string>
+    <string name="home_re_title">RE Studio</string>
+    <string name="home_re_sub">ELF / ARM64 strings, symbols, functions, xrefs &amp; disasm</string>
+
+    <string name="re_no_library">No library selected</string>
+    <string name="re_no_library_sub">Tap the folder icon on the right to load a .so or .apk binary</string>
+    <string name="re_loading_library">Indexing library…</string>
+    <string name="re_pick_library_desc">Choose library (.so / .elf / .apk)</string>
+    <string name="re_pick_so_title">Select native library from APK</string>
+
+    <string name="re_tab_sections">Sections</string>
+    <string name="re_tab_strings">Strings</string>
+    <string name="re_tab_functions">Functions</string>
+    <string name="re_tab_symbols">Symbols</string>
+    <string name="re_tab_xrefs">Xrefs</string>
+    <string name="re_tab_disasm">Disassembly</string>
+
+    <string name="re_search_strings">Filter strings or VA…</string>
+    <string name="re_search_functions">Filter functions or VA…</string>
+    <string name="re_search_symbols">Filter symbols or VA…</string>
+
+    <string name="re_filter_all">All</string>
+    <string name="re_filter_named">Named</string>
+    <string name="re_filter_sub">sub_*</string>
+    <string name="re_filter_imports">Imports</string>
+    <string name="re_filter_exports">Exports</string>
+
+    <string name="re_xrefs_empty_hint">Tap a Function, String, Symbol, or instruction to inspect cross-references</string>
+    <string name="re_disasm_empty_hint">Open a library and tap a Section, Function, or Xref to disassemble</string>
+    <string name="re_jump_target">Open Target</string>
+    <string name="re_goto_va">Go to VA / Offset</string>
+    <string name="re_goto_hint">Enter VA (0x12340) or file:+0x400</string>
+    <string name="re_invalid_address">Invalid address or unmapped offset</string>
+
+    <string name="re_flow_callers">Called By (%1$d)</string>
+    <string name="re_flow_callees">Calls To (%1$d)</string>
+    <string name="re_flow_data">Data Refs (%1$d)</string>
+    <string name="re_flow_xrefs">All Xrefs</string>
+    <string name="re_flow_hide">Hide</string>
+
+    <string name="re_prev_page">Prev</string>
+    <string name="re_next_page">Next</string>
+    <string name="re_copied">Copied %1$s</string>
+    <string name="re_pick_error">Failed to open library: %1$s</string>
+</resources>
