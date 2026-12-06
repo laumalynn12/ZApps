@@ -1421,11 +1421,14 @@ mod tests {
         let fd = file.into_raw_fd();
         let rc = session.export_all_fd(fd, 0, 0, 0, 0);
         assert_eq!(rc, 0);
-        // The fd must be gone from this process now.
-        assert!(
-            std::fs::symlink_metadata(format!("/proc/self/fd/{fd}")).is_err(),
-            "export_all_fd leaked fd {fd} on the success path"
-        );
+        // The fd must be closed (either absent, or if immediately reused by a
+        // parallel test thread, no longer pointing to `out_path`).
+        if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}")) {
+            assert_ne!(
+                target, out_path,
+                "export_all_fd leaked fd {fd} pointing to {target:?} on the success path"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
