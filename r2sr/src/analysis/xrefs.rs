@@ -7,7 +7,7 @@ use crate::arch::{
     DecodedInsn,
 };
 use crate::binary::demangle::DemangleScratch;
-use crate::binary::elf::{read_u32, Arch, ArmMode, ElfBinary};
+use crate::binary::elf::{demangle_raw_with_scratch, read_u32, Arch, ArmMode, ElfBinary};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -415,6 +415,21 @@ where
                     });
                 }
             }
+        } else if dec.is_call {
+            if let Some(lit) = dec.literal_va {
+                if let Some(imp) = elf.lookup_got_import(data, lit) {
+                    if seen_callees.insert(lit) {
+                        let dem = demangle_raw_with_scratch(&imp, &mut scratch);
+                        callees.push(XrefRecord {
+                            site_va: va,
+                            target_va: lit,
+                            label: format!("{dem}@got"),
+                            op: dec.mnemonic.clone(),
+                            kind: "CALL",
+                        });
+                    }
+                }
+            }
         }
 
         let mut candidate_data: Vec<(u64, &'static str)> = Vec::new();
@@ -491,6 +506,11 @@ where
     }
     if let Some(plt) = elf.plt_by_va.get(&va) {
         return Some(plt.clone());
+    }
+    if let Some(got) = elf.lookup_got_import(data, va) {
+        let mut scratch = DemangleScratch::default();
+        let dem = demangle_raw_with_scratch(&got, &mut scratch);
+        return Some(format!("{dem}@got"));
     }
     None
 }

@@ -95,8 +95,19 @@ impl AnalysisSession {
                         pairs.push((sym.va, i as u32));
                     }
                 }
-                pairs.sort_unstable();
-                pairs.dedup_by_key(|p| p.0);
+                pairs.sort_unstable_by(|a, b| {
+                    let prio = |idx: u32| -> u8 {
+                        match syms_ref.get(idx as usize).map(|s| s.kind) {
+                            Some(SymbolKind::Export) => 3,
+                            Some(SymbolKind::Local) => 2,
+                            Some(SymbolKind::PltStub) => 1,
+                            _ => 0,
+                        }
+                    };
+                    a.0.cmp(&b.0)
+                        .then(prio(b.1).cmp(&prio(a.1)))
+                        .then(a.1.cmp(&b.1))
+                });
                 pairs
             });
             (
@@ -107,7 +118,7 @@ impl AnalysisSession {
         });
 
         let text_len = elf.text_range().map(|(_, _, l)| l).unwrap_or(0);
-        let eager_enrich = text_len < 2 * 1024 * 1024 || layer1_funcs.len() < 128;
+        let eager_enrich = text_len < 2 * 1024 * 1024;
         let final_funcs = if eager_enrich {
             discover_functions(&mmap, &elf)
         } else {
@@ -756,12 +767,32 @@ impl AnalysisSession {
 
     #[inline]
     fn lookup_symbol_raw(&self, va: u64) -> Option<Cow<'_, str>> {
-        let pos = self.symbol_va_index.binary_search_by_key(&va, |p| p.0).ok()?;
-        let (_, idx) = self.symbol_va_index[pos];
+        let pos = self.symbol_va_index.partition_point(|p| p.0 < va);
+        let &(found_va, idx) = self.symbol_va_index.get(pos)?;
+        if found_va != va {
+            return None;
+        }
         self.elf
             .symbols
             .get(idx as usize)
             .map(|s| self.elf.sym_raw_name(&self.mmap, s))
+    }
+
+    pub fn lookup_symbol_aliases(&self, va: u64, scratch: &mut DemangleScratch) -> Vec<String> {
+        let start = self.symbol_va_index.partition_point(|p| p.0 < va);
+        let mut out = Vec::new();
+        for &(v, idx) in &self.symbol_va_index[start..] {
+            if v != va {
+                break;
+            }
+            if let Some(sym) = self.elf.symbols.get(idx as usize) {
+                let name = sym.display_name_with_scratch(&self.mmap, &self.elf, scratch).into_owned();
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
     }
 
     #[inline]

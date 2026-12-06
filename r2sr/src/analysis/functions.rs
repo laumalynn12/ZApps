@@ -189,7 +189,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         });
     }
 
-    // Layer 2: Compiler unwind tables (.eh_frame / .ARM.exidx).
+    // Layer 2: Compiler unwind tables (.eh_frame / .ARM.exidx) + .init/.init_array constructors.
     for unw in elf.unwinds(data) {
         if unw.va == 0 {
             continue;
@@ -201,6 +201,17 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
             source: FunctionSource::Unwind,
             is_named: false,
         });
+    }
+    for &init_va in &elf.init_funcs {
+        if init_va != 0 {
+            entries.push(FunctionEntry {
+                va: init_va,
+                size: 0,
+                sym_idx: SYNTHETIC_SYM,
+                source: FunctionSource::CallTarget,
+                is_named: false,
+            });
+        }
     }
 
     entries.sort_unstable_by(|a, b| {
