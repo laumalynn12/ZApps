@@ -85,12 +85,16 @@ jobs:
               continue
             fi
             so="/tmp/fixtures/lib_${name}.so"
-            "$cc" -O2 -shared -fPIC -o "$so" /tmp/fixtures/t.c
+            "$cc" -O2 -nostdlib -shared -fPIC -o "$so" /tmp/fixtures/t.c
             echo "=== Fixture [$name] ==="
             (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --summary)
             (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --fuzz)
             (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --dump-text) > "/tmp/fixtures/r2sr_${name}.txt"
-            "$objdump" -d --no-show-raw-insn -j .text "$so" > "/tmp/fixtures/objdump_${name}.txt" || true
+            objdump_flags=(-d --no-show-raw-insn -j .text)
+            if [ "$name" = "x86_64" ]; then
+              objdump_flags+=(-M intel)
+            fi
+            "$objdump" "${objdump_flags[@]}" "$so" > "/tmp/fixtures/objdump_${name}.txt" || true
 
             python3 - "/tmp/fixtures/r2sr_${name}.txt" "/tmp/fixtures/objdump_${name}.txt" <<'PY'
           import re, sys
