@@ -3,13 +3,13 @@
 use crate::binary::elf::Arch;
 use capstone::arch::arm::{ArmCC, ArmInsn, ArmOperandType, ArmReg};
 use capstone::arch::arm64::{Arm64CC, Arm64Insn, Arm64OperandType, Arm64Reg, Arm64Shift};
-use capstone::arch::bpf::{BpfInsn, BpfOperand};
+use capstone::arch::bpf::{BpfInsn, BpfInsnGroup, BpfOperand};
 use capstone::arch::m68k::{M68kInsn, M68kOperand};
 use capstone::arch::mips::{MipsInsn, MipsOperand};
 use capstone::arch::ppc::{PpcBc, PpcInsn, PpcOperand};
 use capstone::arch::riscv::{RiscVInsn, RiscVOperand};
 use capstone::arch::sh::{ShInsn, ShOperand};
-use capstone::arch::sparc::{SparcCC, SparcOperand};
+use capstone::arch::sparc::{SparcCC, SparcInsn, SparcOperand};
 use capstone::arch::sysz::{SysZInsn, SysZOperand};
 use capstone::arch::x86::{X86Insn, X86OperandType, X86Reg};
 use capstone::prelude::*;
@@ -483,14 +483,20 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::MipsDetail(d) => {
+            if !out.is_call {
+                out.is_call = id == MipsInsn::MIPS_INS_JAL as u32
+                    || id == MipsInsn::MIPS_INS_JALR as u32
+                    || id == MipsInsn::MIPS_INS_JALX as u32
+                    || id == MipsInsn::MIPS_INS_BAL as u32
+                    || id == MipsInsn::MIPS_INS_BGEZAL as u32
+                    || id == MipsInsn::MIPS_INS_BLTZAL as u32;
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = id != MipsInsn::MIPS_INS_B as u32
                     && id != MipsInsn::MIPS_INS_J as u32
-                    && id != MipsInsn::MIPS_INS_JR as u32
-                    && id != MipsInsn::MIPS_INS_JAL as u32
-                    && id != MipsInsn::MIPS_INS_JALR as u32;
+                    && id != MipsInsn::MIPS_INS_JR as u32;
             }
-            if is_branch {
+            if is_branch || out.is_call {
                 for op in d.operands() {
                     if let MipsOperand::Imm(v) = op {
                         out.branch_target = Some(if arch == Arch::Mips32 {
@@ -503,11 +509,20 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::PpcDetail(d) => {
+            if !out.is_call {
+                out.is_call = id == PpcInsn::PPC_INS_BL as u32
+                    || id == PpcInsn::PPC_INS_BCL as u32
+                    || id == PpcInsn::PPC_INS_BCTRL as u32
+                    || id == PpcInsn::PPC_INS_BLRL as u32;
+            }
+            if !out.is_ret {
+                out.is_ret = id == PpcInsn::PPC_INS_BLR as u32;
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch =
                     d.bc() != PpcBc::PPC_BC_INVALID || id == PpcInsn::PPC_INS_BC as u32;
             }
-            if is_branch {
+            if is_branch || out.is_call {
                 for op in d.operands() {
                     if let PpcOperand::Imm(v) = op {
                         out.branch_target = Some(if arch == Arch::Ppc32 {
@@ -541,13 +556,21 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::SparcDetail(d) => {
+            if !out.is_call {
+                out.is_call = id == SparcInsn::SPARC_INS_CALL as u32
+                    || id == SparcInsn::SPARC_INS_JMPL as u32;
+            }
+            if !out.is_ret {
+                out.is_ret = id == SparcInsn::SPARC_INS_RET as u32
+                    || id == SparcInsn::SPARC_INS_RETL as u32;
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = !matches!(
                     d.cc(),
                     SparcCC::SPARC_CC_INVALID | SparcCC::SPARC_CC_ICC_A | SparcCC::SPARC_CC_FCC_A
                 );
             }
-            if is_branch {
+            if is_branch || out.is_call {
                 for op in d.operands() {
                     if let SparcOperand::Imm(v) = op {
                         out.branch_target = Some(v as u64);
@@ -556,13 +579,19 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::SysZDetail(d) => {
+            if !out.is_call {
+                out.is_call = id == SysZInsn::SYSZ_INS_BRAS as u32
+                    || id == SysZInsn::SYSZ_INS_BRASL as u32
+                    || id == SysZInsn::SYSZ_INS_BASR as u32
+                    || id == SysZInsn::SYSZ_INS_BALR as u32;
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = id != SysZInsn::SYSZ_INS_J as u32
                     && id != SysZInsn::SYSZ_INS_JG as u32
                     && id != SysZInsn::SYSZ_INS_B as u32
                     && id != SysZInsn::SYSZ_INS_BR as u32;
             }
-            if is_branch {
+            if is_branch || out.is_call {
                 for op in d.operands() {
                     if let SysZOperand::Imm(v) = op {
                         out.branch_target = Some(v as u64);
@@ -586,11 +615,18 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::M68kDetail(d) => {
+            if !out.is_call {
+                out.is_call = id == M68kInsn::M68K_INS_BSR as u32
+                    || id == M68kInsn::M68K_INS_JSR as u32;
+            }
+            if !out.is_ret {
+                out.is_ret = id == M68kInsn::M68K_INS_RTS as u32;
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch =
                     id != M68kInsn::M68K_INS_BRA as u32 && id != M68kInsn::M68K_INS_JMP as u32;
             }
-            if is_branch {
+            if is_branch || out.is_call {
                 for op in d.operands() {
                     match op {
                         M68kOperand::Displacement(disp) => {
@@ -611,10 +647,13 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::BpfDetail(d) => {
-            if is_jump && !out.is_call && !out.is_ret {
+            let bpf_jump = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_JUMP as u8);
+            out.is_call = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_CALL as u8);
+            out.is_ret = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_RETURN as u8);
+            if bpf_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = id != BpfInsn::BPF_INS_JMP as u32;
             }
-            if is_branch {
+            if bpf_jump || out.is_call {
                 for op in d.operands() {
                     match op {
                         BpfOperand::Off(off) => {
@@ -719,8 +758,8 @@ mod tests {
         assert!(dec.toggles_thumb);
         assert_eq!(dec.branch_target, Some(0x1010));
 
-        // Invalid AArch64 opcode (0x00000000) falls back to 4-byte .inst cleanly.
-        let bad = decode_instruction_ex(Arch::AArch64, 0x2000, &[0, 0, 0, 0], true, false);
+        // Unallocated AArch64 opcode (0x00010000) falls back to 4-byte .inst cleanly.
+        let bad = decode_instruction_ex(Arch::AArch64, 0x2000, &0x0001_0000u32.to_le_bytes(), true, false);
         assert_eq!(bad.mnemonic, ".inst");
         assert_eq!(bad.len, 4);
     }
