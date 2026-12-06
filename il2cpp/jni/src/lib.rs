@@ -343,3 +343,23 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa(
 ) -> jlong {
     r2sr::jni::jni_offset_to_va(env, cls, handle, file_offset)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeInspectCfg(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    r2sr::jni::jni_inspect_cfg(env, cls, handle, target_va)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeInspectDataflow(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    r2sr::jni::jni_inspect_dataflow(env, cls, handle, target_va)
+}

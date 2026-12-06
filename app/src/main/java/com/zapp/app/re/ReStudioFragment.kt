@@ -37,7 +37,7 @@ import java.util.concurrent.Executors
 class ReStudioFragment : Fragment() {
 
     private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM }
-    private enum class FlowKind { CALLERS, CALLEES, DATA_REFS }
+    private enum class FlowKind { CALLERS, CALLEES, DATA_REFS, CFG_BLOCKS, DEEP_CALLS }
 
     private data class NavSpot(val va: Long, val highlightVa: Long, val label: String)
 
@@ -94,6 +94,8 @@ class ReStudioFragment : Fragment() {
     private val xrefHistoryCache = lruCache<Long, TabListCache>(16)
     private val flowCache = lruCache<Long, CachedFlowBundle>(48)
     private val disasmCache = lruCache<DisasmCacheKey, DisasmSpotCache>(24)
+    private val cfgInfoCache = lruCache<Long, FunctionCfgInfo>(24)
+    private val dataflowInfoCache = lruCache<Long, FunctionDataflowInfo>(24)
 
     // Seamless infinite-scroll state (no manual page 1/2/3 buttons)
     private var queryGeneration = 0
@@ -317,6 +319,8 @@ class ReStudioFragment : Fragment() {
         binding.btnFlowCallers.setOnClickListener { toggleFlowDrawer(FlowKind.CALLERS) }
         binding.btnFlowCallees.setOnClickListener { toggleFlowDrawer(FlowKind.CALLEES) }
         binding.btnFlowData.setOnClickListener { toggleFlowDrawer(FlowKind.DATA_REFS) }
+        binding.btnFlowCfg.setOnClickListener { toggleFlowDrawer(FlowKind.CFG_BLOCKS) }
+        binding.btnFlowDeep.setOnClickListener { toggleFlowDrawer(FlowKind.DEEP_CALLS) }
         binding.btnFlowAllXrefs.setOnClickListener {
             val target = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
             val name = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
@@ -545,6 +549,8 @@ class ReStudioFragment : Fragment() {
         xrefHistoryCache.clear()
         flowCache.clear()
         disasmCache.clear()
+        cfgInfoCache.clear()
+        dataflowInfoCache.clear()
         syncSearchInputForTab(currentTab)
         xrefTargetVa = 0L
         xrefTargetLabel = ""
@@ -1032,6 +1038,25 @@ class ReStudioFragment : Fragment() {
                     openXrefsForTarget(row.secondaryVa, row.primary)
                 }
             }
+            TAG_FLOW_BLOCK -> {
+                if (row.va != 0L) {
+                    navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
+                }
+            }
+            TAG_FLOW_DEEP_CALL -> {
+                val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
+                if (target != 0L) {
+                    navigateToDisasm(target, target, row.primary, pushHistory = true)
+                }
+            }
+            TAG_FLOW_STRUCT_ACCESS -> {
+                if (row.va != 0L) {
+                    navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
+                }
+            }
+            TAG_FLOW_INFO -> {
+                copyToClipboard(row.rightVa, "value")
+            }
         }
     }
 
@@ -1431,6 +1456,151 @@ class ReStudioFragment : Fragment() {
                     )
                 }
             }
+            FlowKind.CFG_BLOCKS -> {
+                val funcKey = flow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
+                val cachedCfg = cfgInfoCache[funcKey]
+                if (cachedCfg != null) {
+                    renderCfgDrawer(cachedCfg)
+                } else {
+                    binding.tvFlowDrawerTitle.text = "CFG Blocks (loading…)"
+                    flowAdapter.submitList(emptyList())
+                    binding.flowDrawer.visibility = View.VISIBLE
+                    loadCfgForDrawer(funcKey)
+                }
+                return
+            }
+            FlowKind.DEEP_CALLS -> {
+                val funcKey = flow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
+                val cachedDf = dataflowInfoCache[funcKey]
+                if (cachedDf != null) {
+                    renderDataflowDrawer(cachedDf)
+                } else {
+                    binding.tvFlowDrawerTitle.text = "Deep Calls & Args (analyzing…)"
+                    flowAdapter.submitList(emptyList())
+                    binding.flowDrawer.visibility = View.VISIBLE
+                    loadDataflowForDrawer(funcKey)
+                }
+                return
+            }
+        }
+        flowAdapter.submitList(rows)
+        binding.flowDrawer.visibility = View.VISIBLE
+    }
+
+    private fun loadCfgForDrawer(funcKey: Long) {
+        val activeSession = session ?: return
+        if (funcKey == 0L) return
+        setLoading(true)
+        worker.execute {
+            val cfg = activeSession.inspectCfg(funcKey)
+            mainHandler.post {
+                if (!isAdded || _binding == null || session !== activeSession) return@post
+                setLoading(false)
+                if (cfg != null) {
+                    cfgInfoCache[funcKey] = cfg
+                    if (activeFlowDrawer == FlowKind.CFG_BLOCKS) {
+                        val curKey = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
+                        if (curKey == funcKey) {
+                            renderCfgDrawer(cfg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderCfgDrawer(cfg: FunctionCfgInfo) {
+        val edgesByBlock = cfg.edges.groupBy { it.fromBlock }
+        val truncTag = if (cfg.truncated) " (trunc)" else ""
+        val swTag = if (cfg.switchTables > 0) " • ${cfg.switchTables} switch" else ""
+        binding.tvFlowDrawerTitle.text =
+            "CFG: ${cfg.blockCount} blocks, ${cfg.edgeCount} edges$swTag$truncTag"
+        val rows = cfg.blocks.map { blk ->
+            val outs = edgesByBlock[blk.id].orEmpty()
+            val edgeDesc = if (outs.isEmpty()) {
+                blk.tailKind
+            } else {
+                outs.take(3).joinToString(", ") { e ->
+                    if (e.toBlock >= 0) "${e.kind}->B${e.toBlock}" else "${e.kind}->${e.toVaHex}"
+                } + if (outs.size > 3) " +${outs.size - 3}" else ""
+            }
+            ReRowUi(
+                primary = "B${blk.id}  ${blk.summary}",
+                meta = "${blk.insnCount} insns • ${blk.tailKind} • $edgeDesc",
+                rightVa = blk.startVaHex,
+                rightSub = blk.endVaHex,
+                va = blk.startVa,
+                tag = TAG_FLOW_BLOCK,
+            )
+        }
+        flowAdapter.submitList(rows)
+        binding.flowDrawer.visibility = View.VISIBLE
+    }
+
+    private fun loadDataflowForDrawer(funcKey: Long) {
+        val activeSession = session ?: return
+        if (funcKey == 0L) return
+        setLoading(true)
+        worker.execute {
+            val df = activeSession.inspectDataflow(funcKey)
+            mainHandler.post {
+                if (!isAdded || _binding == null || session !== activeSession) return@post
+                setLoading(false)
+                if (df != null) {
+                    dataflowInfoCache[funcKey] = df
+                    if (activeFlowDrawer == FlowKind.DEEP_CALLS) {
+                        val curKey = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
+                        if (curKey == funcKey) {
+                            renderDataflowDrawer(df)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderDataflowDrawer(df: FunctionDataflowInfo) {
+        binding.tvFlowDrawerTitle.text =
+            "Deep Flow: ${df.callSites.size} calls, ${df.structAccesses.size} field accesses"
+        val rows = ArrayList<ReRowUi>(df.callSites.size + df.structAccesses.size + 1)
+        if (df.returnVal.isNotBlank()) {
+            rows.add(
+                ReRowUi(
+                    primary = "Return: ${df.returnVal}",
+                    meta = "Recovered return expression (tap to copy)",
+                    rightVa = df.returnVal,
+                    rightSub = "RET",
+                    va = df.startVa,
+                    tag = TAG_FLOW_INFO,
+                )
+            )
+        }
+        for (c in df.callSites) {
+            val tagStr = if (c.isIndirect) "${c.mnemonic.uppercase()} [${c.confidence}]" else c.mnemonic.uppercase()
+            val argSuffix = if (c.args.isNotBlank()) " • ${c.args}" else ""
+            rows.add(
+                ReRowUi(
+                    primary = c.targetLabel,
+                    meta = "$tagStr$argSuffix",
+                    rightVa = c.siteVaHex,
+                    rightSub = if (c.targetVa != 0L) c.targetVaHex else "indirect",
+                    va = c.siteVa,
+                    secondaryVa = c.targetVa,
+                    tag = TAG_FLOW_DEEP_CALL,
+                )
+            )
+        }
+        for (a in df.structAccesses) {
+            rows.add(
+                ReRowUi(
+                    primary = "${a.baseArg}${a.offsetLabel} (${a.widthBytes}B ${a.mode})",
+                    meta = "Struct/pointer ${if (a.mode == "W") "write" else "read"}",
+                    rightVa = a.siteVaHex,
+                    rightSub = a.offsetLabel,
+                    va = a.siteVa,
+                    tag = TAG_FLOW_STRUCT_ACCESS,
+                )
+            )
         }
         flowAdapter.submitList(rows)
         binding.flowDrawer.visibility = View.VISIBLE
@@ -1646,5 +1816,9 @@ class ReStudioFragment : Fragment() {
         private const val TAG_FLOW_CALLER = 8
         private const val TAG_FLOW_CALLEE = 9
         private const val TAG_FLOW_DATA = 10
+        private const val TAG_FLOW_BLOCK = 11
+        private const val TAG_FLOW_DEEP_CALL = 12
+        private const val TAG_FLOW_STRUCT_ACCESS = 13
+        private const val TAG_FLOW_INFO = 14
     }
 }

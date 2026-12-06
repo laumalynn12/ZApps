@@ -105,7 +105,9 @@ jobs:
             Java_com_zapp_app_re_ReEngineNative_nativeFindXrefsTo \
             Java_com_zapp_app_re_ReEngineNative_nativeInspectFunction \
             Java_com_zapp_app_re_ReEngineNative_nativeDisasmWindow \
-            Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa; do
+            Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa \
+            Java_com_zapp_app_re_ReEngineNative_nativeInspectCfg \
+            Java_com_zapp_app_re_ReEngineNative_nativeInspectDataflow; do
             echo "$dynsym" | grep -q " $sym$" || { echo "Missing export: $sym"; exit 1; }
           done
 

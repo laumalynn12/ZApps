@@ -54,6 +54,10 @@ object ReEngineNative {
 
     @JvmStatic
     external fun nativeOffsetToVa(handle: Long, fileOffset: Long): Long
+
+    external fun nativeInspectCfg(handle: Long, targetVa: Long): String
+
+    external fun nativeInspectDataflow(handle: Long, targetVa: Long): String
 }
 
 /**
@@ -114,6 +118,16 @@ class ReSession private constructor(
         if (!isOpen) return null
         val va = ReEngineNative.nativeOffsetToVa(handle, fileOffset)
         if (va == -1L) null else va
+    }
+
+    fun inspectCfg(targetVa: Long): FunctionCfgInfo? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseFunctionCfg(ReEngineNative.nativeInspectCfg(handle, targetVa))
+    }
+
+    fun inspectDataflow(targetVa: Long): FunctionDataflowInfo? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseFunctionDataflow(ReEngineNative.nativeInspectDataflow(handle, targetVa))
     }
 
     fun close() {

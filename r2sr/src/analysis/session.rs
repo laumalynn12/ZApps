@@ -1,5 +1,7 @@
 //! Stateful mmap-backed RE analysis session with windowed TSV serialization.
 
+use crate::analysis::cfg::{build_function_cfg, FunctionCfg};
+use crate::analysis::dataflow::analyze_function_dataflow;
 use crate::analysis::functions::{
     discover_functions, discover_layer1_functions, find_containing_function, FunctionEntry,
 };
@@ -15,10 +17,11 @@ use crate::binary::elf::{
 };
 use memmap2::{Mmap, MmapOptions};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct AnalysisSession {
     pub mmap: Mmap,
@@ -29,6 +32,7 @@ pub struct AnalysisSession {
     symbol_va_index: Vec<(u64, u32)>,
     is_enriched: AtomicBool,
     enrich_started: AtomicBool,
+    cfg_cache: Mutex<VecDeque<(u64, Arc<FunctionCfg>)>>,
 }
 
 impl AnalysisSession {
@@ -134,6 +138,7 @@ impl AnalysisSession {
             symbol_va_index,
             is_enriched: AtomicBool::new(eager_enrich),
             enrich_started: AtomicBool::new(eager_enrich),
+            cfg_cache: Mutex::new(VecDeque::with_capacity(16)),
         })
     }
 
@@ -607,6 +612,142 @@ impl AnalysisSession {
                 d.op,
                 d.site_va,
                 d.target_va
+            );
+        }
+        out
+    }
+
+    pub fn get_or_build_cfg(&self, target_va: u64) -> Arc<FunctionCfg> {
+        let funcs = self.functions_arc();
+        let cache_key = find_containing_function(&funcs, target_va)
+            .map(|f| f.va)
+            .unwrap_or(target_va);
+        if let Ok(guard) = self.cfg_cache.lock() {
+            if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == cache_key) {
+                return Arc::clone(existing);
+            }
+        }
+        let built = Arc::new(build_function_cfg(&self.mmap, &self.elf, &funcs, target_va));
+        if let Ok(mut guard) = self.cfg_cache.lock() {
+            if !guard.iter().any(|(k, _)| *k == cache_key) {
+                if guard.len() >= 16 {
+                    guard.pop_front();
+                }
+                guard.push_back((cache_key, Arc::clone(&built)));
+            }
+        }
+        built
+    }
+
+    pub fn inspect_cfg_tsv(&self, target_va: u64) -> String {
+        let cfg = self.get_or_build_cfg(target_va);
+        let mut out = String::new();
+        let _ = writeln!(
+            &mut out,
+            "CFG\t{}\t0x{:X}\t0x{:X}\t{}\t{}\t{}\t{}",
+            sanitize(&cfg.func_name),
+            cfg.start_va,
+            cfg.end_va,
+            cfg.blocks.len(),
+            cfg.edges.len(),
+            cfg.switch_tables,
+            if cfg.truncated { 1 } else { 0 }
+        );
+        for blk in &cfg.blocks {
+            let first = blk.insns.first().map(|i| i.mnemonic.as_str()).unwrap_or("");
+            let last = blk.insns.last().map(|i| i.mnemonic.as_str()).unwrap_or("");
+            let summary = if blk.insns.len() <= 1 || first == last {
+                first.to_string()
+            } else {
+                format!("{first} .. {last}")
+            };
+            let _ = writeln!(
+                &mut out,
+                "BLK\t{}\t0x{:X}\t0x{:X}\t{}\t{}\t{}",
+                blk.id,
+                blk.start_va,
+                blk.end_va,
+                blk.insns.len(),
+                blk.tail.label(),
+                sanitize(&summary)
+            );
+        }
+        for edge in &cfg.edges {
+            let to_blk = edge.to_block.map(|id| id as isize).unwrap_or(-1);
+            let sw = edge.switch_case.map(|c| c as isize).unwrap_or(-1);
+            let _ = writeln!(
+                &mut out,
+                "EDG\t{}\t{}\t0x{:X}\t{}\t{}",
+                edge.from_block,
+                to_blk,
+                edge.to_va,
+                edge.kind.label(),
+                sw
+            );
+        }
+        out
+    }
+
+    pub fn inspect_dataflow_tsv(&self, target_va: u64) -> String {
+        let funcs = self.functions_arc();
+        let cfg = self.get_or_build_cfg(target_va);
+        let df = analyze_function_dataflow(
+            &self.mmap,
+            &self.elf,
+            &funcs,
+            &cfg,
+            |va| self.lookup_string(va),
+            |va| self.lookup_symbol_cow(va),
+        );
+        let mut out = String::new();
+        let ret = df.return_val.as_deref().unwrap_or("");
+        let _ = writeln!(
+            &mut out,
+            "DF\t{}\t0x{:X}\t0x{:X}\t{}\t{}\t{}\t{}",
+            sanitize(&df.func_name),
+            df.start_va,
+            df.end_va,
+            df.block_count,
+            df.edge_count,
+            df.switch_tables,
+            sanitize(ret)
+        );
+        for cs in &df.call_sites {
+            let tva = cs.target_va.unwrap_or(0);
+            let args_joined = cs.args.join(", ");
+            let _ = writeln!(
+                &mut out,
+                "CALL\t0x{:X}\t{}\t{}\t0x{:X}\t{}\t{}\t{}\t{}",
+                cs.site_va,
+                cs.block_id,
+                sanitize(&cs.mnemonic),
+                tva,
+                sanitize(&cs.target_label),
+                if cs.is_indirect { 1 } else { 0 },
+                cs.confidence.label(),
+                sanitize(&args_joined)
+            );
+        }
+        let mut unique_acc: BTreeMap<(u8, i64, bool, u8), u64> = BTreeMap::new();
+        for acc in &df.struct_accesses {
+            unique_acc
+                .entry((acc.base_arg, acc.offset, acc.is_write, acc.width_bytes))
+                .or_insert(acc.site_va);
+        }
+        for ((base_arg, offset, is_write, width), site_va) in unique_acc {
+            let off_str = if offset >= 0 {
+                format!("+0x{offset:X}")
+            } else {
+                format!("-0x{:X}", offset.wrapping_neg())
+            };
+            let _ = writeln!(
+                &mut out,
+                "ACC\t0x{:X}\targ{}\t{}\t{}\t{}",
+                site_va,
+                base_arg,
+                off_str,
+                width,
+                if is_write { "W" } else { "R" }
             );
         }
         out

@@ -295,4 +295,178 @@ object ReTsvParser {
         }
         return PagedResult(total, out)
     }
+
+    fun parseFunctionCfg(tsv: String): FunctionCfgInfo? {
+        val lines = tsv.split('\n').filter { it.isNotBlank() }
+        if (lines.isEmpty()) return null
+        val hdr = lines[0].split('\t')
+        if (hdr.size < 8 || hdr[0] != "CFG") return null
+        val startVa = parseHexAddress(hdr[2]) ?: return null
+        val endVa = parseHexAddress(hdr[3]) ?: startVa
+        val blocks = ArrayList<CfgBlockInfo>()
+        val edges = ArrayList<CfgEdgeInfo>()
+        for (i in 1 until lines.size) {
+            val p = lines[i].split('\t')
+            when (p[0]) {
+                "BLK" if p.size >= 7 -> {
+                    blocks.add(
+                        CfgBlockInfo(
+                            id = p[1].toIntOrNull() ?: blocks.size,
+                            startVa = parseHexAddress(p[2]) ?: 0L,
+                            startVaHex = p[2],
+                            endVa = parseHexAddress(p[3]) ?: 0L,
+                            endVaHex = p[3],
+                            insnCount = p[4].toIntOrNull() ?: 0,
+                            tailKind = p[5],
+                            summary = p[6],
+                        )
+                    )
+                }
+                "EDG" if p.size >= 6 -> {
+                    edges.add(
+                        CfgEdgeInfo(
+                            fromBlock = p[1].toIntOrNull() ?: 0,
+                            toBlock = p[2].toIntOrNull() ?: -1,
+                            toVa = parseHexAddress(p[3]) ?: 0L,
+                            toVaHex = p[3],
+                            kind = p[4],
+                            switchCase = p[5].toIntOrNull() ?: -1,
+                        )
+                    )
+                }
+            }
+        }
+        return FunctionCfgInfo(
+            funcName = hdr[1],
+            startVa = startVa,
+            endVa = endVa,
+            blockCount = hdr[4].toIntOrNull() ?: blocks.size,
+            edgeCount = hdr[5].toIntOrNull() ?: edges.size,
+            switchTables = hdr[6].toIntOrNull() ?: 0,
+            truncated = hdr[7] == "1",
+            blocks = blocks,
+            edges = edges,
+        )
+    }
+
+    fun parseFunctionDataflow(tsv: String): FunctionDataflowInfo? {
+        val lines = tsv.split('\n').filter { it.isNotBlank() }
+        if (lines.isEmpty()) return null
+        val hdr = lines[0].split('\t')
+        if (hdr.size < 8 || hdr[0] != "DF") return null
+        val startVa = parseHexAddress(hdr[2]) ?: return null
+        val endVa = parseHexAddress(hdr[3]) ?: startVa
+        val calls = ArrayList<CallSiteInfo>()
+        val accesses = ArrayList<StructAccessInfo>()
+        for (i in 1 until lines.size) {
+            val p = lines[i].split('\t')
+            when (p[0]) {
+                "CALL" if p.size >= 9 -> {
+                    calls.add(
+                        CallSiteInfo(
+                            siteVa = parseHexAddress(p[1]) ?: 0L,
+                            siteVaHex = p[1],
+                            blockId = p[2].toIntOrNull() ?: 0,
+                            mnemonic = p[3],
+                            targetVa = parseHexAddress(p[4]) ?: 0L,
+                            targetVaHex = p[4],
+                            targetLabel = p[5],
+                            isIndirect = p[6] == "1",
+                            confidence = p[7],
+                            args = p[8],
+                        )
+                    )
+                }
+                "ACC" if p.size >= 6 -> {
+                    accesses.add(
+                        StructAccessInfo(
+                            siteVa = parseHexAddress(p[1]) ?: 0L,
+                            siteVaHex = p[1],
+                            baseArg = p[2],
+                            offsetLabel = p[3],
+                            widthBytes = p[4].toIntOrNull() ?: 8,
+                            mode = p[5],
+                        )
+                    )
+                }
+            }
+        }
+        return FunctionDataflowInfo(
+            funcName = hdr[1],
+            startVa = startVa,
+            endVa = endVa,
+            blockCount = hdr[4].toIntOrNull() ?: 0,
+            edgeCount = hdr[5].toIntOrNull() ?: 0,
+            switchTables = hdr[6].toIntOrNull() ?: 0,
+            returnVal = hdr[7],
+            callSites = calls,
+            structAccesses = accesses,
+        )
+    }
 }
+
+data class CfgBlockInfo(
+    val id: Int,
+    val startVa: Long,
+    val startVaHex: String,
+    val endVa: Long,
+    val endVaHex: String,
+    val insnCount: Int,
+    val tailKind: String,
+    val summary: String,
+)
+
+data class CfgEdgeInfo(
+    val fromBlock: Int,
+    val toBlock: Int,
+    val toVa: Long,
+    val toVaHex: String,
+    val kind: String,
+    val switchCase: Int,
+)
+
+data class FunctionCfgInfo(
+    val funcName: String,
+    val startVa: Long,
+    val endVa: Long,
+    val blockCount: Int,
+    val edgeCount: Int,
+    val switchTables: Int,
+    val truncated: Boolean,
+    val blocks: List<CfgBlockInfo>,
+    val edges: List<CfgEdgeInfo>,
+)
+
+data class CallSiteInfo(
+    val siteVa: Long,
+    val siteVaHex: String,
+    val blockId: Int,
+    val mnemonic: String,
+    val targetVa: Long,
+    val targetVaHex: String,
+    val targetLabel: String,
+    val isIndirect: Boolean,
+    val confidence: String,
+    val args: String,
+)
+
+data class StructAccessInfo(
+    val siteVa: Long,
+    val siteVaHex: String,
+    val baseArg: String,
+    val offsetLabel: String,
+    val widthBytes: Int,
+    val mode: String,
+)
+
+data class FunctionDataflowInfo(
+    val funcName: String,
+    val startVa: Long,
+    val endVa: Long,
+    val blockCount: Int,
+    val edgeCount: Int,
+    val switchTables: Int,
+    val returnVal: String,
+    val callSites: List<CallSiteInfo>,
+    val structAccesses: List<StructAccessInfo>,
+)

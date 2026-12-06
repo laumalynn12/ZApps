@@ -38,6 +38,8 @@
     <string name="re_flow_callers_loading">Called By (…)</string>
     <string name="re_flow_callees">Calls To (%1$d)</string>
     <string name="re_flow_data">Data Refs (%1$d)</string>
+    <string name="re_flow_cfg">Blocks / CFG</string>
+    <string name="re_flow_deep">Deep Calls</string>
     <string name="re_flow_xrefs">All Xrefs</string>
     <string name="re_flow_hide">Hide</string>
     <string name="re_disasm_mode_func">Func</string>

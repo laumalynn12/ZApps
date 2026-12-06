@@ -295,6 +295,25 @@ pub fn jni_offset_to_va(_env: JNIEnv, _cls: JClass, handle: jlong, file_offset: 
     })
 }
 
+pub fn jni_inspect_cfg(mut env: JNIEnv, _cls: JClass, handle: jlong, target_va: jlong) -> jstring {
+    let out = with_session(handle, String::new(), |s| {
+        s.inspect_cfg_tsv(target_va as u64)
+    });
+    to_jstring(&mut env, &out)
+}
+
+pub fn jni_inspect_dataflow(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    let out = with_session(handle, String::new(), |s| {
+        s.inspect_dataflow_tsv(target_va as u64)
+    });
+    to_jstring(&mut env, &out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

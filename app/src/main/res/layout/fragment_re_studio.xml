@@ -522,6 +522,34 @@
                             android:textStyle="bold" />
 
                         <TextView
+                            android:id="@+id/btnFlowCfg"
+                            android:layout_width="wrap_content"
+                            android:layout_height="26dp"
+                            android:layout_marginEnd="5dp"
+                            android:background="@drawable/bg_re_tab_inactive"
+                            android:gravity="center"
+                            android:paddingStart="9dp"
+                            android:paddingEnd="9dp"
+                            android:text="@string/re_flow_cfg"
+                            android:textColor="@color/violet"
+                            android:textSize="10.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnFlowDeep"
+                            android:layout_width="wrap_content"
+                            android:layout_height="26dp"
+                            android:layout_marginEnd="5dp"
+                            android:background="@drawable/bg_re_tab_inactive"
+                            android:gravity="center"
+                            android:paddingStart="9dp"
+                            android:paddingEnd="9dp"
+                            android:text="@string/re_flow_deep"
+                            android:textColor="@color/text_ascii"
+                            android:textSize="10.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
                             android:id="@+id/btnFlowAllXrefs"
                             android:layout_width="wrap_content"
                             android:layout_height="26dp"

@@ -71,4 +71,34 @@ class ReTsvParserTest {
         assertEquals("0xFFFFFFFF80001000", ReTsvParser.formatHex(parsed!!))
         assertNull(ReTsvParser.parseHexAddress("not_hex"))
     }
+
+    @Test
+    fun parsesFunctionCfgAndDataflow() {
+        val cfgTsv = buildString {
+            appendLine("CFG\tPlayer::Move\t0x1000\t0x1020\t2\t2\t1\t0")
+            appendLine("BLK\t0\t0x1000\t0x1010\t4\tSWITCH\tcmp .. br")
+            appendLine("BLK\t1\t0x1010\t0x1020\t4\tRET\tmov .. ret")
+            appendLine("EDG\t0\t1\t0x1010\tSWITCH\t0")
+        }
+        val cfg = ReTsvParser.parseFunctionCfg(cfgTsv)
+        assertNotNull(cfg)
+        assertEquals(2, cfg!!.blocks.size)
+        assertEquals(1, cfg.switchTables)
+        assertEquals("SWITCH", cfg.blocks[0].tailKind)
+        assertEquals(0, cfg.edges[0].switchCase)
+
+        val dfTsv = buildString {
+            appendLine("DF\tPlayer::Move\t0x1000\t0x1020\t2\t2\t1\targ0")
+            appendLine("CALL\t0x1014\t1\tblr\t0x0\tvcall arg0->vtable[+0x48]\t1\tHEURISTIC\tx0=arg0, x1=\"ok\"")
+            appendLine("ACC\t0x1004\targ0\t+0x120\t8\tR")
+        }
+        val df = ReTsvParser.parseFunctionDataflow(dfTsv)
+        assertNotNull(df)
+        assertEquals("arg0", df!!.returnVal)
+        assertEquals(1, df.callSites.size)
+        assertTrue(df.callSites[0].isIndirect)
+        assertEquals("HEURISTIC", df.callSites[0].confidence)
+        assertEquals(1, df.structAccesses.size)
+        assertEquals("+0x120", df.structAccesses[0].offsetLabel)
+    }
 }
