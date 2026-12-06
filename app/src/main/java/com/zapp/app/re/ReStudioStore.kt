@@ -116,6 +116,8 @@ object ReStudioStore {
     var disasmHighlightVa: Long = 0L
     var disasmScopeFunc: Boolean = true
     var isDisasmPseudoMode: Boolean = false
+    var showDisasmBytes: Boolean = false
+    var isReaderExpanded: Boolean = false
     var currentFlow: FunctionFlowInfo? = null
     var currentCallers: List<XrefItem> = emptyList()
     var activeFlowDrawer: FlowKind? = null

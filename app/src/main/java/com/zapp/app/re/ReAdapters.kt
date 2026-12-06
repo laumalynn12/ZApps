@@ -1,6 +1,5 @@
 package com.zapp.app.re
 
-import android.content.res.ColorStateList
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -98,12 +97,15 @@ class ReDisasmAdapter(
 ) : RecyclerView.Adapter<ReDisasmAdapter.Holder>() {
 
     private val rows = ArrayList<DisasmRow>()
+    private val branchTargets = HashSet<Long>()
     private var highlightVa: Long = 0L
+    private var showBytes: Boolean = false
 
     fun submitWindow(newRows: List<DisasmRow>, targetHighlightVa: Long = 0L) {
         rows.clear()
         rows.addAll(newRows)
         highlightVa = targetHighlightVa
+        rebuildBranchTargets()
         notifyDataSetChanged()
     }
 
@@ -111,7 +113,27 @@ class ReDisasmAdapter(
         if (moreRows.isEmpty()) return
         val start = rows.size
         rows.addAll(moreRows)
+        for (row in moreRows) {
+            if (row.kind == 3 && row.targetVa != 0L) {
+                branchTargets.add(row.targetVa)
+            }
+        }
         notifyItemRangeInserted(start, moreRows.size)
+    }
+
+    fun setShowBytes(enabled: Boolean) {
+        if (showBytes == enabled) return
+        showBytes = enabled
+        notifyDataSetChanged()
+    }
+
+    private fun rebuildBranchTargets() {
+        branchTargets.clear()
+        for (row in rows) {
+            if (row.kind == 3 && row.targetVa != 0L) {
+                branchTargets.add(row.targetVa)
+            }
+        }
     }
 
     fun lastRow(): DisasmRow? = rows.lastOrNull()
@@ -125,10 +147,26 @@ class ReDisasmAdapter(
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
-        holder.bind(rows[position], rows[position].va == highlightVa, onClick, onLongClick)
+        val row = rows[position]
+        val prevKind = if (position > 0) rows[position - 1].kind else -1
+        val isBlockStart = position > 0 && (prevKind == 2 || prevKind == 3 || branchTargets.contains(row.va))
+        val isBranchTarget = position > 0 && branchTargets.contains(row.va)
+        holder.bind(
+            row = row,
+            position = position,
+            isHighlighted = row.va == highlightVa,
+            isBlockStart = isBlockStart,
+            isBranchTarget = isBranchTarget,
+            showBytes = showBytes,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
     }
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        private val llBlockBreak: View = view.findViewById(R.id.llAsmBlockBreak)
+        private val tvBlockLabel: TextView = view.findViewById(R.id.tvAsmBlockLabel)
+        private val viewAccent: View = view.findViewById(R.id.viewAsmAccent)
         private val tvVa: TextView = view.findViewById(R.id.tvAsmVa)
         private val tvBytes: TextView = view.findViewById(R.id.tvAsmBytes)
         private val tvFollowTag: TextView = view.findViewById(R.id.tvAsmFollowTag)
@@ -138,17 +176,40 @@ class ReDisasmAdapter(
 
         fun bind(
             row: DisasmRow,
+            position: Int,
             isHighlighted: Boolean,
+            isBlockStart: Boolean,
+            isBranchTarget: Boolean,
+            showBytes: Boolean,
             onClick: (DisasmRow) -> Unit,
             onLongClick: (DisasmRow) -> Unit,
         ) {
             val ctx = itemView.context
-            tvVa.text = row.vaHex
-            tvBytes.text = row.rawBytesHex
+            llBlockBreak.visibility = if (isBlockStart) View.VISIBLE else View.GONE
+            if (isBranchTarget) {
+                tvBlockLabel.visibility = View.VISIBLE
+                tvBlockLabel.text = "loc_${row.vaHex.removePrefix("0x")}:"
+            } else {
+                tvBlockLabel.visibility = View.GONE
+            }
+
+            tvVa.text = row.vaHex.removePrefix("0x")
             tvMnemonic.text = row.mnemonic
             tvOperands.text = row.operands
-            tvComment.text = if (row.comment.isNotEmpty()) "; ${row.comment}" else ""
-            tvComment.visibility = if (row.comment.isNotEmpty()) View.VISIBLE else View.GONE
+
+            if (row.comment.isNotEmpty()) {
+                tvComment.text = "; ${row.comment}"
+                tvComment.visibility = View.VISIBLE
+            } else {
+                tvComment.visibility = View.GONE
+            }
+
+            if (showBytes && row.rawBytesHex.isNotEmpty()) {
+                tvBytes.text = row.rawBytesHex
+                tvBytes.visibility = View.VISIBLE
+            } else {
+                tvBytes.visibility = View.GONE
+            }
 
             val mnemColor = when (row.kind) {
                 1 -> R.color.teal
@@ -159,18 +220,40 @@ class ReDisasmAdapter(
             }
             tvMnemonic.setTextColor(ContextCompat.getColor(ctx, mnemColor))
 
-            tvFollowTag.text = when {
-                !row.isFollowable -> ""
-                row.kind == 4 -> "DATA ->"
-                row.kind == 1 -> "CALL ->"
-                else -> "JUMP ->"
+            if (row.isFollowable) {
+                tvFollowTag.visibility = View.VISIBLE
+                tvFollowTag.text = when (row.kind) {
+                    4 -> "DATA▸"
+                    1 -> "CALL▸"
+                    else -> "JMP▸"
+                }
+                val tagColor = when (row.kind) {
+                    1 -> R.color.teal
+                    3 -> R.color.orange
+                    else -> R.color.text_ascii
+                }
+                tvFollowTag.setTextColor(ContextCompat.getColor(ctx, tagColor))
+            } else {
+                tvFollowTag.visibility = View.GONE
             }
 
-            itemView.backgroundTintList = if (isHighlighted) {
-                ColorStateList.valueOf(0x2819D3C5)
-            } else {
-                null
-            }
+            viewAccent.setBackgroundColor(
+                when {
+                    isHighlighted -> ContextCompat.getColor(ctx, R.color.teal)
+                    row.kind == 1 -> 0x6619D3C5
+                    row.kind == 3 -> 0x66FFB35C
+                    row.kind == 2 -> 0x66FF5C8D
+                    else -> 0x00000000
+                }
+            )
+
+            itemView.setBackgroundColor(
+                when {
+                    isHighlighted -> 0x2419D3C5
+                    position % 2 == 1 -> 0x08FFFFFF
+                    else -> 0x00000000
+                }
+            )
 
             itemView.setOnClickListener { onClick(row) }
             itemView.setOnLongClickListener {

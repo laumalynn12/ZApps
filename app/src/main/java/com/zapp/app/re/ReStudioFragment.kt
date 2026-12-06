@@ -118,6 +118,12 @@ class ReStudioFragment : Fragment() {
     private var isDisasmPseudoMode: Boolean
         get() = ReStudioStore.isDisasmPseudoMode
         set(value) { ReStudioStore.isDisasmPseudoMode = value }
+    private var showDisasmBytes: Boolean
+        get() = ReStudioStore.showDisasmBytes
+        set(value) { ReStudioStore.showDisasmBytes = value }
+    private var isReaderExpanded: Boolean
+        get() = ReStudioStore.isReaderExpanded
+        set(value) { ReStudioStore.isReaderExpanded = value }
     private var currentFlow: FunctionFlowInfo?
         get() = ReStudioStore.currentFlow
         set(value) { ReStudioStore.currentFlow = value }
@@ -517,12 +523,21 @@ class ReStudioFragment : Fragment() {
                 restoreOrLoadDisasm(disasmStartVa, disasmHighlightVa, queryGeneration, restoreCachedScroll = false)
             }
         }
+        binding.btnDisasmExpand.setOnClickListener {
+            isReaderExpanded = !isReaderExpanded
+            applyReaderExpansionUi()
+        }
 
         binding.btnFlowCallers.setOnClickListener { toggleFlowDrawer(FlowKind.CALLERS) }
         binding.btnFlowCallees.setOnClickListener { toggleFlowDrawer(FlowKind.CALLEES) }
         binding.btnFlowData.setOnClickListener { toggleFlowDrawer(FlowKind.DATA_REFS) }
         binding.btnFlowCfg.setOnClickListener { toggleFlowDrawer(FlowKind.CFG_BLOCKS) }
         binding.btnFlowDeep.setOnClickListener { toggleFlowDrawer(FlowKind.DEEP_CALLS) }
+        binding.btnFlowBytes.setOnClickListener {
+            showDisasmBytes = !showDisasmBytes
+            disasmAdapter.setShowBytes(showDisasmBytes)
+            updateDisasmBytesChipUi()
+        }
         binding.btnFlowPseudo.setOnClickListener {
             if (session == null) return@setOnClickListener
             saveActiveTabScrollState()
@@ -977,6 +992,9 @@ class ReStudioFragment : Fragment() {
 
         updateFilterButtons()
         updateDisasmScopeUi()
+        updateDisasmBytesChipUi()
+        applyReaderExpansionUi()
+        disasmAdapter.setShowBytes(showDisasmBytes)
 
         val targetAdapter = if (currentTab == Tab.DISASM) {
             if (isDisasmPseudoMode) pseudoController.adapter else disasmAdapter
@@ -986,6 +1004,47 @@ class ReStudioFragment : Fragment() {
         if (binding.rvContent.adapter !== targetAdapter) {
             binding.rvContent.adapter = targetAdapter
         }
+    }
+
+    private fun updateDisasmBytesChipUi() {
+        val ctx = context ?: return
+        val teal = ContextCompat.getColor(ctx, R.color.teal)
+        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
+        binding.btnFlowBytes.visibility = if (isDisasmPseudoMode) View.GONE else View.VISIBLE
+        binding.btnFlowBytes.setBackgroundResource(
+            if (showDisasmBytes) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
+        )
+        binding.btnFlowBytes.setTextColor(if (showDisasmBytes) teal else muted)
+    }
+
+    private fun applyReaderExpansionUi() {
+        val ctx = context ?: return
+        val teal = ContextCompat.getColor(ctx, R.color.teal)
+        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
+        val expanded = currentTab == Tab.DISASM && isReaderExpanded
+
+        binding.panelLibInfo.visibility = if (expanded) View.GONE else View.VISIBLE
+        binding.tabBar.visibility = if (expanded) View.GONE else View.VISIBLE
+
+        val lp = binding.lowerViewport.layoutParams as? ViewGroup.MarginLayoutParams
+        val desiredTop = if (expanded) (70f * resources.displayMetrics.density).toInt() else 0
+        if (lp != null && lp.topMargin != desiredTop) {
+            lp.topMargin = desiredTop
+            binding.lowerViewport.layoutParams = lp
+        }
+
+        binding.guideBoxLeft.setGuidelinePercent(if (expanded) 0.015f else 0.05f)
+        binding.guideBoxRight.setGuidelinePercent(if (expanded) 0.985f else 0.95f)
+        binding.guideBoxTop.setGuidelinePercent(if (expanded) 0.0f else 0.02f)
+        binding.guideBoxBottom.setGuidelinePercent(if (expanded) 0.99f else 0.95f)
+
+        binding.btnDisasmExpand.setText(
+            if (expanded) R.string.re_disasm_collapse else R.string.re_disasm_expand
+        )
+        binding.btnDisasmExpand.setBackgroundResource(
+            if (expanded) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
+        )
+        binding.btnDisasmExpand.setTextColor(if (expanded) teal else muted)
     }
 
     private fun updateFilterButtons() {
