@@ -3,14 +3,14 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
-    android:paddingStart="4dp"
+    android:paddingStart="0dp"
     android:paddingTop="1dp"
-    android:paddingEnd="6dp"
+    android:paddingEnd="2dp"
     android:paddingBottom="1dp">
 
     <TextView
         android:id="@+id/tvLineNum"
-        android:layout_width="38dp"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:fontFamily="monospace"
         android:gravity="end"

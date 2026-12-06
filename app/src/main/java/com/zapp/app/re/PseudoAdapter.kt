@@ -24,6 +24,7 @@ class PseudoAdapter(
 
     private val lines = ArrayList<String>()
     private var funcTargets: Map<String, Long> = emptyMap()
+    private var lineDigits: Int = 1
 
     fun submitCode(rawCode: String, targets: Map<String, Long> = emptyMap()) {
         lines.clear()
@@ -34,6 +35,7 @@ class PseudoAdapter(
                 lines.add(split[i])
             }
         }
+        lineDigits = lines.size.coerceAtLeast(1).toString().length
         funcTargets = targets
         notifyDataSetChanged()
     }
@@ -47,7 +49,7 @@ class PseudoAdapter(
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
-        holder.bind(position, lines[position], funcTargets)
+        holder.bind(position, lines[position], funcTargets, lineDigits)
     }
 
     class Holder(
@@ -64,11 +66,23 @@ class PseudoAdapter(
         private val colorFunc = ContextCompat.getColor(view.context, R.color.teal)
         private val colorLabel = ContextCompat.getColor(view.context, R.color.violet)
 
+        private var lastMeasuredDigits: Int = -1
+
         init {
             attachTapOnlySpanListener(tvCodeLine)
         }
 
-        fun bind(position: Int, line: String, targets: Map<String, Long>) {
+        fun bind(position: Int, line: String, targets: Map<String, Long>, lineDigits: Int) {
+            if (lastMeasuredDigits != lineDigits) {
+                lastMeasuredDigits = lineDigits
+                val textWidth = tvLineNum.paint.measureText("9".repeat(lineDigits.coerceAtLeast(1)))
+                val targetWidth = kotlin.math.ceil(textWidth).toInt() + tvLineNum.paddingEnd
+                val lp = tvLineNum.layoutParams
+                if (lp != null && lp.width != targetWidth) {
+                    lp.width = targetWidth
+                    tvLineNum.layoutParams = lp
+                }
+            }
             tvLineNum.text = (position + 1).toString()
             tvCodeLine.text = highlightLine(line, targets)
         }
