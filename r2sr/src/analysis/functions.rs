@@ -1,7 +1,9 @@
 //! 3-layer ELF function discovery (symbols/PLT, unwind tables, call targets & prologues).
 
-use crate::arch::{scan_instructions, DecodedInsn};
-use crate::binary::elf::{read_u32, Arch, ElfBinary, SymbolKind};
+use crate::arch::{
+    decode_instruction_ex, fast_a64_branch_target, is_prologue_bytes, scan_raw_insns,
+};
+use crate::binary::elf::{read_u16, read_u32, Arch, ElfBinary, SymbolKind};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +63,11 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         } else {
             FunctionSource::Symbol
         };
+        let norm_va = if elf.arch == Arch::Arm { sym.va & !1 } else { sym.va };
         insert_candidate(
             &mut map,
             FunctionEntry {
-                va: sym.va & !1,
+                va: norm_va,
                 size: sym.size,
                 name: sym.display_name.clone(),
                 source,
@@ -90,6 +93,10 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         );
     }
 
+    // Merge covered intervals [va, va + size) from higher-priority Layer 1/2 entries
+    // so Layer 3 never fabricates fake sub_XXXX functions inside known functions (bug a).
+    let covered = build_covered_intervals(&map);
+
     // Layer 3: Linear sweep over executable .text for BL targets & standard prologues.
     let mut text_end_va = 0u64;
     if let Some((text_va, start_off, len)) = elf.text_range() {
@@ -97,38 +104,207 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         text_end_va = text_va.saturating_add((end_off - start_off) as u64);
         for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
             let slice = &data[s_off..e_off];
-            scan_instructions(elf.arch, elf.is_le, is_thumb, slice, reg_va, |dec| {
-                if dec.is_call {
-                    if let Some(target) = dec.branch_target {
-                        let norm = if elf.arch == Arch::Arm { target & !1 } else { target };
-                        if norm >= text_va && norm < text_end_va {
+            match elf.arch {
+                Arch::AArch64 => {
+                    let mut off = 0usize;
+                    while off.checked_add(4).map(|e| e <= slice.len()).unwrap_or(false) {
+                        let va = reg_va.wrapping_add(off as u64);
+                        if let Ok(w) = read_u32(slice, off, elf.is_le) {
+                            if let Some((target, true)) = fast_a64_branch_target(va, w) {
+                                if target >= text_va
+                                    && target < text_end_va
+                                    && !is_inside_covered(&covered, target)
+                                {
+                                    insert_candidate(
+                                        &mut map,
+                                        FunctionEntry {
+                                            va: target,
+                                            size: 0,
+                                            name: format!("sub_{target:X}"),
+                                            source: FunctionSource::CallTarget,
+                                            is_named: false,
+                                        },
+                                    );
+                                }
+                            }
+                            if !is_inside_covered(&covered, va)
+                                && is_prologue_bytes(Arch::AArch64, elf.is_le, false, &slice[off..off + 4])
+                            {
+                                insert_candidate(
+                                    &mut map,
+                                    FunctionEntry {
+                                        va,
+                                        size: 0,
+                                        name: format!("sub_{va:X}"),
+                                        source: FunctionSource::Prologue,
+                                        is_named: false,
+                                    },
+                                );
+                            }
+                        }
+                        off += 4;
+                    }
+                }
+                Arch::Arm if !is_thumb => {
+                    let mut off = 0usize;
+                    while off.checked_add(4).map(|e| e <= slice.len()).unwrap_or(false) {
+                        let va = reg_va.wrapping_add(off as u64);
+                        if let Ok(w) = read_u32(slice, off, elf.is_le) {
+                            if let Some(target) = fast_arm_a32_bl(va, w) {
+                                let norm = target & !1;
+                                if norm >= text_va
+                                    && norm < text_end_va
+                                    && !is_inside_covered(&covered, norm)
+                                {
+                                    insert_candidate(
+                                        &mut map,
+                                        FunctionEntry {
+                                            va: norm,
+                                            size: 0,
+                                            name: format!("sub_{norm:X}"),
+                                            source: FunctionSource::CallTarget,
+                                            is_named: false,
+                                        },
+                                    );
+                                }
+                            }
+                            if !is_inside_covered(&covered, va)
+                                && is_prologue_bytes(Arch::Arm, elf.is_le, false, &slice[off..off + 4])
+                            {
+                                insert_candidate(
+                                    &mut map,
+                                    FunctionEntry {
+                                        va,
+                                        size: 0,
+                                        name: format!("sub_{va:X}"),
+                                        source: FunctionSource::Prologue,
+                                        is_named: false,
+                                    },
+                                );
+                            }
+                        }
+                        off += 4;
+                    }
+                }
+                Arch::Arm => {
+                    // Thumb mode (2B & 4B mixed instructions): prefilter BL/BLX & PUSH.
+                    let mut off = 0usize;
+                    while off.checked_add(2).map(|e| e <= slice.len()).unwrap_or(false) {
+                        let va = reg_va.wrapping_add(off as u64);
+                        let h0 = read_u16(slice, off, elf.is_le).unwrap_or(0);
+                        let is_32bit = (h0 & 0xF800) == 0xE800
+                            || (h0 & 0xF800) == 0xF000
+                            || (h0 & 0xF800) == 0xF800;
+                        if is_32bit && off + 4 <= slice.len() {
+                            if (h0 & 0xF800) == 0xF000 {
+                                let h1 = read_u16(slice, off + 2, elf.is_le).unwrap_or(0);
+                                if (h1 & 0xC000) == 0xC000 {
+                                    let dec = decode_instruction_ex(
+                                        Arch::Arm,
+                                        va,
+                                        &slice[off..],
+                                        elf.is_le,
+                                        true,
+                                    );
+                                    if dec.is_call {
+                                        if let Some(target) = dec.branch_target {
+                                            let norm = target & !1;
+                                            if norm >= text_va
+                                                && norm < text_end_va
+                                                && !is_inside_covered(&covered, norm)
+                                            {
+                                                insert_candidate(
+                                                    &mut map,
+                                                    FunctionEntry {
+                                                        va: norm,
+                                                        size: 0,
+                                                        name: format!("sub_{norm:X}"),
+                                                        source: FunctionSource::CallTarget,
+                                                        is_named: false,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !is_inside_covered(&covered, va)
+                                && is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 4])
+                            {
+                                insert_candidate(
+                                    &mut map,
+                                    FunctionEntry {
+                                        va,
+                                        size: 0,
+                                        name: format!("sub_{va:X}"),
+                                        source: FunctionSource::Prologue,
+                                        is_named: false,
+                                    },
+                                );
+                            }
+                            off += 4;
+                        } else {
+                            if !is_inside_covered(&covered, va)
+                                && is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 2])
+                            {
+                                insert_candidate(
+                                    &mut map,
+                                    FunctionEntry {
+                                        va,
+                                        size: 0,
+                                        name: format!("sub_{va:X}"),
+                                        source: FunctionSource::Prologue,
+                                        is_named: false,
+                                    },
+                                );
+                            }
+                            off += 2;
+                        }
+                    }
+                }
+                _ => {
+                    // Other architectures: zero-String-alloc Capstone `detail=false` scan.
+                    scan_raw_insns(elf.arch, elf.is_le, is_thumb, slice, reg_va, |va, insn_id, raw| {
+                        if !is_inside_covered(&covered, va)
+                            && is_prologue_bytes(elf.arch, elf.is_le, is_thumb, raw)
+                        {
                             insert_candidate(
                                 &mut map,
                                 FunctionEntry {
-                                    va: norm,
+                                    va,
                                     size: 0,
-                                    name: format!("sub_{norm:X}"),
-                                    source: FunctionSource::CallTarget,
+                                    name: format!("sub_{va:X}"),
+                                    source: FunctionSource::Prologue,
                                     is_named: false,
                                 },
                             );
                         }
-                    }
+                        if is_potential_call_id(elf.arch, insn_id) {
+                            let dec = decode_instruction_ex(elf.arch, va, raw, elf.is_le, is_thumb);
+                            if dec.is_call {
+                                if let Some(target) = dec.branch_target {
+                                    if target >= text_va
+                                        && target < text_end_va
+                                        && !is_inside_covered(&covered, target)
+                                    {
+                                        insert_candidate(
+                                            &mut map,
+                                            FunctionEntry {
+                                                va: target,
+                                                size: 0,
+                                                name: format!("sub_{target:X}"),
+                                                source: FunctionSource::CallTarget,
+                                                is_named: false,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    });
                 }
-                if is_basic_prologue(elf.arch, elf.is_le, is_thumb, dec) {
-                    insert_candidate(
-                        &mut map,
-                        FunctionEntry {
-                            va: dec.va,
-                            size: 0,
-                            name: format!("sub_{:X}", dec.va),
-                            source: FunctionSource::Prologue,
-                            is_named: false,
-                        },
-                    );
-                }
-                true
-            });
+            }
         }
     }
 
@@ -148,24 +324,66 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     list
 }
 
-fn is_basic_prologue(arch: Arch, is_le: bool, is_thumb: bool, dec: &DecodedInsn) -> bool {
+fn build_covered_intervals(map: &BTreeMap<u64, FunctionEntry>) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = map
+        .values()
+        .filter(|f| f.size > 0 && f.source.priority() >= FunctionSource::Unwind.priority())
+        .map(|f| (f.va, f.va.saturating_add(f.size)))
+        .collect();
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn is_inside_covered(covered: &[(u64, u64)], va: u64) -> bool {
+    let idx = covered.partition_point(|&(s, _)| s <= va);
+    if idx == 0 {
+        return false;
+    }
+    let (s, e) = covered[idx - 1];
+    va > s && va < e
+}
+
+fn fast_arm_a32_bl(va: u64, w: u32) -> Option<u64> {
+    let cond = w >> 28;
+    if cond != 0xF && (w & 0x0F00_0000) == 0x0B00_0000 {
+        let imm24 = (((w & 0x00FF_FFFF) as i32) << 8) >> 8;
+        return Some((va as i64).wrapping_add(8 + (imm24 as i64) * 4) as u64);
+    }
+    if (w & 0xFE00_0000) == 0xFA00_0000 {
+        let imm24 = (((w & 0x00FF_FFFF) as i32) << 8) >> 8;
+        let h = ((w >> 24) & 1) as i64;
+        return Some((va as i64).wrapping_add(8 + (imm24 as i64) * 4 + h * 2) as u64);
+    }
+    None
+}
+
+fn is_potential_call_id(arch: Arch, insn_id: u32) -> bool {
     match arch {
-        Arch::AArch64 if dec.len == 4 => {
-            if let Ok(w) = read_u32(&dec.raw, 0, is_le) {
-                (w & 0xFFC0_7FFF) == 0xA980_7BFD || (w & 0xFFFF_FC1F) == 0xD100_03FF
-            } else {
-                false
-            }
+        Arch::X86 | Arch::X86_64 => insn_id == capstone::arch::x86::X86Insn::X86_INS_CALL as u32,
+        Arch::RiscV32 | Arch::RiscV64 => {
+            insn_id == capstone::arch::riscv::RiscVInsn::RISCV_INS_JAL as u32
+                || insn_id == capstone::arch::riscv::RiscVInsn::RISCV_INS_C_JAL as u32
         }
-        Arch::Arm if !is_thumb && dec.len == 4 => {
-            if let Ok(w) = read_u32(&dec.raw, 0, is_le) {
-                (w & 0xFFFF_0000) == 0xE92D_0000 && (w & 0x4000) != 0
-            } else {
-                false
-            }
+        Arch::Mips32 | Arch::Mips64 => {
+            insn_id == capstone::arch::mips::MipsInsn::MIPS_INS_JAL as u32
+                || insn_id == capstone::arch::mips::MipsInsn::MIPS_INS_BAL as u32
         }
-        Arch::Arm if is_thumb => {
-            dec.mnemonic == "push" && dec.operands.contains("lr")
+        Arch::Ppc32 | Arch::Ppc64 => {
+            insn_id == capstone::arch::ppc::PpcInsn::PPC_INS_BL as u32
+                || insn_id == capstone::arch::ppc::PpcInsn::PPC_INS_BCL as u32
         }
         _ => false,
     }
@@ -247,6 +465,8 @@ mod tests {
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
             arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: HashMap::new(),
         };
 
         let funcs = discover_functions(&bytes, &elf);
@@ -254,5 +474,53 @@ mod tests {
         assert_eq!(funcs[0].va, 0x1000);
         assert_eq!(funcs[1].va, 0x1010);
         assert_eq!(find_containing_function(&funcs, 0x1004).unwrap().va, 0x1000);
+    }
+
+    #[test]
+    fn suppresses_layer3_false_positives_inside_known_functions() {
+        // Known symbol fn `real_fn` covers 0x1000..0x1014.
+        // At 0x1008 inside `real_fn`, there is an inline `STP X29, X30, [SP, #-16]!` prologue pattern
+        // AND a `BL 0x100C` call into middle of `real_fn`. Neither must produce fake `sub_1008`/`sub_100C`.
+        let words = [0xA9BF_7BFDu32, 0x9400_0002, 0xA9BF_7BFDu32, 0xD65F_03C0, 0xD65F_03C0];
+        let mut bytes = Vec::new();
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = ElfBinary {
+            is_64: true,
+            is_le: true,
+            arch: Arch::AArch64,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: false,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![crate::binary::elf::SymbolInfo {
+                raw_name: "real_fn".to_string(),
+                display_name: "real_fn".to_string(),
+                va: 0x1000,
+                size: 0x14,
+                sym_type: 2,
+                bind: 1,
+                kind: SymbolKind::Export,
+            }],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: HashMap::new(),
+        };
+        let funcs = discover_functions(&bytes, &elf);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].name, "real_fn");
     }
 }

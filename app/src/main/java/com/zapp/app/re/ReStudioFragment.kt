@@ -66,8 +66,11 @@ class ReStudioFragment : Fragment() {
     // Disassembly & full flow state
     private var disasmStartVa = 0L
     private var disasmHighlightVa = 0L
+    private var disasmScopeFunc = true
     private var currentFlow: FunctionFlowInfo? = null
     private var currentCallers: List<XrefItem> = emptyList()
+    private var cachedCallersVa = 0L
+    private var cachedCallers: List<XrefItem> = emptyList()
     private var activeFlowDrawer: FlowKind? = null
 
     // Back / Forward VA navigation stack
@@ -229,6 +232,14 @@ class ReStudioFragment : Fragment() {
             }
         }
         binding.btnGotoVa.setOnClickListener { showGotoDialog() }
+        binding.btnDisasmScope.setOnClickListener {
+            disasmScopeFunc = !disasmScopeFunc
+            updateDisasmScopeUi()
+            if (currentTab == Tab.DISASM && disasmStartVa != 0L) {
+                queryGeneration++
+                loadDisasmInitial(disasmStartVa, disasmHighlightVa, queryGeneration)
+            }
+        }
 
         binding.btnFlowCallers.setOnClickListener { toggleFlowDrawer(FlowKind.CALLERS) }
         binding.btnFlowCallees.setOnClickListener { toggleFlowDrawer(FlowKind.CALLEES) }
@@ -360,6 +371,9 @@ class ReStudioFragment : Fragment() {
         disasmHighlightVa = disasmStartVa
         currentFlow = null
         currentCallers = emptyList()
+        cachedCallersVa = 0L
+        cachedCallers = emptyList()
+        disasmScopeFunc = true
         activeFlowDrawer = null
         navHistory.clear()
         navIndex = -1
@@ -428,6 +442,7 @@ class ReStudioFragment : Fragment() {
         }
 
         updateFilterButtons()
+        updateDisasmScopeUi()
 
         binding.rvContent.adapter = if (currentTab == Tab.DISASM) disasmAdapter else listAdapter
     }
@@ -638,21 +653,43 @@ class ReStudioFragment : Fragment() {
             Tab.FUNCTIONS -> "$total functions • tap to follow flow & disasm"
             Tab.SYMBOLS -> "$total symbols • tap to inspect xrefs or disasm"
             Tab.XREFS -> "$total references • tap site to open disassembly"
-            Tab.DISASM -> "Tap call / branch / data refs to follow"
+            Tab.DISASM -> if (disasmScopeFunc && currentFlow != null) {
+                "$total instructions in function • tap Func/Linear to switch"
+            } else {
+                "Linear disasm • tap call / branch / data refs to follow"
+            }
         }
+    }
+
+    private fun updateDisasmScopeUi() {
+        val ctx = context ?: return
+        val teal = ContextCompat.getColor(ctx, R.color.teal)
+        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
+        binding.btnDisasmScope.setText(
+            if (disasmScopeFunc) R.string.re_disasm_mode_func else R.string.re_disasm_mode_linear
+        )
+        binding.btnDisasmScope.setBackgroundResource(
+            if (disasmScopeFunc) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
+        )
+        binding.btnDisasmScope.setTextColor(if (disasmScopeFunc) teal else muted)
     }
 
     private fun handleListRowClick(row: ReRowUi) {
         when (row.tag) {
             TAG_EXEC_SECTION -> if (row.va != 0L) {
+                disasmScopeFunc = false
                 navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
             }
             TAG_DATA_SECTION -> if (row.va != 0L) {
                 openXrefsForTarget(row.va, row.primary)
             }
             TAG_STRING -> openXrefsForTarget(row.va, row.primary.take(40))
-            TAG_FUNCTION -> navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
+            TAG_FUNCTION -> {
+                disasmScopeFunc = true
+                navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
+            }
             TAG_EXPORT_SYMBOL -> if (row.va != 0L) {
+                disasmScopeFunc = true
                 navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
             }
             TAG_IMPORT_SYMBOL -> if (row.va != 0L) {
@@ -726,21 +763,41 @@ class ReStudioFragment : Fragment() {
         worker.execute {
             val window = activeSession.disasmWindow(startVa, DISASM_CHUNK_INSNS)
             val flow = activeSession.inspectFunction(startVa)
-            val callers = if (flow != null) {
-                activeSession.findXrefsTo(flow.startVa).items
-            } else {
-                emptyList()
-            }
+            val flowStart = flow?.startVa ?: 0L
+            val callersCached = flow != null && flowStart != 0L && cachedCallersVa == flowStart
+            val initialCallers = if (callersCached) cachedCallers else emptyList()
 
             mainHandler.post {
                 if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
                 setLoading(false)
                 isFetchingMore = false
                 currentFlow = flow
-                currentCallers = callers
+                currentCallers = initialCallers
 
-                val rows = window.items
-                hasMoreDisasm = rows.size >= DISASM_CHUNK_INSNS
+                val scopedEnd = if (
+                    disasmScopeFunc && flow != null && flow.endVa > flow.startVa &&
+                    startVa in flow.startVa until flow.endVa
+                ) {
+                    flow.endVa
+                } else {
+                    0L
+                }
+                val rows = if (scopedEnd != 0L) {
+                    window.items.filter { it.va in flow!!.startVa until scopedEnd }
+                } else {
+                    window.items
+                }
+                hasMoreDisasm = if (scopedEnd != 0L) {
+                    val last = rows.lastOrNull()
+                    if (last != null) {
+                        val lastLen = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
+                        rows.size >= DISASM_CHUNK_INSNS && (last.va + lastLen) < scopedEnd
+                    } else {
+                        false
+                    }
+                } else {
+                    rows.size >= DISASM_CHUNK_INSNS
+                }
                 disasmAdapter.submitWindow(rows, highlightVa)
                 binding.rvContent.scrollToPosition(0)
 
@@ -749,10 +806,15 @@ class ReStudioFragment : Fragment() {
                 } ?: ReTsvParser.formatHex(startVa)
                 binding.tvDisasmFuncTitle.text = funcTitle
 
-                val callerCount = flow?.callersCount ?: callers.size
                 val calleeCount = flow?.calleesCount ?: 0
                 val dataCount = flow?.dataRefsCount ?: 0
-                binding.btnFlowCallers.text = getString(R.string.re_flow_callers, callerCount)
+                binding.btnFlowCallers.text = if (flow == null) {
+                    getString(R.string.re_flow_callers, 0)
+                } else if (callersCached) {
+                    getString(R.string.re_flow_callers, initialCallers.size)
+                } else {
+                    getString(R.string.re_flow_callers_loading)
+                }
                 binding.btnFlowCallees.text = getString(R.string.re_flow_callees, calleeCount)
                 binding.btnFlowData.text = getString(R.string.re_flow_data, dataCount)
 
@@ -767,14 +829,41 @@ class ReStudioFragment : Fragment() {
                 }
                 updateNavButtonsUi()
             }
+
+            if (flow != null && flowStart != 0L && !callersCached) {
+                val callers = activeSession.findXrefsTo(flowStart).items
+                mainHandler.post {
+                    if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                    cachedCallersVa = flowStart
+                    cachedCallers = callers
+                    currentCallers = callers
+                    binding.btnFlowCallers.text = getString(R.string.re_flow_callers, callers.size)
+                    if (activeFlowDrawer == FlowKind.CALLERS) {
+                        populateFlowDrawer(FlowKind.CALLERS)
+                    }
+                }
+            }
         }
     }
 
     private fun loadMoreDisasmChunk() {
         val activeSession = session ?: return
         val last = disasmAdapter.lastRow() ?: return
-        val insnBytes = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(2, 8).toLong()
+        val insnBytes = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
         val nextVa = last.va + insnBytes
+        val flow = currentFlow
+        val scopedEnd = if (
+            disasmScopeFunc && flow != null && flow.endVa > flow.startVa &&
+            disasmStartVa in flow.startVa until flow.endVa
+        ) {
+            flow.endVa
+        } else {
+            0L
+        }
+        if (scopedEnd != 0L && nextVa >= scopedEnd) {
+            hasMoreDisasm = false
+            return
+        }
         val genSnapshot = queryGeneration
         isFetchingMore = true
 
@@ -783,8 +872,22 @@ class ReStudioFragment : Fragment() {
             mainHandler.post {
                 if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
                 isFetchingMore = false
-                val moreRows = window.items
-                hasMoreDisasm = moreRows.size >= DISASM_CHUNK_INSNS
+                val moreRows = if (scopedEnd != 0L) {
+                    window.items.filter { it.va in flow!!.startVa until scopedEnd }
+                } else {
+                    window.items
+                }
+                hasMoreDisasm = if (scopedEnd != 0L) {
+                    val tail = moreRows.lastOrNull()
+                    if (tail != null) {
+                        val tailLen = tail.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
+                        moreRows.size >= DISASM_CHUNK_INSNS && (tail.va + tailLen) < scopedEnd
+                    } else {
+                        false
+                    }
+                } else {
+                    moreRows.size >= DISASM_CHUNK_INSNS
+                }
                 if (moreRows.isNotEmpty()) {
                     disasmAdapter.appendWindow(moreRows)
                 }

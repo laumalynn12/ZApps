@@ -30,10 +30,16 @@ pub struct DecodedInsn {
     pub is_cond_branch: bool,
     pub is_ret: bool,
     pub toggles_thumb: bool,
+    pub a64_regs_written: u32,
     pub adrp_reg: Option<(u8, u64)>,
     pub add_imm_pair: Option<(u8, u8, i64)>,
     pub mem_base_imm: Option<(u8, i64)>,
     pub literal_va: Option<u64>,
+    pub arm_regs_written: u16,
+    pub arm_ldr_pc: Option<(u8, u64)>,
+    pub arm_add_pc: Option<(u8, u8)>,
+    pub arm_movw: Option<(u8, u16)>,
+    pub arm_movt: Option<(u8, u16)>,
 }
 
 impl DecodedInsn {
@@ -69,10 +75,16 @@ impl DecodedInsn {
             is_cond_branch: false,
             is_ret: false,
             toggles_thumb: false,
+            a64_regs_written: 0,
             adrp_reg: None,
             add_imm_pair: None,
             mem_base_imm: None,
             literal_va: None,
+            arm_regs_written: 0,
+            arm_ldr_pc: None,
+            arm_add_pc: None,
+            arm_movw: None,
+            arm_movt: None,
         }
     }
 
@@ -100,10 +112,16 @@ impl DecodedInsn {
             is_cond_branch: false,
             is_ret: false,
             toggles_thumb: false,
+            a64_regs_written: 0,
             adrp_reg: None,
             add_imm_pair: None,
             mem_base_imm: None,
             literal_va: None,
+            arm_regs_written: 0,
+            arm_ldr_pc: None,
+            arm_add_pc: None,
+            arm_movw: None,
+            arm_movt: None,
         }
     }
 }
@@ -171,6 +189,7 @@ struct EngineKey {
     arch: Arch,
     is_le: bool,
     thumb: bool,
+    detail: bool,
 }
 
 thread_local! {
@@ -224,20 +243,22 @@ fn build_capstone(key: EngineKey) -> Option<Capstone> {
     };
 
     let mut cs = res.ok()?;
-    cs.set_detail(true).ok()?;
+    cs.set_detail(key.detail).ok()?;
     Some(cs)
 }
 
-fn with_engine<R>(
+fn with_engine_opt<R>(
     arch: Arch,
     is_le: bool,
     thumb: bool,
+    detail: bool,
     f: impl FnOnce(Option<&Capstone>) -> R,
 ) -> R {
     let key = EngineKey {
         arch,
         is_le,
         thumb: thumb && arch == Arch::Arm,
+        detail,
     };
     ENGINE_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
@@ -246,6 +267,203 @@ fn with_engine<R>(
         }
         f(map.get(&key).and_then(|opt| opt.as_ref()))
     })
+}
+
+fn with_engine<R>(
+    arch: Arch,
+    is_le: bool,
+    thumb: bool,
+    f: impl FnOnce(Option<&Capstone>) -> R,
+) -> R {
+    with_engine_opt(arch, is_le, thumb, true, f)
+}
+
+/// Fast streaming scanner with `detail = false` and zero heap String/Vec allocations.
+/// Passes `(va, insn_id, raw_bytes)` to `on_insn`.
+pub fn scan_raw_insns<F>(
+    arch: Arch,
+    is_le: bool,
+    thumb: bool,
+    bytes: &[u8],
+    start_va: u64,
+    mut on_insn: F,
+) where
+    F: FnMut(u64, u32, &[u8]) -> bool,
+{
+    if bytes.is_empty() {
+        return;
+    }
+    with_engine_opt(arch, is_le, thumb, false, |opt_cs| {
+        let Some(cs) = opt_cs else {
+            return;
+        };
+        let Ok(mut iter) = cs.disasm_iter(bytes, start_va) else {
+            return;
+        };
+        loop {
+            while let Some(insn) = iter.next() {
+                if !on_insn(insn.address(), insn.id().0, insn.bytes()) {
+                    return;
+                }
+            }
+            let off = (iter.addr().saturating_sub(start_va)) as usize;
+            if off >= bytes.len() {
+                break;
+            }
+            let step = arch_fallback_step(arch, thumb).min(bytes.len() - off).max(1);
+            let next_off = off + step;
+            if next_off >= bytes.len() {
+                break;
+            }
+            iter.reset(&bytes[next_off..], start_va.wrapping_add(next_off as u64));
+        }
+    });
+}
+
+/// Fast AArch64 bitwise prefilters used by high-throughput scanners before invoking Capstone.
+pub fn fast_a64_branch_target(va: u64, w: u32) -> Option<(u64, bool)> {
+    let op31_26 = w >> 26;
+    if op31_26 == 0x25 || op31_26 == 0x05 {
+        let imm26 = (((w & 0x03FF_FFFF) as i32) << 6) >> 6;
+        let target = (va as i64).wrapping_add((imm26 as i64) * 4) as u64;
+        return Some((target, op31_26 == 0x25));
+    }
+    if (w & 0xFF00_0010) == 0x5400_0000 || (w & 0x7E00_0000) == 0x3400_0000 {
+        let imm19 = ((((w >> 5) & 0x7_FFFF) as i32) << 13) >> 13;
+        let target = (va as i64).wrapping_add((imm19 as i64) * 4) as u64;
+        return Some((target, false));
+    }
+    if (w & 0x7E00_0000) == 0x3600_0000 {
+        let imm14 = ((((w >> 5) & 0x3FFF) as i32) << 18) >> 18;
+        let target = (va as i64).wrapping_add((imm14 as i64) * 4) as u64;
+        return Some((target, false));
+    }
+    None
+}
+
+pub fn fast_a64_adr(va: u64, w: u32) -> Option<u64> {
+    if (w & 0x9F00_0000) != 0x1000_0000 {
+        return None;
+    }
+    let immlo = ((w >> 29) & 0x3) as i64;
+    let immhi = ((w >> 5) & 0x7_FFFF) as i64;
+    let mut imm = (immhi << 2) | immlo;
+    if (imm & (1 << 20)) != 0 {
+        imm |= !((1 << 21) - 1);
+    }
+    Some((va as i64).wrapping_add(imm) as u64)
+}
+
+pub fn fast_a64_adrp(va: u64, w: u32) -> Option<(u8, u64)> {
+    if (w & 0x9F00_0000) != 0x9000_0000 {
+        return None;
+    }
+    let rd = (w & 0x1F) as u8;
+    let immlo = ((w >> 29) & 0x3) as i64;
+    let immhi = ((w >> 5) & 0x7_FFFF) as i64;
+    let mut imm = (immhi << 2) | immlo;
+    if (imm & (1 << 20)) != 0 {
+        imm |= !((1 << 21) - 1);
+    }
+    let page = ((va & !0xFFF) as i64).wrapping_add(imm << 12) as u64;
+    Some((rd, page))
+}
+
+pub fn is_prologue_bytes(arch: Arch, is_le: bool, thumb: bool, bytes: &[u8]) -> bool {
+    match arch {
+        Arch::AArch64 if bytes.len() >= 4 => {
+            let w = if is_le {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            // STP x29, x30, [sp, #...], PACIASP, PACIBSP, BTI c/jc, SUB sp, sp, #imm
+            (w & 0xFFC0_7FFF) == 0xA980_7BFD
+                || w == 0xD503_233F
+                || w == 0xD503_237F
+                || w == 0xD503_245F
+                || w == 0xD503_24DF
+                || (w & 0xFF80_03FF) == 0xD100_03FF
+        }
+        Arch::Arm if !thumb && bytes.len() >= 4 => {
+            let w = if is_le {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            (w & 0xFFFF_4000) == 0xE92D_4000
+        }
+        Arch::Arm if thumb && bytes.len() >= 2 => {
+            let h0 = if is_le {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            };
+            if (h0 & 0xFF00) == 0xB500 {
+                return true;
+            }
+            if h0 == 0xE92D && bytes.len() >= 4 {
+                let h1 = if is_le {
+                    u16::from_le_bytes([bytes[2], bytes[3]])
+                } else {
+                    u16::from_be_bytes([bytes[2], bytes[3]])
+                };
+                return (h1 & 0x4000) != 0;
+            }
+            false
+        }
+        Arch::X86_64 => {
+            bytes.starts_with(&[0xF3, 0x0F, 0x1E, 0xFA]) // endbr64
+                || bytes.starts_with(&[0x55, 0x48, 0x89, 0xE5]) // push rbp; mov rbp, rsp
+        }
+        Arch::X86 => {
+            bytes.starts_with(&[0xF3, 0x0F, 0x1E, 0xFB]) // endbr32
+                || bytes.starts_with(&[0x55, 0x89, 0xE5]) // push ebp; mov ebp, esp
+        }
+        Arch::Mips32 | Arch::Mips64 if bytes.len() >= 4 => {
+            let w = if is_le {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            (w & 0xFFFF_8000) == 0x27BD_8000 || (w & 0xFFFF_8000) == 0x67BD_8000
+        }
+        Arch::Ppc32 | Arch::Ppc64 if bytes.len() >= 4 => {
+            let w = if is_le {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            w == 0x7C08_02A6
+                || (w & 0xFFFF_8000) == 0x9421_8000
+                || (w & 0xFFFF_8003) == 0xF821_8001
+        }
+        Arch::RiscV32 | Arch::RiscV64 => {
+            if bytes.len() >= 4 {
+                let w = if is_le {
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                } else {
+                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                };
+                if (w & 0x800F_FFFF) == 0x8001_0113 {
+                    return true;
+                }
+            }
+            if bytes.len() >= 2 {
+                let h = if is_le {
+                    u16::from_le_bytes([bytes[0], bytes[1]])
+                } else {
+                    u16::from_be_bytes([bytes[0], bytes[1]])
+                };
+                // C.ADDI16SP sp, -N (sign bit 12 = 1)
+                if (h & 0xFF83) == 0x7101 && h != 0x7101 {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 pub fn decode_instruction(arch: Arch, va: u64, bytes: &[u8]) -> DecodedInsn {
@@ -341,10 +559,16 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
         is_cond_branch: false,
         is_ret: false,
         toggles_thumb: false,
+        a64_regs_written: 0,
         adrp_reg: None,
         add_imm_pair: None,
         mem_base_imm: None,
         literal_va: None,
+        arm_regs_written: 0,
+        arm_ldr_pc: None,
+        arm_add_pc: None,
+        arm_movw: None,
+        arm_movt: None,
     };
 
     let Ok(detail) = cs.insn_detail(insn) else {
@@ -361,6 +585,14 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
 
     match detail.arch_detail() {
         ArchDetail::Arm64Detail(d) => {
+            let mut written_mask: u32 = 0;
+            for &reg in detail.regs_write() {
+                if let Some(idx) = a64_gpr_index(reg) {
+                    if idx < 32 {
+                        written_mask |= 1u32 << idx;
+                    }
+                }
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 let cc_cond = !matches!(
                     d.cc(),
@@ -373,6 +605,22 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                 out.is_cond_branch = cc_cond || cbz_cond;
             }
             let ops: Vec<capstone::arch::arm64::Arm64Operand> = d.operands().collect();
+            for op in &ops {
+                if op.access.map(|a| a.is_writable()).unwrap_or(false) {
+                    if let Arm64OperandType::Reg(r) = op.op_type {
+                        if let Some(idx) = a64_gpr_index(r) {
+                            if idx < 32 {
+                                written_mask |= 1u32 << idx;
+                            }
+                        }
+                    }
+                }
+            }
+            if out.is_call {
+                // AAPCS64 caller-saved scratch/arg/link registers X0..X18 and X30.
+                written_mask |= 0x4007_FFFF;
+            }
+            out.a64_regs_written = written_mask;
             if is_branch {
                 out.branch_target = ops.iter().rev().find_map(|op| match op.op_type {
                     Arm64OperandType::Imm(v) => Some(v as u64),
@@ -419,6 +667,14 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::ArmDetail(d) => {
+            let mut written_mask: u16 = 0;
+            for &reg in detail.regs_write() {
+                if let Some(idx) = arm_gpr_index(reg) {
+                    if idx < 16 {
+                        written_mask |= 1u16 << idx;
+                    }
+                }
+            }
             if is_jump && !out.is_call && !out.is_ret {
                 let cc_cond = !matches!(d.cc(), ArmCC::ARM_CC_INVALID | ArmCC::ARM_CC_AL);
                 let cbz_cond =
@@ -426,6 +682,21 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                 out.is_cond_branch = cc_cond || cbz_cond;
             }
             let ops: Vec<capstone::arch::arm::ArmOperand> = d.operands().collect();
+            for op in &ops {
+                if op.access.map(|a| a.is_writable()).unwrap_or(false) {
+                    if let ArmOperandType::Reg(r) = op.op_type {
+                        if let Some(idx) = arm_gpr_index(r) {
+                            if idx < 16 {
+                                written_mask |= 1u16 << idx;
+                            }
+                        }
+                    }
+                }
+            }
+            if out.is_call {
+                written_mask |= 0x500F; // r0..r3, r12 (ip), r14 (lr)
+            }
+            out.arm_regs_written = written_mask;
             if is_branch {
                 out.branch_target = ops.iter().rev().find_map(|op| match op.op_type {
                     ArmOperandType::Imm(v) => Some(v as u32 as u64),
@@ -440,14 +711,67 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
                     out.literal_va = Some((pc_base as i64).wrapping_add(off as i64) as u64);
                 }
+            } else if id == ArmInsn::ARM_INS_MOVW as u32 && ops.len() >= 2 {
+                if let (ArmOperandType::Reg(rd), ArmOperandType::Imm(imm)) =
+                    (&ops[0].op_type, &ops[1].op_type)
+                {
+                    if let Some(idx) = arm_gpr_index(*rd) {
+                        out.arm_movw = Some((idx, (*imm as u32) as u16));
+                    }
+                }
+            } else if id == ArmInsn::ARM_INS_MOVT as u32 && ops.len() >= 2 {
+                if let (ArmOperandType::Reg(rd), ArmOperandType::Imm(imm)) =
+                    (&ops[0].op_type, &ops[1].op_type)
+                {
+                    if let Some(idx) = arm_gpr_index(*rd) {
+                        out.arm_movt = Some((idx, (*imm as u32) as u16));
+                    }
+                }
+            } else if id == ArmInsn::ARM_INS_ADD as u32 {
+                let pc = ArmReg::ARM_REG_PC as u16;
+                if ops.len() == 2 {
+                    if let (ArmOperandType::Reg(rd), ArmOperandType::Reg(rn)) =
+                        (&ops[0].op_type, &ops[1].op_type)
+                    {
+                        if rn.0 == pc {
+                            if let Some(idx) = arm_gpr_index(*rd) {
+                                out.arm_add_pc = Some((idx, idx));
+                            }
+                        }
+                    }
+                } else if ops.len() >= 3 {
+                    if let (
+                        ArmOperandType::Reg(rd),
+                        ArmOperandType::Reg(r1),
+                        ArmOperandType::Reg(r2),
+                    ) = (&ops[0].op_type, &ops[1].op_type, &ops[2].op_type)
+                    {
+                        if r1.0 == pc {
+                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r2)) {
+                                out.arm_add_pc = Some((d_i, s_i));
+                            }
+                        } else if r2.0 == pc {
+                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r1)) {
+                                out.arm_add_pc = Some((d_i, s_i));
+                            }
+                        }
+                    }
+                }
             }
             if out.literal_va.is_none() {
                 for op in &ops {
                     if let ArmOperandType::Mem(m) = op.op_type {
                         if m.base().0 == ArmReg::ARM_REG_PC as u16 && m.index().0 == 0 {
                             let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
-                            out.literal_va =
-                                Some((pc_base as i64).wrapping_add(m.disp() as i64) as u64);
+                            let pool_va = (pc_base as i64).wrapping_add(m.disp() as i64) as u64;
+                            out.literal_va = Some(pool_va);
+                            if id == ArmInsn::ARM_INS_LDR as u32 {
+                                if let Some(ArmOperandType::Reg(rd)) = ops.first().map(|o| &o.op_type) {
+                                    if let Some(idx) = arm_gpr_index(*rd) {
+                                        out.arm_ldr_pc = Some((idx, pool_va));
+                                    }
+                                }
+                            }
                             break;
                         }
                     }
@@ -671,6 +995,21 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
     }
 
     out
+}
+
+fn arm_gpr_index(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    if (ArmReg::ARM_REG_R0..=ArmReg::ARM_REG_R12).contains(&r) {
+        Some((r - ArmReg::ARM_REG_R0) as u8)
+    } else if r == ArmReg::ARM_REG_SP {
+        Some(13)
+    } else if r == ArmReg::ARM_REG_LR {
+        Some(14)
+    } else if r == ArmReg::ARM_REG_PC {
+        Some(15)
+    } else {
+        None
+    }
 }
 
 fn a64_gpr_index(reg: RegId) -> Option<u8> {

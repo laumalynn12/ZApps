@@ -168,6 +168,8 @@ pub struct ElfBinary {
     pub plt_by_va: HashMap<u64, String>,
     pub unwind_funcs: Vec<UnwindFunc>,
     pub arm_map: Vec<ArmMapEntry>,
+    pub file_len: usize,
+    pub relocs_by_target: HashMap<u64, Vec<u64>>,
 }
 
 const PT_LOAD: u32 = 1;
@@ -175,6 +177,10 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
 const SHT_REL: u32 = 9;
 const SHT_RELA: u32 = 4;
+const SHT_RELR: u32 = 19;
+const SHT_ANDROID_REL: u32 = 0x6000_0001;
+const SHT_ANDROID_RELA: u32 = 0x6000_0002;
+const SHT_ANDROID_RELR: u32 = 0x6FFF_FFEF;
 
 impl ElfBinary {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
@@ -234,65 +240,79 @@ impl ElfBinary {
 
         let mut segments = Vec::with_capacity(phnum.min(64));
         if phoff > 0 && phentsize >= if is_64 { 56 } else { 32 } {
-            for i in 0..phnum.min(512) {
-                let off = (phoff + i as u64 * phentsize) as usize;
-                if off + (phentsize as usize) > data.len() {
-                    break;
+            if let Some(esz) = usize::try_from(phentsize).ok() {
+                for i in 0..phnum.min(512) {
+                    let Some(ph_off_u64) = (i as u64).checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else {
+                        break;
+                    };
+                    let Ok(off) = usize::try_from(ph_off_u64) else {
+                        break;
+                    };
+                    if off.checked_add(esz).map(|e| e > data.len()).unwrap_or(true) {
+                        break;
+                    }
+                    let seg = if is_64 {
+                        SegmentInfo {
+                            p_type: read_u32(data, off, is_le)?,
+                            flags: read_u32(data, off + 4, is_le)?,
+                            offset: read_u64(data, off + 8, is_le)?,
+                            vaddr: read_u64(data, off + 16, is_le)?,
+                            filesz: read_u64(data, off + 32, is_le)?,
+                            memsz: read_u64(data, off + 40, is_le)?,
+                        }
+                    } else {
+                        SegmentInfo {
+                            p_type: read_u32(data, off, is_le)?,
+                            offset: read_u32(data, off + 4, is_le)? as u64,
+                            vaddr: read_u32(data, off + 8, is_le)? as u64,
+                            filesz: read_u32(data, off + 16, is_le)? as u64,
+                            memsz: read_u32(data, off + 20, is_le)? as u64,
+                            flags: read_u32(data, off + 24, is_le)?,
+                        }
+                    };
+                    segments.push(seg);
                 }
-                let seg = if is_64 {
-                    SegmentInfo {
-                        p_type: read_u32(data, off, is_le)?,
-                        flags: read_u32(data, off + 4, is_le)?,
-                        offset: read_u64(data, off + 8, is_le)?,
-                        vaddr: read_u64(data, off + 16, is_le)?,
-                        filesz: read_u64(data, off + 32, is_le)?,
-                        memsz: read_u64(data, off + 40, is_le)?,
-                    }
-                } else {
-                    SegmentInfo {
-                        p_type: read_u32(data, off, is_le)?,
-                        offset: read_u32(data, off + 4, is_le)? as u64,
-                        vaddr: read_u32(data, off + 8, is_le)? as u64,
-                        filesz: read_u32(data, off + 16, is_le)? as u64,
-                        memsz: read_u32(data, off + 20, is_le)? as u64,
-                        flags: read_u32(data, off + 24, is_le)?,
-                    }
-                };
-                segments.push(seg);
             }
         }
 
         let mut raw_sections = Vec::new();
         if shoff > 0 && shentsize >= if is_64 { 64 } else { 40 } && shnum > 0 {
-            for i in 0..shnum.min(4096) {
-                let off = (shoff + i as u64 * shentsize) as usize;
-                if off + (shentsize as usize) > data.len() {
-                    break;
+            if let Some(esz) = usize::try_from(shentsize).ok() {
+                for i in 0..shnum.min(4096) {
+                    let Some(sh_off_u64) = (i as u64).checked_mul(shentsize).and_then(|d| shoff.checked_add(d)) else {
+                        break;
+                    };
+                    let Ok(off) = usize::try_from(sh_off_u64) else {
+                        break;
+                    };
+                    if off.checked_add(esz).map(|e| e > data.len()).unwrap_or(true) {
+                        break;
+                    }
+                    let sec = if is_64 {
+                        RawSection {
+                            sh_name: read_u32(data, off, is_le)?,
+                            sh_type: read_u32(data, off + 4, is_le)?,
+                            flags: read_u64(data, off + 8, is_le)?,
+                            addr: read_u64(data, off + 16, is_le)?,
+                            offset: read_u64(data, off + 24, is_le)?,
+                            size: read_u64(data, off + 32, is_le)?,
+                            link: read_u32(data, off + 40, is_le)?,
+                            entsize: read_u64(data, off + 56, is_le)?,
+                        }
+                    } else {
+                        RawSection {
+                            sh_name: read_u32(data, off, is_le)?,
+                            sh_type: read_u32(data, off + 4, is_le)?,
+                            flags: read_u32(data, off + 8, is_le)? as u64,
+                            addr: read_u32(data, off + 12, is_le)? as u64,
+                            offset: read_u32(data, off + 16, is_le)? as u64,
+                            size: read_u32(data, off + 20, is_le)? as u64,
+                            link: read_u32(data, off + 24, is_le)?,
+                            entsize: read_u32(data, off + 36, is_le)? as u64,
+                        }
+                    };
+                    raw_sections.push(sec);
                 }
-                let sec = if is_64 {
-                    RawSection {
-                        sh_name: read_u32(data, off, is_le)?,
-                        sh_type: read_u32(data, off + 4, is_le)?,
-                        flags: read_u64(data, off + 8, is_le)?,
-                        addr: read_u64(data, off + 16, is_le)?,
-                        offset: read_u64(data, off + 24, is_le)?,
-                        size: read_u64(data, off + 32, is_le)?,
-                        link: read_u32(data, off + 40, is_le)?,
-                        entsize: read_u64(data, off + 56, is_le)?,
-                    }
-                } else {
-                    RawSection {
-                        sh_name: read_u32(data, off, is_le)?,
-                        sh_type: read_u32(data, off + 4, is_le)?,
-                        flags: read_u32(data, off + 8, is_le)? as u64,
-                        addr: read_u32(data, off + 12, is_le)? as u64,
-                        offset: read_u32(data, off + 16, is_le)? as u64,
-                        size: read_u32(data, off + 20, is_le)? as u64,
-                        link: read_u32(data, off + 24, is_le)?,
-                        entsize: read_u32(data, off + 36, is_le)? as u64,
-                    }
-                };
-                raw_sections.push(sec);
             }
         }
 
@@ -318,6 +338,7 @@ impl ElfBinary {
         let has_symtab = sections.iter().any(|s| s.sh_type == SHT_SYMTAB);
         let mut symbols = Vec::new();
         let mut dynsym_names: Vec<String> = Vec::new();
+        let mut dynsym_vals: Vec<u64> = Vec::new();
 
         for sec in &sections {
             if sec.sh_type != SHT_SYMTAB && sec.sh_type != SHT_DYNSYM {
@@ -359,6 +380,8 @@ impl ElfBinary {
                 let raw = read_cstr(str_bytes, st_name as usize);
                 if sec.sh_type == SHT_DYNSYM {
                     dynsym_names.push(raw.clone());
+                    let rel_val = if arch == Arch::Arm && (info & 0x0F) == 2 { value & !1 } else { value };
+                    dynsym_vals.push(if shndx != 0 { rel_val } else { 0 });
                 }
                 if raw.is_empty() {
                     continue;
@@ -427,9 +450,12 @@ impl ElfBinary {
             plt_by_va: HashMap::new(),
             unwind_funcs: Vec::new(),
             arm_map,
+            file_len: data.len(),
+            relocs_by_target: HashMap::new(),
         };
 
         bin.resolve_plt_stubs(data, &dynsym_names);
+        bin.parse_data_relocations(data, &dynsym_vals);
         bin.parse_unwind_tables(data);
         Ok(bin)
     }
@@ -439,13 +465,21 @@ impl ElfBinary {
             if seg.p_type == PT_LOAD && va >= seg.vaddr {
                 let delta = va - seg.vaddr;
                 if delta < seg.filesz {
-                    return Some((seg.offset + delta) as usize);
+                    let foff = seg.offset.checked_add(delta)?;
+                    let idx = usize::try_from(foff).ok()?;
+                    if idx < self.file_len {
+                        return Some(idx);
+                    }
                 }
             }
         }
         for sec in &self.sections {
             if sec.addr > 0 && va >= sec.addr && va < sec.addr.saturating_add(sec.size) {
-                return Some((sec.offset + (va - sec.addr)) as usize);
+                let foff = sec.offset.checked_add(va - sec.addr)?;
+                let idx = usize::try_from(foff).ok()?;
+                if idx < self.file_len {
+                    return Some(idx);
+                }
             }
         }
         None
@@ -456,13 +490,13 @@ impl ElfBinary {
             if seg.p_type == PT_LOAD && offset >= seg.offset {
                 let delta = offset - seg.offset;
                 if delta < seg.filesz {
-                    return Some(seg.vaddr + delta);
+                    return seg.vaddr.checked_add(delta);
                 }
             }
         }
         for sec in &self.sections {
             if sec.addr > 0 && offset >= sec.offset && offset < sec.offset.saturating_add(sec.size) {
-                return Some(sec.addr + (offset - sec.offset));
+                return sec.addr.checked_add(offset - sec.offset);
             }
         }
         None
@@ -529,19 +563,299 @@ impl ElfBinary {
 
     pub fn text_range(&self) -> Option<(u64, usize, usize)> {
         if let Some(sec) = self.section_by_name(".text") {
-            let start = sec.offset as usize;
-            let len = sec.size as usize;
-            if start.checked_add(len).is_some() {
-                return Some((sec.addr, start, len));
+            let start = usize::try_from(sec.offset).ok()?;
+            let raw_len = usize::try_from(sec.size).ok()?;
+            if start < self.file_len {
+                let len = raw_len.min(self.file_len.saturating_sub(start));
+                if len > 0 {
+                    return Some((sec.addr, start, len));
+                }
             }
         }
         // Fallback for sectionless ELF: first executable PT_LOAD segment.
         for seg in &self.segments {
             if seg.p_type == PT_LOAD && (seg.flags & 1) != 0 && seg.filesz > 0 {
-                return Some((seg.vaddr, seg.offset as usize, seg.filesz as usize));
+                let Ok(start) = usize::try_from(seg.offset) else { continue; };
+                let Ok(raw_len) = usize::try_from(seg.filesz) else { continue; };
+                if start < self.file_len {
+                    let len = raw_len.min(self.file_len.saturating_sub(start));
+                    if len > 0 {
+                        return Some((seg.vaddr, start, len));
+                    }
+                }
             }
         }
         None
+    }
+
+    fn parse_data_relocations(&mut self, data: &[u8], dynsym_vals: &[u64]) {
+        let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+        for sec in self.sections.clone() {
+            let Some(bytes) = slice_range(data, sec.offset, sec.size) else {
+                continue;
+            };
+            match sec.sh_type {
+                SHT_REL | SHT_RELA => {
+                    let is_rela = sec.sh_type == SHT_RELA;
+                    let min_ent = if is_rela {
+                        if self.is_64 { 24 } else { 12 }
+                    } else if self.is_64 {
+                        16
+                    } else {
+                        8
+                    };
+                    let stride = usize::try_from(sec.entsize).ok().filter(|&e| e >= min_ent).unwrap_or(min_ent);
+                    let mut off = 0usize;
+                    while off.checked_add(min_ent).map(|e| e <= bytes.len()).unwrap_or(false) {
+                        let (r_offset, sym_idx, r_type, r_addend) = if self.is_64 {
+                            let ro = read_u64(bytes, off, self.is_le).unwrap_or(0);
+                            let info = read_u64(bytes, off + 8, self.is_le).unwrap_or(0);
+                            let add = if is_rela {
+                                read_u64(bytes, off + 16, self.is_le).unwrap_or(0) as i64
+                            } else {
+                                0
+                            };
+                            (ro, (info >> 32) as usize, (info & 0xFFFF_FFFF) as u32, add)
+                        } else {
+                            let ro = read_u32(bytes, off, self.is_le).unwrap_or(0) as u64;
+                            let info = read_u32(bytes, off + 4, self.is_le).unwrap_or(0);
+                            let add = if is_rela {
+                                read_u32(bytes, off + 8, self.is_le).unwrap_or(0) as i32 as i64
+                            } else {
+                                0
+                            };
+                            (ro, (info >> 8) as usize, info & 0xFF, add)
+                        };
+                        if let Some(target) = self.eval_reloc_target(
+                            data,
+                            dynsym_vals,
+                            r_offset,
+                            sym_idx,
+                            r_type,
+                            is_rela,
+                            r_addend,
+                        ) {
+                            if target != 0 {
+                                out.entry(target).or_default().push(r_offset);
+                            }
+                        }
+                        off = off.saturating_add(stride);
+                    }
+                }
+                SHT_RELR | SHT_ANDROID_RELR => {
+                    let word_size = if self.is_64 { 8u64 } else { 4u64 };
+                    let step_count = if self.is_64 { 63u64 } else { 31u64 };
+                    let mut where_va = 0u64;
+                    let mut off = 0usize;
+                    while off + (word_size as usize) <= bytes.len() {
+                        let entry = if self.is_64 {
+                            read_u64(bytes, off, self.is_le).unwrap_or(0)
+                        } else {
+                            read_u32(bytes, off, self.is_le).unwrap_or(0) as u64
+                        };
+                        if (entry & 1) == 0 {
+                            where_va = entry;
+                            if let Some(target) = self.read_ptr_at_va(data, where_va) {
+                                if target != 0 {
+                                    out.entry(target).or_default().push(where_va);
+                                }
+                            }
+                            where_va = where_va.wrapping_add(word_size);
+                        } else {
+                            let mut bitmap = entry >> 1;
+                            let mut bit = 0u64;
+                            while bitmap != 0 && bit < step_count {
+                                if (bitmap & 1) != 0 {
+                                    let slot = where_va.wrapping_add(bit * word_size);
+                                    if let Some(target) = self.read_ptr_at_va(data, slot) {
+                                        if target != 0 {
+                                            out.entry(target).or_default().push(slot);
+                                        }
+                                    }
+                                }
+                                bitmap >>= 1;
+                                bit += 1;
+                            }
+                            where_va = where_va.wrapping_add(step_count * word_size);
+                        }
+                        off += word_size as usize;
+                    }
+                }
+                SHT_ANDROID_REL | SHT_ANDROID_RELA => {
+                    let is_rela = sec.sh_type == SHT_ANDROID_RELA;
+                    self.parse_android_packed_relocs(data, bytes, is_rela, dynsym_vals, &mut out);
+                }
+                _ => {}
+            }
+        }
+        self.relocs_by_target = out;
+    }
+
+    fn read_ptr_at_va(&self, data: &[u8], va: u64) -> Option<u64> {
+        let off = self.va_to_offset(va)?;
+        if self.is_64 {
+            read_u64(data, off, self.is_le).ok()
+        } else {
+            read_u32(data, off, self.is_le).ok().map(|v| v as u64)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_reloc_target(
+        &self,
+        data: &[u8],
+        dynsym_vals: &[u64],
+        r_offset: u64,
+        sym_idx: usize,
+        r_type: u32,
+        is_rela: bool,
+        r_addend: i64,
+    ) -> Option<u64> {
+        let is_rel = matches!(
+            (self.arch, r_type),
+            (Arch::AArch64, 1027)
+                | (Arch::Arm, 23)
+                | (Arch::X86_64, 8)
+                | (Arch::X86, 8)
+                | (Arch::RiscV32 | Arch::RiscV64, 3)
+                | (Arch::Mips32 | Arch::Mips64, 3)
+                | (Arch::Ppc32 | Arch::Ppc64, 22)
+        );
+        let is_abs_or_glob = matches!(
+            (self.arch, r_type),
+            (Arch::AArch64, 257 | 1025)
+                | (Arch::Arm, 2 | 21)
+                | (Arch::X86_64, 1 | 6)
+                | (Arch::X86, 1 | 6)
+                | (Arch::RiscV32 | Arch::RiscV64, 1 | 2)
+                | (Arch::Ppc32 | Arch::Ppc64, 1 | 20 | 38)
+        );
+        let addend = if is_rela {
+            r_addend
+        } else {
+            self.read_ptr_at_va(data, r_offset).unwrap_or(0) as i64
+        };
+        if is_rel {
+            return Some(addend as u64);
+        }
+        if is_abs_or_glob {
+            let sym_val = dynsym_vals.get(sym_idx).copied().unwrap_or(0);
+            if sym_val != 0 {
+                return Some((sym_val as i64).wrapping_add(addend) as u64);
+            }
+        }
+        None
+    }
+
+    fn parse_android_packed_relocs(
+        &self,
+        data: &[u8],
+        bytes: &[u8],
+        is_rela: bool,
+        dynsym_vals: &[u64],
+        out: &mut HashMap<u64, Vec<u64>>,
+    ) {
+        if bytes.len() < 4 || &bytes[0..4] != b"APS2" {
+            return;
+        }
+        let mut pos = 4usize;
+        let Some((total_u, p)) = read_sleb128(bytes, pos) else { return; };
+        pos = p;
+        let Some((base_off, p)) = read_sleb128(bytes, pos) else { return; };
+        pos = p;
+        let Ok(total) = usize::try_from(total_u.max(0)) else { return; };
+        let total = total.min(2_000_000);
+
+        let mut r_offset = base_off as u64;
+        let mut r_addend = 0i64;
+        let mut processed = 0usize;
+
+        while processed < total && pos < bytes.len() {
+            let Some((g_size_i, p)) = read_sleb128(bytes, pos) else { break; };
+            pos = p;
+            let Some((g_flags, p)) = read_sleb128(bytes, pos) else { break; };
+            pos = p;
+            let Ok(g_size) = usize::try_from(g_size_i.max(0)) else { break; };
+            if g_size == 0 {
+                break;
+            }
+            let grouped_by_info = (g_flags & 1) != 0;
+            let grouped_by_delta = (g_flags & 2) != 0;
+            let grouped_by_addend = (g_flags & 4) != 0;
+            let has_addend = is_rela && ((g_flags & 8) != 0);
+
+            let shared_delta = if grouped_by_delta {
+                let Some((d, p)) = read_sleb128(bytes, pos) else { break; };
+                pos = p;
+                d
+            } else {
+                0
+            };
+            let shared_info = if grouped_by_info {
+                let Some((inf, p)) = read_sleb128(bytes, pos) else { break; };
+                pos = p;
+                inf as u64
+            } else {
+                0
+            };
+            let shared_addend = if has_addend && grouped_by_addend {
+                let Some((a, p)) = read_sleb128(bytes, pos) else { break; };
+                pos = p;
+                a
+            } else {
+                0
+            };
+
+            for _ in 0..g_size.min(total - processed) {
+                let delta = if grouped_by_delta {
+                    shared_delta
+                } else {
+                    let Some((d, p)) = read_sleb128(bytes, pos) else { return; };
+                    pos = p;
+                    d
+                };
+                r_offset = (r_offset as i64).wrapping_add(delta) as u64;
+
+                let r_info = if grouped_by_info {
+                    shared_info
+                } else {
+                    let Some((inf, p)) = read_sleb128(bytes, pos) else { return; };
+                    pos = p;
+                    inf as u64
+                };
+
+                if has_addend {
+                    let ad = if grouped_by_addend {
+                        shared_addend
+                    } else {
+                        let Some((a, p)) = read_sleb128(bytes, pos) else { return; };
+                        pos = p;
+                        a
+                    };
+                    r_addend = r_addend.wrapping_add(ad);
+                }
+
+                let (sym_idx, r_type) = if self.is_64 {
+                    ((r_info >> 32) as usize, (r_info & 0xFFFF_FFFF) as u32)
+                } else {
+                    ((r_info >> 8) as usize, (r_info & 0xFF) as u32)
+                };
+                if let Some(target) = self.eval_reloc_target(
+                    data,
+                    dynsym_vals,
+                    r_offset,
+                    sym_idx,
+                    r_type,
+                    is_rela,
+                    if has_addend { r_addend } else { 0 },
+                ) {
+                    if target != 0 {
+                        out.entry(target).or_default().push(r_offset);
+                    }
+                }
+                processed += 1;
+            }
+        }
     }
 
     fn resolve_plt_stubs(&mut self, data: &[u8], dynsym_names: &[String]) {
@@ -783,7 +1097,8 @@ fn mapping_symbol_mode(arch: Arch, name: &str) -> Option<ArmMode> {
 }
 
 pub fn read_u16(data: &[u8], off: usize, is_le: bool) -> Result<u16, String> {
-    let b = data.get(off..off + 2).ok_or_else(|| "Unexpected EOF (u16)".to_string())?;
+    let end = off.checked_add(2).ok_or_else(|| "Offset overflow (u16)".to_string())?;
+    let b = data.get(off..end).ok_or_else(|| "Unexpected EOF (u16)".to_string())?;
     Ok(if is_le {
         u16::from_le_bytes([b[0], b[1]])
     } else {
@@ -792,7 +1107,8 @@ pub fn read_u16(data: &[u8], off: usize, is_le: bool) -> Result<u16, String> {
 }
 
 pub fn read_u32(data: &[u8], off: usize, is_le: bool) -> Result<u32, String> {
-    let b = data.get(off..off + 4).ok_or_else(|| "Unexpected EOF (u32)".to_string())?;
+    let end = off.checked_add(4).ok_or_else(|| "Offset overflow (u32)".to_string())?;
+    let b = data.get(off..end).ok_or_else(|| "Unexpected EOF (u32)".to_string())?;
     Ok(if is_le {
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     } else {
@@ -801,12 +1117,36 @@ pub fn read_u32(data: &[u8], off: usize, is_le: bool) -> Result<u32, String> {
 }
 
 pub fn read_u64(data: &[u8], off: usize, is_le: bool) -> Result<u64, String> {
-    let b = data.get(off..off + 8).ok_or_else(|| "Unexpected EOF (u64)".to_string())?;
+    let end = off.checked_add(8).ok_or_else(|| "Offset overflow (u64)".to_string())?;
+    let b = data.get(off..end).ok_or_else(|| "Unexpected EOF (u64)".to_string())?;
     Ok(if is_le {
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     } else {
         u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     })
+}
+
+fn read_sleb128(bytes: &[u8], mut pos: usize) -> Option<(i64, usize)> {
+    let mut val = 0i64;
+    let mut shift = 0u32;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
+        if shift < 63 {
+            val |= ((b & 0x7F) as i64) << shift;
+        }
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 {
+                val |= !0i64 << shift;
+            }
+            return Some((val, pos));
+        }
+        if shift > 70 {
+            return None;
+        }
+    }
+    None
 }
 
 fn decode_a64_adrp(pc: u64, w: u32, expected_rd: u32) -> Option<u64> {
@@ -1086,5 +1426,52 @@ mod tests {
         assert_eq!(parsed.arm_mode_at(0x1020), ArmMode::Thumb);
         assert_eq!(parsed.arm_mode_at(0x1024), ArmMode::Data);
         assert_eq!(parsed.next_arm_map_va(0x1024), None);
+    }
+
+    #[test]
+    fn guards_bounds_and_parses_relr_data_relocations() {
+        // ELF64 LE AArch64 with PT_LOAD(0..512 -> 0x1000..0x1200) + .relr.dyn pointing at 0x1100
+        let mut buf = vec![0u8; 512];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&0xB7u16.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        buf[40..48].copy_from_slice(&128u64.to_le_bytes()); // shoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        // PT_LOAD at off 64
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        buf[68..72].copy_from_slice(&6u32.to_le_bytes());
+        buf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[96..104].copy_from_slice(&512u64.to_le_bytes());
+        buf[104..112].copy_from_slice(&512u64.to_le_bytes());
+
+        let shstr = b"\0.shstrtab\0.relr.dyn\0";
+        buf[320..320 + shstr.len()].copy_from_slice(shstr);
+        // .relr.dyn entry at off 352: base = 0x1100 (even) -> points to pointer stored at VA 0x1100 (off 0x100)
+        buf[352..360].copy_from_slice(&0x1100u64.to_le_bytes());
+        buf[0x100..0x108].copy_from_slice(&0x5000u64.to_le_bytes());
+
+        let write_shdr64 = |b: &mut [u8], idx: usize, name: u32, ty: u32, off: u64, sz: u64, ent: u64| {
+            let p = 128 + idx * 64;
+            b[p..p + 4].copy_from_slice(&name.to_le_bytes());
+            b[p + 4..p + 8].copy_from_slice(&ty.to_le_bytes());
+            b[p + 24..p + 32].copy_from_slice(&off.to_le_bytes());
+            b[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
+            b[p + 56..p + 64].copy_from_slice(&ent.to_le_bytes());
+        };
+        write_shdr64(&mut buf, 1, 1, 3, 320, shstr.len() as u64, 0);
+        write_shdr64(&mut buf, 2, 11, SHT_RELR, 352, 8, 8);
+
+        let elf = ElfBinary::parse(&buf).expect("parse RELR ELF64");
+        assert_eq!(elf.relocs_by_target.get(&0x5000), Some(&vec![0x1100]));
+        assert_eq!(elf.va_to_offset(u64::MAX), None);
+        assert!(read_u64(&buf, usize::MAX, true).is_err());
     }
 }

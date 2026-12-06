@@ -2,9 +2,11 @@
 
 use crate::analysis::functions::{discover_functions, find_containing_function, FunctionEntry};
 use crate::analysis::strings::{scan_strings, StringEntry};
-use crate::analysis::xrefs::{describe_data_target, find_xrefs_to, inspect_function_flow};
+use crate::analysis::xrefs::{
+    describe_data_target, find_xrefs_to, inspect_function_flow, step_adrp_state, ArmPicState,
+};
 use crate::arch::{decode_instruction_ex, DecodedInsn};
-use crate::binary::elf::{ArmMode, ElfBinary, SymbolInfo, SymbolKind};
+use crate::binary::elf::{Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -298,16 +300,20 @@ impl AnalysisSession {
         let syms_map = self.symbol_va_map();
 
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
+        let mut arm_pic = ArmPicState::new();
         let mut lines = Vec::with_capacity(count);
         let mut pos = 0usize;
         let max_count = count.clamp(1, 250);
 
         for idx in 0..max_count {
-            let file_off = start_off + pos;
+            let Some(file_off) = start_off.checked_add(pos) else {
+                break;
+            };
             if file_off >= self.mmap.len() {
                 break;
             }
             let arm_mode = self.elf.arm_mode_at(cur_va);
+            let is_thumb = arm_mode == ArmMode::Thumb;
             let dec = if arm_mode == ArmMode::Data {
                 let max_data = self
                     .elf
@@ -321,12 +327,9 @@ impl AnalysisSession {
                     cur_va,
                     &self.mmap[file_off..],
                     self.elf.is_le,
-                    arm_mode == ArmMode::Thumb,
+                    is_thumb,
                 )
             };
-            if let Some((rd, page)) = dec.adrp_reg {
-                adrp_pages[(rd & 31) as usize] = Some((page, idx));
-            }
 
             let mut target_va = dec.branch_target.unwrap_or(0);
             let mut comment = String::new();
@@ -341,26 +344,33 @@ impl AnalysisSession {
             };
 
             if let Some(bt) = dec.branch_target {
+                let norm_bt = if self.elf.arch == Arch::Arm { bt & !1 } else { bt };
                 if let Some(lbl) = syms_map
                     .get(&bt)
+                    .or_else(|| syms_map.get(&norm_bt))
                     .map(|s| (*s).to_string())
-                    .or_else(|| self.elf.plt_by_va.get(&bt).cloned())
-                    .or_else(|| find_containing_function(&self.functions, bt).filter(|f| f.va == bt).map(|f| f.name.clone()))
+                    .or_else(|| self.elf.plt_by_va.get(&bt).or_else(|| self.elf.plt_by_va.get(&norm_bt)).cloned())
+                    .or_else(|| {
+                        find_containing_function(&self.functions, norm_bt)
+                            .filter(|f| f.va == norm_bt)
+                            .map(|f| f.name.clone())
+                    })
                 {
                     comment = lbl;
                 }
             } else {
-                let eff_data = if let Some((_, rn, imm)) = dec.add_imm_pair {
-                    adrp_pages[(rn & 31) as usize]
-                        .filter(|(_, aidx)| idx - aidx <= 16)
-                        .map(|(page, _)| (page as i64).wrapping_add(imm) as u64)
-                } else if let Some((rn, imm)) = dec.mem_base_imm {
-                    adrp_pages[(rn & 31) as usize]
-                        .filter(|(_, aidx)| idx - aidx <= 16)
-                        .map(|(page, _)| (page as i64).wrapping_add(imm) as u64)
-                } else {
-                    dec.literal_va
-                };
+                let mut eff_data = step_adrp_state(&mut adrp_pages, idx, &dec).map(|(va, _)| va);
+                if eff_data.is_none() && self.elf.arch == Arch::Arm {
+                    for (va, _) in arm_pic.step(&self.mmap, &self.elf, is_thumb, idx, &dec) {
+                        if describe_data_target(&self.mmap, &self.elf, &strings_map, &syms_map, va).is_some() {
+                            eff_data = Some(va);
+                            break;
+                        }
+                    }
+                }
+                if eff_data.is_none() {
+                    eff_data = dec.literal_va;
+                }
 
                 if let Some(dva) = eff_data {
                     if let Some(desc) = describe_data_target(&self.mmap, &self.elf, &strings_map, &syms_map, dva) {
@@ -368,6 +378,14 @@ impl AnalysisSession {
                         comment = desc;
                         row_kind = 4;
                     }
+                }
+            }
+
+            if comment.is_empty() && cur_va > start_va {
+                if let Some(fn_start) = find_containing_function(&self.functions, cur_va)
+                    .filter(|f| f.va == cur_va)
+                {
+                    comment = format!("; fn {}", fn_start.name);
                 }
             }
 

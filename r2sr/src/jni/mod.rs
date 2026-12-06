@@ -1,18 +1,92 @@
-//! JNI handlers for com.zapp.app.re.ReEngineNative.
+//! JNI handlers for com.zapp.app.re.ReEngineNative with generational handle table and thread-local errors.
 
 use crate::analysis::session::AnalysisSession;
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+struct SessionSlot {
+    generation: u32,
+    session: Option<Arc<AnalysisSession>>,
+}
+
+static SESSION_TABLE: RwLock<Vec<SessionSlot>> = RwLock::new(Vec::new());
+
+thread_local! {
+    static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 fn set_error(msg: impl Into<String>) {
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = msg.into();
+    let text = msg.into();
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = text;
+    });
+}
+
+fn encode_handle(idx: usize, generation: u32) -> jlong {
+    (((generation as u64) << 32) | ((idx as u64) & 0xFFFF_FFFF)) as jlong
+}
+
+fn decode_handle(handle: jlong) -> Option<(usize, u32)> {
+    if handle == 0 {
+        return None;
     }
+    let raw = handle as u64;
+    let generation = (raw >> 32) as u32;
+    let idx = (raw & 0xFFFF_FFFF) as usize;
+    if generation == 0 {
+        return None;
+    }
+    Some((idx, generation))
+}
+
+fn insert_session(session: AnalysisSession) -> jlong {
+    let arc = Arc::new(session);
+    let Ok(mut table) = SESSION_TABLE.write() else {
+        set_error("Session table lock poisoned.");
+        return 0;
+    };
+    for (idx, slot) in table.iter_mut().enumerate() {
+        if slot.session.is_none() {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.session = Some(arc);
+            return encode_handle(idx, slot.generation);
+        }
+    }
+    let idx = table.len();
+    let generation = 1u32;
+    table.push(SessionSlot {
+        generation,
+        session: Some(arc),
+    });
+    encode_handle(idx, generation)
+}
+
+fn remove_session(handle: jlong) {
+    let Some((idx, generation)) = decode_handle(handle) else {
+        return;
+    };
+    if let Ok(mut table) = SESSION_TABLE.write() {
+        if let Some(slot) = table.get_mut(idx) {
+            if slot.generation == generation {
+                slot.session = None;
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+            }
+        }
+    }
+}
+
+fn get_session(handle: jlong) -> Option<Arc<AnalysisSession>> {
+    let (idx, generation) = decode_handle(handle)?;
+    let table = SESSION_TABLE.read().ok()?;
+    let slot = table.get(idx)?;
+    if slot.generation != generation {
+        return None;
+    }
+    slot.session.clone()
 }
 
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
@@ -23,13 +97,10 @@ fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
 }
 
 fn with_session<R>(handle: jlong, default: R, f: impl FnOnce(&AnalysisSession) -> R) -> R {
-    if handle == 0 {
+    let Some(session) = get_session(handle) else {
         return default;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let session = unsafe { &*(handle as *const AnalysisSession) };
-        f(session)
-    }));
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| f(&session)));
     res.unwrap_or_else(|_| {
         set_error("Native panic while accessing RE session.");
         default
@@ -46,7 +117,7 @@ pub fn jni_open(mut env: JNIEnv, _cls: JClass, path: JString) -> jlong {
             }
         };
         match AnalysisSession::open(&path_str) {
-            Ok(session) => Box::into_raw(Box::new(session)) as jlong,
+            Ok(session) => insert_session(session),
             Err(e) => {
                 set_error(e);
                 0
@@ -60,16 +131,14 @@ pub fn jni_open(mut env: JNIEnv, _cls: JClass, path: JString) -> jlong {
 }
 
 pub fn jni_last_error(mut env: JNIEnv, _cls: JClass) -> jstring {
-    let msg = LAST_ERROR.lock().map(|g| g.clone()).unwrap_or_default();
+    let msg = LAST_ERROR.with(|cell| cell.borrow().clone());
     to_jstring(&mut env, &msg)
 }
 
 pub fn jni_close(_env: JNIEnv, _cls: JClass, handle: jlong) {
-    if handle != 0 {
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            drop(Box::from_raw(handle as *mut AnalysisSession));
-        }));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        remove_session(handle);
+    }));
 }
 
 pub fn jni_get_summary(mut env: JNIEnv, _cls: JClass, handle: jlong) -> jstring {
@@ -176,4 +245,16 @@ pub fn jni_offset_to_va(_env: JNIEnv, _cls: JClass, handle: jlong, file_offset: 
             .map(|v| v as jlong)
             .unwrap_or(-1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generational_handle_rejects_invalid_and_stale_handles() {
+        assert!(decode_handle(0).is_none());
+        assert!(decode_handle(42).is_none()); // generation == 0
+        assert!(get_session(0x0001_0000_0000_9999u64 as jlong).is_none());
+    }
 }

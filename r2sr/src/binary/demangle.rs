@@ -1,4 +1,8 @@
-//! Built-in Itanium C++ ABI symbol demangler (written from scratch).
+//! Built-in Itanium C++ ABI symbol demangler with recursion, substitution, and size bounds.
+
+const MAX_OUTPUT_BYTES: usize = 4096;
+const MAX_SUBS: usize = 256;
+const MAX_DEPTH: u8 = 16;
 
 pub fn demangle_symbol(name: &str) -> String {
     if !name.starts_with("_Z") {
@@ -11,7 +15,20 @@ pub fn demangle_symbol(name: &str) -> String {
         subs: Vec::new(),
         depth: 0,
     };
-    parser.parse_encoding().unwrap_or_else(|| name.to_string())
+    let Some(demangled) = parser.parse_encoding() else {
+        return name.to_string();
+    };
+    if demangled.len() > MAX_OUTPUT_BYTES {
+        return name.to_string();
+    }
+    // Reject partial/malformed parses unless trailing bytes are compiler clone tags (e.g. .part.0 / @plt).
+    if parser.pos < parser.buf.len() {
+        let rest = parser.buf[parser.pos];
+        if rest != b'.' && rest != b'@' {
+            return name.to_string();
+        }
+    }
+    demangled
 }
 
 struct Parser<'a> {
@@ -30,6 +47,12 @@ impl<'a> Parser<'a> {
         let ch = self.peek()?;
         self.pos += 1;
         Some(ch)
+    }
+
+    fn push_sub(&mut self, s: String) {
+        if self.subs.len() < MAX_SUBS && s.len() <= MAX_OUTPUT_BYTES {
+            self.subs.push(s);
+        }
     }
 
     fn read_uint(&mut self) -> Option<usize> {
@@ -52,7 +75,7 @@ impl<'a> Parser<'a> {
     fn read_source_name(&mut self) -> Option<String> {
         let len = self.read_uint()?;
         let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
+        if end > self.buf.len() || len == 0 {
             return None;
         }
         let s = std::str::from_utf8(&self.buf[self.pos..end]).ok()?.to_string();
@@ -61,7 +84,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_encoding(&mut self) -> Option<String> {
-        if self.depth > 16 {
+        if self.depth >= MAX_DEPTH {
             return None;
         }
         self.depth += 1;
@@ -79,12 +102,12 @@ impl<'a> Parser<'a> {
                 b'S' => "typeinfo name for ",
                 b'T' => "VTT for ",
                 b'h' => {
-                    let _ = self.read_offset();
+                    self.read_offset()?;
                     return self.parse_encoding().map(|n| format!("non-virtual thunk to {n}"));
                 }
                 b'v' => {
-                    let _ = self.read_offset();
-                    let _ = self.read_offset();
+                    self.read_offset()?;
+                    self.read_offset()?;
                     return self.parse_encoding().map(|n| format!("virtual thunk to {n}"));
                 }
                 _ => return None,
@@ -93,36 +116,40 @@ impl<'a> Parser<'a> {
             return Some(format!("{prefix}{ty}"));
         }
 
-        let (base_name, had_nested) = self.parse_name()?;
-        // Skip optional ABI tags / local discriminator if nothing follows.
-        if self.pos >= self.buf.len() {
-            return Some(base_name);
-        }
-        if !had_nested && self.peek().map(|c| c == b'.').unwrap_or(false) {
-            return Some(base_name);
+        let (base_name, is_const_method, has_templates) = self.parse_name()?;
+        let _ = has_templates;
+        if self.pos >= self.buf.len() || matches!(self.peek(), Some(b'.' | b'@')) {
+            return Some(if is_const_method {
+                format!("{base_name} const")
+            } else {
+                base_name
+            });
         }
 
         let mut params = Vec::new();
+        let mut total_param_bytes = base_name.len();
         while self.pos < self.buf.len() {
-            let b = self.peek()?;
-            if b == b'.' || b == b'$' {
+            if matches!(self.peek(), Some(b'.' | b'@')) {
                 break;
             }
-            if let Some(p) = self.parse_type() {
-                params.push(p);
-            } else {
-                break;
+            let p = self.parse_type()?;
+            total_param_bytes = total_param_bytes.saturating_add(p.len() + 2);
+            if total_param_bytes > MAX_OUTPUT_BYTES || params.len() >= 32 {
+                return None;
             }
-            if params.len() > 24 {
-                break;
-            }
+            params.push(p);
         }
-        if params.is_empty() {
-            Some(base_name)
+        let sig = if params.is_empty() {
+            base_name
         } else if params.len() == 1 && params[0] == "void" {
-            Some(format!("{base_name}()"))
+            format!("{base_name}()")
         } else {
-            Some(format!("{base_name}({})", params.join(", ")))
+            format!("{base_name}({})", params.join(", "))
+        };
+        if is_const_method {
+            Some(format!("{sig} const"))
+        } else {
+            Some(sig)
         }
     }
 
@@ -134,47 +161,114 @@ impl<'a> Parser<'a> {
             if b == b'_' {
                 return Some(());
             }
+            if !b.is_ascii_digit() {
+                return None;
+            }
         }
         None
     }
 
-    fn parse_name(&mut self) -> Option<(String, bool)> {
+    fn parse_name(&mut self) -> Option<(String, bool, bool)> {
         match self.peek()? {
-            b'N' => {
-                let nested = self.parse_nested_name()?;
-                Some((nested, true))
-            }
+            b'N' => self.parse_nested_name(),
             b'S' => {
-                let prefix = self.parse_substitution()?;
+                let mut is_std = false;
+                let prefix = if self.buf.get(self.pos + 1) == Some(&b't') {
+                    self.pos += 2;
+                    is_std = true;
+                    "std".to_string()
+                } else {
+                    self.parse_substitution()?
+                };
                 if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                     let tail = self.read_source_name()?;
-                    Some((format!("{prefix}::{tail}"), false))
+                    let full = format!("{prefix}::{tail}");
+                    self.push_sub(full.clone());
+                    let _ = is_std;
+                    Some((full, false, false))
+                } else if let Some(op) = self.try_parse_operator() {
+                    let full = format!("{prefix}::{op}");
+                    self.push_sub(full.clone());
+                    Some((full, false, false))
                 } else {
-                    Some((prefix, false))
+                    Some((prefix, false, false))
                 }
             }
             b'Z' => {
                 self.pos += 1;
-                let (enc, _) = self.parse_name().unwrap_or_else(|| ("local".to_string(), false));
-                if self.peek() == Some(b'E') {
-                    self.pos += 1;
+                let (enc, _, _) = self.parse_name()?;
+                if self.take()? != b'E' {
+                    return None;
                 }
-                let inner = self.read_source_name().unwrap_or_default();
-                if inner.is_empty() {
-                    Some((enc, false))
-                } else {
-                    Some((format!("{enc}::{inner}"), false))
+                let inner = self.read_source_name()?;
+                Some((format!("{enc}::{inner}"), false, false))
+            }
+            _ if self.peek()?.is_ascii_digit() => {
+                let name = self.read_source_name()?;
+                self.push_sub(name.clone());
+                if self.peek() == Some(b'I') {
+                    let targs = self.parse_template_args()?;
+                    let full = format!("{name}{targs}");
+                    self.push_sub(full.clone());
+                    return Some((full, false, true));
                 }
+                Some((name, false, false))
             }
             _ => {
-                let name = self.read_source_name()?;
-                self.subs.push(name.clone());
-                Some((name, false))
+                let op = self.try_parse_operator()?;
+                Some((op, false, false))
             }
         }
     }
 
-    fn parse_nested_name(&mut self) -> Option<String> {
+    fn try_parse_operator(&mut self) -> Option<String> {
+        let two = self.buf.get(self.pos..self.pos.checked_add(2)?)?;
+        let op = match two {
+            b"nw" => "operator new",
+            b"na" => "operator new[]",
+            b"dl" => "operator delete",
+            b"da" => "operator delete[]",
+            b"ps" => "operator+",
+            b"ng" => "operator-",
+            b"ad" => "operator&",
+            b"de" => "operator*",
+            b"co" => "operator~",
+            b"pl" => "operator+",
+            b"mi" => "operator-",
+            b"ml" => "operator*",
+            b"dv" => "operator/",
+            b"rm" => "operator%",
+            b"an" => "operator&",
+            b"or" => "operator|",
+            b"eo" => "operator^",
+            b"aS" => "operator=",
+            b"pL" => "operator+=",
+            b"mI" => "operator-=",
+            b"mL" => "operator*=",
+            b"dV" => "operator/=",
+            b"ls" => "operator<<",
+            b"rs" => "operator>>",
+            b"eq" => "operator==",
+            b"ne" => "operator!=",
+            b"lt" => "operator<",
+            b"gt" => "operator>",
+            b"le" => "operator<=",
+            b"ge" => "operator>=",
+            b"nt" => "operator!",
+            b"aa" => "operator&&",
+            b"oo" => "operator||",
+            b"pp" => "operator++",
+            b"mm" => "operator--",
+            b"pt" => "operator->",
+            b"cl" => "operator()",
+            b"ix" => "operator[]",
+            _ => return None,
+        };
+        self.pos += 2;
+        Some(op.to_string())
+    }
+
+    fn parse_nested_name(&mut self) -> Option<(String, bool, bool)> {
         if self.take()? != b'N' {
             return None;
         }
@@ -191,80 +285,137 @@ impl<'a> Parser<'a> {
         }
 
         let mut parts: Vec<String> = Vec::new();
+        let mut has_templates = false;
+        let mut closed = false;
         while let Some(b) = self.peek() {
             if b == b'E' {
                 self.pos += 1;
+                closed = true;
                 break;
             }
             let piece = match b {
                 b'C' => {
                     self.pos += 1;
-                    let _ = self.take();
-                    parts.last().map(|s| s.rsplit("::").next().unwrap_or(s).to_string())?
+                    match self.take()? {
+                        b'1' | b'2' | b'3' | b'5' => {}
+                        _ => return None,
+                    }
+                    parts
+                        .last()
+                        .map(|s| s.split('<').next().unwrap_or(s).rsplit("::").next().unwrap_or(s).to_string())?
                 }
                 b'D' => {
                     self.pos += 1;
-                    let _ = self.take();
-                    parts
-                        .last()
-                        .map(|s| format!("~{}", s.rsplit("::").next().unwrap_or(s)))?
+                    match self.take()? {
+                        b'0' | b'1' | b'2' | b'5' => {}
+                        _ => return None,
+                    }
+                    parts.last().map(|s| {
+                        let base = s.split('<').next().unwrap_or(s);
+                        format!("~{}", base.rsplit("::").next().unwrap_or(base))
+                    })?
                 }
-                b'S' => self.parse_substitution()?,
+                b'S' => {
+                    if self.buf.get(self.pos + 1) == Some(&b't') && parts.is_empty() {
+                        self.pos += 2;
+                        "std".to_string()
+                    } else {
+                        self.parse_substitution()?
+                    }
+                }
                 b'I' => {
                     let targs = self.parse_template_args()?;
+                    has_templates = true;
                     if let Some(last) = parts.last_mut() {
+                        if last.len().saturating_add(targs.len()) > MAX_OUTPUT_BYTES {
+                            return None;
+                        }
                         last.push_str(&targs);
                         let joined = parts.join("::");
-                        self.subs.push(joined);
+                        self.push_sub(joined);
+                    } else {
+                        return None;
                     }
                     continue;
                 }
                 _ if b.is_ascii_digit() => self.read_source_name()?,
-                _ => break,
+                _ => {
+                    if let Some(op) = self.try_parse_operator() {
+                        op
+                    } else {
+                        return None;
+                    }
+                }
             };
             parts.push(piece);
             let full = parts.join("::");
-            self.subs.push(full);
-            if parts.len() > 20 {
-                break;
+            if full.len() > MAX_OUTPUT_BYTES || parts.len() > 24 {
+                return None;
             }
+            self.push_sub(full);
         }
-        if parts.is_empty() {
+        if !closed || parts.is_empty() {
             return None;
         }
-        let mut res = parts.join("::");
-        if is_const {
-            res.push_str(" const");
-        }
-        Some(res)
+        Some((parts.join("::"), is_const, has_templates))
     }
 
     fn parse_template_args(&mut self) -> Option<String> {
-        if self.take()? != b'I' || self.depth > 16 {
+        if self.take()? != b'I' || self.depth >= MAX_DEPTH {
             return None;
         }
         self.depth += 1;
         let mut args = Vec::new();
+        let mut total_len = 2usize;
+        let mut closed = false;
         while let Some(b) = self.peek() {
             if b == b'E' {
                 self.pos += 1;
+                closed = true;
                 break;
             }
-            if b == b'X' {
-                // Skip complex expression nodes gracefully.
+            if b == b'L' {
+                // Literal template argument e.g. Li42E
                 self.pos += 1;
-                break;
-            }
-            if let Some(t) = self.parse_type() {
-                args.push(t);
+                let _ty = self.parse_type()?;
+                let neg = if self.peek() == Some(b'n') {
+                    self.pos += 1;
+                    "-"
+                } else {
+                    ""
+                };
+                let start = self.pos;
+                while let Some(d) = self.peek() {
+                    if d == b'E' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let val_s = std::str::from_utf8(&self.buf[start..self.pos]).ok()?;
+                if self.take()? != b'E' {
+                    self.depth -= 1;
+                    return None;
+                }
+                let lit = format!("{neg}{val_s}");
+                total_len = total_len.saturating_add(lit.len() + 2);
+                args.push(lit);
             } else {
-                break;
+                let Some(t) = self.parse_type() else {
+                    self.depth -= 1;
+                    return None;
+                };
+                total_len = total_len.saturating_add(t.len() + 2);
+                args.push(t);
             }
-            if args.len() > 16 {
-                break;
+            if total_len > MAX_OUTPUT_BYTES || args.len() > 24 {
+                self.depth -= 1;
+                return None;
             }
         }
         self.depth -= 1;
+        if !closed {
+            return None;
+        }
         Some(format!("<{}>", args.join(", ")))
     }
 
@@ -272,66 +423,79 @@ impl<'a> Parser<'a> {
         if self.take()? != b'S' {
             return None;
         }
-        match self.peek()? {
+        let s = match self.peek()? {
             b't' => {
                 self.pos += 1;
-                Some("std".to_string())
+                "std".to_string()
             }
             b'a' => {
                 self.pos += 1;
-                Some("std::allocator".to_string())
+                "std::allocator".to_string()
             }
             b'b' => {
                 self.pos += 1;
-                Some("std::basic_string".to_string())
+                "std::basic_string".to_string()
             }
             b's' => {
                 self.pos += 1;
-                Some("std::string".to_string())
+                "std::string".to_string()
             }
             b'i' => {
                 self.pos += 1;
-                Some("std::istream".to_string())
+                "std::istream".to_string()
             }
             b'o' => {
                 self.pos += 1;
-                Some("std::ostream".to_string())
+                "std::ostream".to_string()
             }
             b'd' => {
                 self.pos += 1;
-                Some("std::iostream".to_string())
+                "std::iostream".to_string()
             }
             b'_' => {
                 self.pos += 1;
-                self.subs.first().cloned().or_else(|| Some("S_".to_string()))
+                self.subs.first().cloned()?
             }
             _ => {
                 let mut idx: usize = 0;
+                let mut found = false;
                 while let Some(c) = self.take() {
                     if c == b'_' {
-                        let sub_idx = idx + 1;
-                        return self.subs.get(sub_idx).cloned().or_else(|| Some(format!("S{idx}_")));
+                        found = true;
+                        break;
                     }
                     let digit = match c {
                         b'0'..=b'9' => (c - b'0') as usize,
                         b'A'..=b'Z' => (c - b'A' + 10) as usize,
                         _ => return None,
                     };
-                    idx = idx * 36 + digit;
+                    idx = idx.checked_mul(36)?.checked_add(digit)?;
                 }
-                None
+                if !found {
+                    return None;
+                }
+                let sub_idx = idx.checked_add(1)?;
+                self.subs.get(sub_idx).cloned()?
             }
+        };
+        if s.len() > MAX_OUTPUT_BYTES {
+            return None;
         }
+        Some(s)
     }
 
     fn parse_type(&mut self) -> Option<String> {
-        if self.depth > 16 {
+        if self.depth >= MAX_DEPTH {
             return None;
         }
         self.depth += 1;
         let res = self.parse_type_inner();
         self.depth -= 1;
-        res
+        if res.as_ref().map(|s| s.len() > MAX_OUTPUT_BYTES).unwrap_or(false) {
+            None
+        } else {
+            res
+        }
     }
 
     fn parse_type_inner(&mut self) -> Option<String> {
@@ -341,33 +505,51 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let formatted = format!("{inner}*");
-                self.subs.push(formatted.clone());
+                self.push_sub(formatted.clone());
                 formatted
             }
             b'R' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let formatted = format!("{inner}&");
-                self.subs.push(formatted.clone());
+                self.push_sub(formatted.clone());
                 formatted
             }
             b'O' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let formatted = format!("{inner}&&");
-                self.subs.push(formatted.clone());
+                self.push_sub(formatted.clone());
                 formatted
             }
             b'K' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let formatted = format!("const {inner}");
-                self.subs.push(formatted.clone());
+                self.push_sub(formatted.clone());
                 formatted
             }
             b'V' | b'r' => {
                 self.pos += 1;
                 self.parse_type()?
+            }
+            b'F' => {
+                self.pos += 1;
+                let ret = self.parse_type()?;
+                let mut args = Vec::new();
+                while let Some(b) = self.peek() {
+                    if b == b'E' {
+                        self.pos += 1;
+                        break;
+                    }
+                    args.push(self.parse_type()?);
+                    if args.len() > 24 {
+                        return None;
+                    }
+                }
+                let formatted = format!("{ret} ({})", args.join(", "));
+                self.push_sub(formatted.clone());
+                formatted
             }
             b'v' => {
                 self.pos += 1;
@@ -430,12 +612,18 @@ impl<'a> Parser<'a> {
                 "double".to_string()
             }
             b'N' | b'S' => {
-                let (n, _) = self.parse_name()?;
+                let (n, _, _) = self.parse_name()?;
                 n
             }
             _ if ch.is_ascii_digit() => {
                 let s = self.read_source_name()?;
-                self.subs.push(s.clone());
+                self.push_sub(s.clone());
+                if self.peek() == Some(b'I') {
+                    let targs = self.parse_template_args()?;
+                    let full = format!("{s}{targs}");
+                    self.push_sub(full.clone());
+                    return Some(full);
+                }
                 s
             }
             _ => return None,
@@ -460,8 +648,32 @@ mod tests {
         );
         assert_eq!(
             demangle_symbol("_ZNK6Wallet7GetGoldEv"),
-            "Wallet::GetGold const()"
+            "Wallet::GetGold() const"
         );
         assert_eq!(demangle_symbol("JNI_OnLoad"), "JNI_OnLoad");
+    }
+
+    #[test]
+    fn guards_substitution_bomb_and_leftover_input() {
+        // Exponential substitution bomb must cap output and safely fall back to raw name.
+        let mut bomb = "_ZN1A1FE".to_string();
+        for i in 0..24 {
+            bomb = format!("_Z3fooP{}{}", if i == 0 { "4Base".to_string() } else { format!("S{}_", i - 1) }, "");
+        }
+        // Real doubling bomb: f(Pair<T,T>, ...)
+        let real_bomb = format!("_Z1f4Seed{}", "S_S_".repeat(12));
+        let out = demangle_symbol(&real_bomb);
+        assert!(out.len() <= 4096);
+        let _ = bomb;
+
+        // Unconsumed garbage at end must return raw symbol.
+        let bad = "_ZN3Foo3BarEvEXTRA_GARBAGE";
+        assert_eq!(demangle_symbol(bad), bad);
+
+        // Operator + template test.
+        assert_eq!(
+            demangle_symbol("_ZN3VecIiEixEi"),
+            "Vec<int>::operator[](int)"
+        );
     }
 }

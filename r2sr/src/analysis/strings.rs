@@ -61,7 +61,6 @@ impl StringEntry {
 }
 
 const MIN_STRING_CHARS: usize = 4;
-const MAX_STRING_BYTES: usize = 512;
 
 pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
     let mut results = Vec::new();
@@ -69,7 +68,7 @@ pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
         elf.sections
             .iter()
             .enumerate()
-            .filter(|(_, s)| is_string_section(&s.name, s.flags))
+            .filter(|(_, s)| is_string_section(&s.name, s.sh_type, s.flags))
             .filter_map(|(idx, s)| {
                 let start = usize::try_from(s.offset).ok()?;
                 let len = usize::try_from(s.size).ok()?;
@@ -82,8 +81,9 @@ pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
             })
             .collect()
     } else {
-        // Sectionless stripped ELF fallback: scan non-executable readable PT_LOAD segments.
-        elf.segments
+        // Sectionless stripped ELF fallback: non-exec LOAD first, or readable LOAD if merged (e.g. GNU ld).
+        let mut non_exec: Vec<(u16, u64, usize, usize)> = elf
+            .segments
             .iter()
             .enumerate()
             .filter(|(_, seg)| seg.p_type == 1 && (seg.flags & 1) == 0 && seg.filesz > 0)
@@ -91,13 +91,24 @@ pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
                 let start = usize::try_from(seg.offset).ok()?;
                 let len = usize::try_from(seg.filesz).ok()?;
                 let end = start.checked_add(len)?.min(data.len());
-                if end > start {
-                    Some((idx as u16, seg.vaddr, start, end))
-                } else {
-                    None
-                }
+                (end > start).then_some((idx as u16, seg.vaddr, start, end))
             })
-            .collect()
+            .collect();
+        if non_exec.is_empty() {
+            non_exec = elf
+                .segments
+                .iter()
+                .enumerate()
+                .filter(|(_, seg)| seg.p_type == 1 && (seg.flags & 4) != 0 && seg.filesz > 0)
+                .filter_map(|(idx, seg)| {
+                    let start = usize::try_from(seg.offset).ok()?;
+                    let len = usize::try_from(seg.filesz).ok()?;
+                    let end = start.checked_add(len)?.min(data.len());
+                    (end > start).then_some((idx as u16, seg.vaddr, start, end))
+                })
+                .collect();
+        }
+        non_exec
     };
 
     for (sec_idx, base_va, start, end) in target_sections {
@@ -107,16 +118,22 @@ pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
     results
 }
 
-fn is_string_section(name: &str, flags: u64) -> bool {
-    // Only SHF_ALLOC non-executable sections or well-known string sections.
+fn is_string_section(name: &str, sh_type: u32, flags: u64) -> bool {
+    let is_alloc = (flags & 0x2) != 0;
     let is_exec = (flags & 0x4) != 0;
-    if is_exec {
+    if is_exec || (!is_alloc && !matches!(name, ".strtab" | ".dynstr")) {
         return false;
     }
-    matches!(
-        name,
-        ".rodata" | ".data" | ".data.rel.ro" | ".cstring" | ".dynstr" | ".strtab"
-    )
+    // Exclude NOBITS (8), SYMTAB/DYNSYM (2/11), REL/RELA/RELR (9/4/19), HASH/DYNAMIC/NOTE (5/6/7/0x6..).
+    if matches!(
+        sh_type,
+        2 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 19 | 0x6000_0001 | 0x6000_0002 | 0x6FFF_FFF6 | 0x6FFF_FFEF
+    ) {
+        return false;
+    }
+    !name.starts_with(".eh_frame")
+        && !name.starts_with(".note")
+        && !name.starts_with(".ARM.ex")
 }
 
 fn is_printable_ascii(b: u8) -> bool {
@@ -134,33 +151,39 @@ fn scan_ascii_range(
     let mut i = start;
     while i < end {
         if !is_printable_ascii(data[i]) {
-            // Check for UTF-16LE ASCII run (e.g. 'H', 0, 'i', 0, ...).
             i += 1;
             continue;
         }
         let run_start = i;
-        while i < end && is_printable_ascii(data[i]) && (i - run_start) < MAX_STRING_BYTES {
+        while i < end && is_printable_ascii(data[i]) {
             i += 1;
         }
         let run_len = i - run_start;
-        // Require either null terminator right after run or hitting MAX_STRING_BYTES.
         let null_terminated = i < end && data[i] == 0;
         if run_len >= MIN_STRING_CHARS && (null_terminated || run_len >= 8) {
             let delta = (run_start - start) as u64;
             out.push(StringEntry {
                 va: base_va.wrapping_add(delta),
-                file_offset: run_start as u32,
+                file_offset: u32::try_from(run_start).unwrap_or(u32::MAX),
                 byte_len: run_len.min(u16::MAX as usize) as u16,
                 encoding: StringEncoding::Ascii,
                 section_idx: sec_idx,
             });
-        } else if run_len == 1 && i + 2 < end && data[run_start + 1] == 0 && is_printable_ascii(data[run_start + 2]) {
+            if null_terminated {
+                i += 1;
+            }
+            continue;
+        } else if run_len == 1
+            && run_start + 3 < end
+            && data[run_start + 1] == 0
+            && is_printable_ascii(data[run_start + 2])
+        {
             if let Some((u16_bytes, next_i)) = scan_utf16le_run(data, run_start, end) {
                 let delta = (run_start - start) as u64;
                 out.push(StringEntry {
                     va: base_va.wrapping_add(delta),
-                    file_offset: run_start as u32,
-                    byte_len: u16_bytes as u16,
+                    file_offset: u32::try_from(run_start).unwrap_or(u32::MAX),
+                    byte_len: u16_bytes.min(u16::MAX as usize) as u16,
                     encoding: StringEncoding::Utf16Le,
                     section_idx: sec_idx,
                 });
@@ -168,14 +191,16 @@ fn scan_ascii_range(
                 continue;
             }
         }
-        i += 1;
+        if null_terminated {
+            i += 1;
+        }
     }
 }
 
 fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
     let mut i = start;
     let mut chars = 0usize;
-    while i + 1 < end && (i - start) < MAX_STRING_BYTES {
+    while i + 1 < end && (i - start) < u16::MAX as usize {
         let lo = data[i];
         let hi = data[i + 1];
         if hi == 0 && is_printable_ascii(lo) {
@@ -227,6 +252,8 @@ mod tests {
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
             arm_map: vec![],
+            file_len: blob.len(),
+            relocs_by_target: HashMap::new(),
         };
 
         let items = scan_strings(&blob, &elf);
@@ -235,5 +262,43 @@ mod tests {
         assert_eq!(items[0].va, 0x5003);
         assert_eq!(items[1].read_preview(&blob, 64), "Boss");
         assert_eq!(items[1].encoding, StringEncoding::Utf16Le);
+    }
+
+    #[test]
+    fn scans_long_strings_without_splitting_or_skipping_bytes() {
+        let mut blob = b"\x00\x00".to_vec();
+        blob.extend(std::iter::repeat(b'A').take(700));
+        blob.push(0);
+
+        let elf = ElfBinary {
+            is_64: true,
+            is_le: true,
+            arch: Arch::AArch64,
+            e_type: 3,
+            entry_va: 0,
+            stripped: true,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".rodata.str1.1".to_string(),
+                sh_type: 1,
+                flags: 0x22, // SHF_ALLOC | SHF_STRINGS
+                addr: 0x6000,
+                offset: 0,
+                size: blob.len() as u64,
+                entsize: 1,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            arm_map: vec![],
+            file_len: blob.len(),
+            relocs_by_target: HashMap::new(),
+        };
+
+        let items = scan_strings(&blob, &elf);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].byte_len, 700);
+        assert_eq!(items[0].va, 0x6002);
     }
 }

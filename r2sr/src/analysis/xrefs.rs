@@ -1,9 +1,12 @@
-//! Bitwise zero-alloc Xref scanner (Called By / Xrefs To) and per-function flow analyzer (Calls To / Data Refs).
+//! Fast prefiltered & Capstone-backed Xref scanner (Called By / Xrefs To) and per-function flow analyzer.
 
-use crate::arch::{decode_instruction_ex, scan_instructions};
-use crate::binary::elf::{read_u32, Arch, ArmMode, ElfBinary};
 use crate::analysis::functions::{find_containing_function, FunctionEntry};
 use crate::analysis::strings::StringEntry;
+use crate::arch::{
+    decode_instruction_ex, fast_a64_adr, fast_a64_adrp, fast_a64_branch_target, scan_instructions,
+    DecodedInsn,
+};
+use crate::binary::elf::{read_u32, Arch, ArmMode, ElfBinary};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -25,7 +28,120 @@ pub struct FunctionFlow {
 }
 
 const MAX_XREF_HITS: usize = 500;
-const ADRP_WINDOW_INSNS: usize = 16;
+pub const ADRP_WINDOW_INSNS: usize = 16;
+
+/// Advances AArch64 ADRP page tracker with Capstone `ADD`/`MEM` extraction and register-clobber invalidation.
+pub fn step_adrp_state(
+    adrp_pages: &mut [Option<(u64, usize)>; 32],
+    idx: usize,
+    dec: &DecodedInsn,
+) -> Option<(u64, &'static str)> {
+    let resolved = if let Some((_, rn, imm)) = dec.add_imm_pair {
+        adrp_pages[(rn & 31) as usize]
+            .filter(|(_, aidx)| idx.saturating_sub(*aidx) <= ADRP_WINDOW_INSNS)
+            .map(|(page, _)| ((page as i64).wrapping_add(imm) as u64, "ADRP+ADD"))
+    } else if let Some((rn, imm)) = dec.mem_base_imm {
+        adrp_pages[(rn & 31) as usize]
+            .filter(|(_, aidx)| idx.saturating_sub(*aidx) <= ADRP_WINDOW_INSNS)
+            .map(|(page, _)| ((page as i64).wrapping_add(imm) as u64, "ADRP+LDR"))
+    } else {
+        None
+    };
+
+    let mut wmask = dec.a64_regs_written;
+    while wmask != 0 {
+        let bit = wmask.trailing_zeros() as usize;
+        if bit < 32 {
+            adrp_pages[bit] = None;
+        }
+        wmask &= wmask - 1;
+    }
+
+    if let Some((rd, page)) = dec.adrp_reg {
+        adrp_pages[(rd & 31) as usize] = Some((page, idx));
+    }
+
+    resolved
+}
+
+/// Tracks ARM32 / Thumb PC-relative PIC sequences:
+/// - `ldr rX, [pc, #off]` (pool value) -> `add rX, pc, rX` / `add rX, pc`
+/// - `movw rX, #lo16; movt rX, #hi16` -> optional `add rX, pc, rX`
+pub struct ArmPicState {
+    vals: [Option<(u32, usize, &'static str)>; 16],
+    movw_lo: [Option<(u16, usize)>; 16],
+}
+
+impl ArmPicState {
+    pub fn new() -> Self {
+        Self {
+            vals: [None; 16],
+            movw_lo: [None; 16],
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        data: &[u8],
+        elf: &ElfBinary,
+        thumb: bool,
+        idx: usize,
+        dec: &DecodedInsn,
+    ) -> Vec<(u64, &'static str)> {
+        let mut hits = Vec::new();
+
+        if let Some((rd, pool_va)) = dec.arm_ldr_pc {
+            if let Some(pool_off) = elf.va_to_offset(pool_va) {
+                if let Ok(pool_val) = read_u32(data, pool_off, elf.is_le) {
+                    if pool_val != 0 {
+                        hits.push((pool_val as u64, "LDR [PC]"));
+                    }
+                    self.vals[(rd & 15) as usize] = Some((pool_val, idx, "PIC LDR+ADD PC"));
+                }
+            }
+        } else if let Some((rd, lo)) = dec.arm_movw {
+            self.movw_lo[(rd & 15) as usize] = Some((lo, idx));
+        } else if let Some((rd, hi)) = dec.arm_movt {
+            if let Some((lo, midx)) = self.movw_lo[(rd & 15) as usize] {
+                if idx.saturating_sub(midx) <= 8 {
+                    let full = ((hi as u32) << 16) | (lo as u32);
+                    if full != 0 {
+                        hits.push((full as u64, "MOVW+MOVT"));
+                    }
+                    self.vals[(rd & 15) as usize] = Some((full, idx, "PIC MOVW/T+ADD PC"));
+                }
+            }
+        } else if let Some((rd, rs)) = dec.arm_add_pc {
+            if let Some((offset_val, vidx, tag)) = self.vals[(rs & 15) as usize] {
+                if idx.saturating_sub(vidx) <= 8 {
+                    let pc_val = dec.va.wrapping_add(if thumb { 4 } else { 8 });
+                    let pic_va = (pc_val.wrapping_add_signed(offset_val as i32 as i64)) & 0xFFFF_FFFF;
+                    hits.push((pic_va, tag));
+                    let _ = rd;
+                }
+            }
+        }
+
+        // Invalidate overwritten ARM registers after evaluating current instruction.
+        let mut wmask = dec.arm_regs_written;
+        while wmask != 0 {
+            let r = wmask.trailing_zeros() as usize;
+            if r < 16 {
+                let preserve_pool = dec.arm_ldr_pc.map(|(rd, _)| rd as usize == r).unwrap_or(false)
+                    || dec.arm_movt.map(|(rd, _)| rd as usize == r).unwrap_or(false);
+                if !preserve_pool {
+                    self.vals[r] = None;
+                }
+                if !dec.arm_movw.map(|(rd, _)| rd as usize == r).unwrap_or(false) {
+                    self.movw_lo[r] = None;
+                }
+            }
+            wmask &= wmask - 1;
+        }
+
+        hits
+    }
+}
 
 pub fn find_xrefs_to(
     data: &[u8],
@@ -35,15 +151,110 @@ pub fn find_xrefs_to(
 ) -> (Vec<XrefRecord>, usize) {
     let mut out = Vec::new();
     let mut total = 0usize;
+    let norm_target = if elf.arch == Arch::Arm { target_va & !1 } else { target_va };
+
+    // 1. Data relocation xrefs (.rel/.rela, Android packed .rela.dyn, .relr.dyn)
+    for key in [target_va, norm_target] {
+        if key == 0 {
+            continue;
+        }
+        if let Some(slots) = elf.relocs_by_target.get(&key) {
+            for &slot_va in slots {
+                total += 1;
+                if out.len() < MAX_XREF_HITS {
+                    out.push(make_caller_record(funcs, slot_va, target_va, "RELOC", "DATA"));
+                }
+            }
+        }
+        if key == norm_target {
+            break;
+        }
+    }
+
     let Some((text_va, start_off, len)) = elf.text_range() else {
-        return (out, 0);
+        return (out, total);
     };
     let end_off = start_off.saturating_add(len).min(data.len());
-    let norm_target = if elf.arch == Arch::Arm { target_va & !1 } else { target_va };
     let target_page = target_va & !0xFFF;
 
     for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
+        if elf.arch == Arch::AArch64 {
+            // Ultra-fast A64 prefilter: 0 heap allocs across `.text` except inside active `target_page` ADRP windows.
+            let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
+            let mut active_mask: u32 = 0;
+            let mut off = s_off;
+            let mut idx = 0usize;
+
+            while off.checked_add(4).map(|e| e <= e_off).unwrap_or(false) {
+                let va = reg_va.wrapping_add((off - s_off) as u64);
+                let w = read_u32(data, off, elf.is_le).unwrap_or(0);
+
+                if active_mask != 0 {
+                    for r in 0..32 {
+                        if let Some((_, aidx)) = adrp_pages[r] {
+                            if idx.saturating_sub(aidx) > ADRP_WINDOW_INSNS {
+                                adrp_pages[r] = None;
+                                active_mask &= !(1u32 << r);
+                            }
+                        }
+                    }
+                }
+
+                let need_full = active_mask != 0
+                    || fast_a64_branch_target(va, w).map(|(bt, _)| bt == target_va).unwrap_or(false)
+                    || fast_a64_adr(va, w) == Some(target_va)
+                    || fast_a64_adrp(va, w).map(|(_, p)| p == target_page).unwrap_or(false);
+
+                if need_full {
+                    let dec = decode_instruction_ex(Arch::AArch64, va, &data[off..e_off], elf.is_le, false);
+                    if let Some(bt) = dec.branch_target {
+                        if bt == target_va {
+                            total += 1;
+                            if out.len() < MAX_XREF_HITS {
+                                out.push(make_caller_record(
+                                    funcs,
+                                    va,
+                                    target_va,
+                                    if dec.is_call { "CALL" } else { "JUMP" },
+                                    "CODE",
+                                ));
+                            }
+                        }
+                    }
+                    if dec.literal_va == Some(target_va) {
+                        total += 1;
+                        if out.len() < MAX_XREF_HITS {
+                            out.push(make_caller_record(funcs, va, target_va, "ADR", "DATA"));
+                        }
+                    }
+                    if let Some((dva, tag)) = step_adrp_state(&mut adrp_pages, idx, &dec) {
+                        if dva == target_va {
+                            total += 1;
+                            if out.len() < MAX_XREF_HITS {
+                                out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
+                            }
+                        }
+                    }
+                    active_mask = 0;
+                    for r in 0..32 {
+                        if let Some((p, _)) = adrp_pages[r] {
+                            if p == target_page {
+                                active_mask |= 1u32 << r;
+                            } else {
+                                adrp_pages[r] = None;
+                            }
+                        }
+                    }
+                }
+
+                off += 4;
+                idx += 1;
+            }
+            continue;
+        }
+
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
+        let mut arm_pic = ArmPicState::new();
         let mut insn_idx = 0usize;
         scan_instructions(elf.arch, elf.is_le, is_thumb, &data[s_off..e_off], reg_va, |dec| {
             let va = dec.va;
@@ -64,52 +275,40 @@ pub fn find_xrefs_to(
                 }
             }
 
-            if let Some((rd, page)) = dec.adrp_reg {
-                adrp_pages[(rd & 31) as usize] = Some((page, insn_idx));
-            } else if let Some((_, rn, imm)) = dec.add_imm_pair {
-                if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
-                    if insn_idx - aidx <= ADRP_WINDOW_INSNS
-                        && page == target_page
-                        && (page as i64).wrapping_add(imm) as u64 == target_va
-                    {
-                        total += 1;
-                        if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(funcs, va, target_va, "ADRP+ADD", "DATA"));
-                        }
-                    }
-                }
-            } else if let Some((rn, imm)) = dec.mem_base_imm {
-                if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
-                    if insn_idx - aidx <= ADRP_WINDOW_INSNS
-                        && page == target_page
-                        && (page as i64).wrapping_add(imm) as u64 == target_va
-                    {
-                        total += 1;
-                        if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(funcs, va, target_va, "ADRP+MEM", "DATA"));
-                        }
+            if let Some((dva, tag)) = step_adrp_state(&mut adrp_pages, insn_idx, dec) {
+                if dva == target_va {
+                    total += 1;
+                    if out.len() < MAX_XREF_HITS {
+                        out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
                     }
                 }
             }
 
-            if let Some(lit) = dec.literal_va {
-                let mut matched_tag: Option<&'static str> = None;
-                if lit == target_va {
-                    matched_tag = Some(if matches!(elf.arch, Arch::X86 | Arch::X86_64) {
-                        "RIP-REL"
-                    } else {
-                        "ADR"
-                    });
-                } else if elf.arch == Arch::Arm {
-                    if let Some(pool_off) = elf.va_to_offset(lit) {
-                        if let Ok(ptr_val) = read_u32(data, pool_off, elf.is_le) {
-                            if (ptr_val as u64) == target_va || (ptr_val as u64 & !1) == norm_target {
-                                matched_tag = Some("LDR [PC]");
-                            }
+            if elf.arch == Arch::Arm {
+                for (dva, tag) in arm_pic.step(data, elf, is_thumb, insn_idx, dec) {
+                    let norm_dva = dva & !1;
+                    if dva == target_va || norm_dva == norm_target {
+                        total += 1;
+                        if out.len() < MAX_XREF_HITS {
+                            out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
                         }
                     }
                 }
-                if let Some(tag) = matched_tag {
+                if let Some(lit) = dec.literal_va {
+                    if lit == target_va || (lit & !1) == norm_target {
+                        total += 1;
+                        if out.len() < MAX_XREF_HITS {
+                            out.push(make_caller_record(funcs, va, target_va, "ADR", "DATA"));
+                        }
+                    }
+                }
+            } else if let Some(lit) = dec.literal_va {
+                if lit == target_va {
+                    let tag = if matches!(elf.arch, Arch::X86 | Arch::X86_64) {
+                        "RIP-REL"
+                    } else {
+                        "ADR"
+                    };
                     total += 1;
                     if out.len() < MAX_XREF_HITS {
                         out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
@@ -155,13 +354,17 @@ pub fn inspect_function_flow(
         };
     };
 
-    let max_bytes = (size as usize).min(data.len().saturating_sub(start_off)).min(16 * 1024);
+    let max_bytes = usize::try_from(size)
+        .unwrap_or(16 * 1024)
+        .min(data.len().saturating_sub(start_off))
+        .min(16 * 1024);
     let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
+    let mut arm_pic = ArmPicState::new();
     let mut pos = 0usize;
     let mut idx = 0usize;
 
     while pos < max_bytes {
-        let va = start_va + pos as u64;
+        let va = start_va.wrapping_add(pos as u64);
         let arm_mode = elf.arm_mode_at(va);
         if arm_mode == ArmMode::Data {
             let next_map = elf.next_arm_map_va(va).unwrap_or(end_va);
@@ -171,10 +374,6 @@ pub fn inspect_function_flow(
         }
         let is_thumb = arm_mode == ArmMode::Thumb;
         let dec = decode_instruction_ex(elf.arch, va, &data[start_off + pos..], elf.is_le, is_thumb);
-
-        if let Some((rd, page)) = dec.adrp_reg {
-            adrp_pages[(rd & 31) as usize] = Some((page, idx));
-        }
 
         if let Some(bt) = dec.branch_target {
             if dec.is_call || bt < start_va || bt >= end_va {
@@ -196,24 +395,17 @@ pub fn inspect_function_flow(
             }
         }
 
-        let mut resolved_data: Option<(u64, &'static str)> = None;
-        if let Some((_, rn, imm)) = dec.add_imm_pair {
-            if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
-                if idx - aidx <= ADRP_WINDOW_INSNS {
-                    resolved_data = Some(((page as i64).wrapping_add(imm) as u64, "ADRP+ADD"));
-                }
-            }
-        } else if let Some((rn, imm)) = dec.mem_base_imm {
-            if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
-                if idx - aidx <= ADRP_WINDOW_INSNS {
-                    resolved_data = Some(((page as i64).wrapping_add(imm) as u64, "ADRP+LDR"));
-                }
-            }
+        let mut candidate_data: Vec<(u64, &'static str)> = Vec::new();
+        if let Some((dva, tag)) = step_adrp_state(&mut adrp_pages, idx, &dec) {
+            candidate_data.push((dva, tag));
         } else if let Some(lit) = dec.literal_va {
-            resolved_data = Some((lit, "LIT"));
+            candidate_data.push((lit, "LIT"));
+        }
+        if elf.arch == Arch::Arm {
+            candidate_data.extend(arm_pic.step(data, elf, is_thumb, idx, &dec));
         }
 
-        if let Some((dva, op_tag)) = resolved_data {
+        for (dva, op_tag) in candidate_data {
             if let Some(label) = describe_data_target(data, elf, strings_by_va, syms_by_va, dva) {
                 if seen_data.insert(dva) {
                     data_refs.push(XrefRecord {
@@ -331,6 +523,8 @@ mod tests {
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
             arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: HashMap::new(),
         };
         let funcs = vec![
             FunctionEntry { va: 0x1000, size: 0x14, name: "caller_fn".to_string(), source: FunctionSource::Symbol, is_named: true },
@@ -386,6 +580,8 @@ mod tests {
                 ArmMapEntry { va: 0x1000, mode: ArmMode::Arm, priority: 3 },
                 ArmMapEntry { va: 0x1008, mode: ArmMode::Data, priority: 3 },
             ],
+            file_len: bytes.len(),
+            relocs_by_target: HashMap::new(),
         };
         let funcs = vec![FunctionEntry {
             va: 0x1000,
@@ -403,5 +599,109 @@ mod tests {
         // Must NOT treat 0x100C ($d word) as `bl 0x1018`.
         let (_, bogus_total) = find_xrefs_to(&bytes, &elf, &funcs, 0x1018);
         assert_eq!(bogus_total, 0);
+    }
+
+    #[test]
+    fn rejects_sub_and_clobbered_adrp_false_positives() {
+        // 0x1000: ADRP X0, 0x3000 (imm=+2 pages)
+        // 0x1004: SUB X0, X0, #0x20 -> 0xD1008000 (not ADD; also clobbers X0!)
+        // 0x1008: ADD X0, X0, #0x20 -> must NOT pair with stale ADRP X0
+        let adrp = 0x9000_0000u32 | (2 << 29);
+        let sub_x0 = 0xD100_8000u32;
+        let add_x0 = 0x9100_8000u32;
+        let mut bytes = Vec::new();
+        for w in [adrp, sub_x0, add_x0, 0xD65F_03C0u32] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = ElfBinary {
+            is_64: true,
+            is_le: true,
+            arch: Arch::AArch64,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: true,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: HashMap::new(),
+        };
+        let funcs = vec![FunctionEntry {
+            va: 0x1000,
+            size: bytes.len() as u64,
+            name: "test_fn".to_string(),
+            source: FunctionSource::Symbol,
+            is_named: true,
+        }];
+        assert_eq!(find_xrefs_to(&bytes, &elf, &funcs, 0x2FE0).1, 0);
+        assert_eq!(find_xrefs_to(&bytes, &elf, &funcs, 0x3020).1, 0);
+    }
+
+    #[test]
+    fn finds_arm32_pic_and_reloc_xrefs() {
+        use crate::binary::elf::ArmMapEntry;
+        // 0x1000: ldr r0, [pc, #4] -> pool at 0x100C (0x3FF4)
+        // 0x1004: add r0, pc, r0   -> pc = 0x100C -> 0x100C + 0x3FF4 = 0x5000!
+        // 0x1008: bx lr
+        // 0x100C ($d): 0x00003FF4
+        let words = [0xE59F_0004u32, 0xE08F_0000, 0xE12F_FF1E, 0x0000_3FF4];
+        let mut bytes = Vec::new();
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut relocs = HashMap::new();
+        relocs.insert(0x5000u64, vec![0x8000u64]);
+
+        let elf = ElfBinary {
+            is_64: false,
+            is_le: true,
+            arch: Arch::Arm,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: false,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            arm_map: vec![
+                ArmMapEntry { va: 0x1000, mode: ArmMode::Arm, priority: 3 },
+                ArmMapEntry { va: 0x100C, mode: ArmMode::Data, priority: 3 },
+            ],
+            file_len: bytes.len(),
+            relocs_by_target: relocs,
+        };
+        let funcs = vec![FunctionEntry {
+            va: 0x1000,
+            size: 12,
+            name: "pic_fn".to_string(),
+            source: FunctionSource::Symbol,
+            is_named: true,
+        }];
+        let (hits, total) = find_xrefs_to(&bytes, &elf, &funcs, 0x5000);
+        assert_eq!(total, 2);
+        assert!(hits.iter().any(|h| h.site_va == 0x8000 && h.op == "RELOC"));
+        assert!(hits.iter().any(|h| h.site_va == 0x1004 && h.op == "PIC LDR+ADD PC"));
     }
 }
