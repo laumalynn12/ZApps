@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(parsed.entry_va, 0x1020);
         // Only thumb_fn should remain in user symbols ($a/$t.0/$d filtered out).
         assert_eq!(parsed.symbols.len(), 1);
-        assert_eq!(parsed.symbols[0].raw_name, "thumb_fn");
+        assert_eq!(parsed.symbols[0].raw_name(&arm, &parsed), "thumb_fn");
         assert_eq!(parsed.symbols[0].va, 0x1010);
         assert_eq!(parsed.arm_mode_at(0x1000), ArmMode::Arm);
         assert_eq!(parsed.arm_mode_at(0x1010), ArmMode::Thumb);
