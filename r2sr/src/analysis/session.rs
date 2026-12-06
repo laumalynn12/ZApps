@@ -20,8 +20,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::BufWriter;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+const DECOMP_CACHE_CAP: usize = 32;
 
 pub struct AnalysisSession {
     pub mmap: Mmap,
@@ -33,6 +36,9 @@ pub struct AnalysisSession {
     is_enriched: AtomicBool,
     enrich_started: AtomicBool,
     cfg_cache: Mutex<VecDeque<(u64, Arc<FunctionCfg>)>>,
+    decomp_cache: Mutex<VecDeque<((u64, bool, usize), String)>>,
+    export_cancel: AtomicBool,
+    export_progress: AtomicUsize,
 }
 
 impl AnalysisSession {
@@ -135,6 +141,9 @@ impl AnalysisSession {
             is_enriched: AtomicBool::new(eager_enrich),
             enrich_started: AtomicBool::new(eager_enrich),
             cfg_cache: Mutex::new(VecDeque::with_capacity(16)),
+            decomp_cache: Mutex::new(VecDeque::with_capacity(DECOMP_CACHE_CAP)),
+            export_cancel: AtomicBool::new(false),
+            export_progress: AtomicUsize::new(0),
         })
     }
 
@@ -945,6 +954,108 @@ impl AnalysisSession {
             Cow::Borrowed(s) => Some(demangle_raw_with_scratch(s, scratch)),
             Cow::Owned(s) => Some(Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned())),
         }
+    }
+
+    #[inline]
+    pub(crate) fn lookup_string_pub(&self, va: u64) -> Option<&StringEntry> {
+        self.lookup_string(va)
+    }
+
+    #[inline]
+    pub(crate) fn lookup_symbol_pub(&self, va: u64) -> Option<Cow<'_, str>> {
+        self.lookup_symbol_cow(va)
+    }
+
+    pub(crate) fn get_cached_decomp(&self, va: u64, addr_comments: bool, max_insns: usize) -> Option<String> {
+        let key = (va, addr_comments, max_insns);
+        let mut guard = self.decomp_cache.lock().ok()?;
+        let pos = guard.iter().position(|(k, _)| *k == key)?;
+        let entry = guard.remove(pos)?;
+        guard.push_back(entry);
+        guard.back().map(|(_, s)| s.clone())
+    }
+
+    pub(crate) fn put_cached_decomp(&self, va: u64, addr_comments: bool, max_insns: usize, code: String) {
+        let key = (va, addr_comments, max_insns);
+        if let Ok(mut guard) = self.decomp_cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                guard.remove(pos);
+            } else if guard.len() >= DECOMP_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((key, code));
+        }
+    }
+
+    pub fn decompile_function(&self, va: u64, flags: i32) -> Result<String, String> {
+        let opts = crate::decomp::DecompOpts {
+            addr_comments: (flags & 1) != 0,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        crate::decomp::decompile(self, va, &opts, &cancel)
+    }
+
+    #[cfg(unix)]
+    pub fn export_all_fd(
+        &self,
+        raw_fd: i32,
+        flags: i32,
+        filter_kind: i32,
+        range_start: u64,
+        range_end: u64,
+    ) -> i32 {
+        use std::os::fd::FromRawFd;
+        if raw_fd < 0 {
+            return -1;
+        }
+        // Take ownership of detached fd so OS descriptor always closes on drop.
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let opts = crate::decomp::DecompOpts {
+            addr_comments: (flags & 1) != 0,
+            ..Default::default()
+        };
+        let filter = match filter_kind {
+            1 => crate::decomp::ExportFilter::NamedOnly,
+            2 => crate::decomp::ExportFilter::Range(range_start, range_end),
+            _ => crate::decomp::ExportFilter::All,
+        };
+        self.export_cancel.store(false, Ordering::Release);
+        self.export_progress.store(0, Ordering::Release);
+        match crate::decomp::export_all(
+            self,
+            &mut writer,
+            &opts,
+            &self.export_cancel,
+            &self.export_progress,
+            filter,
+        ) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn export_all_fd(
+        &self,
+        _raw_fd: i32,
+        _flags: i32,
+        _filter_kind: i32,
+        _range_start: u64,
+        _range_end: u64,
+    ) -> i32 {
+        -3
+    }
+
+    #[inline]
+    pub fn export_progress(&self) -> usize {
+        self.export_progress.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn export_cancel(&self) {
+        self.export_cancel.store(true, Ordering::Release);
     }
 
     #[inline]

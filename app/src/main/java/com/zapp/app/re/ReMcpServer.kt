@@ -43,6 +43,7 @@ class ReMcpServer(
         fun disasmWindowText(startVa: Long, count: Int): String
         fun inspectCfgText(targetVa: Long): String
         fun inspectDataflowText(targetVa: Long): String
+        fun decompileFunctionText(targetVa: Long, addrComments: Boolean = false): String
         fun offsetToVaText(fileOffset: Long): String
     }
 
@@ -579,6 +580,28 @@ class ReMcpServer(
                         ?: return toolResult("Invalid or missing 'va' address", isError = true)
                     backend.inspectDataflowText(va)
                 }
+                "decompile_function" -> {
+                    val va = parseVaArg(args["va"] ?: args["address"])
+                        ?: return toolResult("Invalid or missing 'va' address", isError = true)
+                    val addrCmt = args["addr_comments"] == true
+                    val full = backend.decompileFunctionText(va, addrCmt)
+                    val offset = asInt(args["offset_line"], 0).coerceAtLeast(0)
+                    val limit = asInt(args["max_lines"], 300).coerceIn(1, 500)
+                    val lines = full.lines()
+                    if (offset == 0 && lines.size <= limit) {
+                        full
+                    } else if (offset >= lines.size) {
+                        "// End of pseudo-code (${lines.size} total lines at ${ReTsvParser.formatHex(va)})"
+                    } else {
+                        val end = (offset + limit).coerceAtMost(lines.size)
+                        buildString {
+                            appendLine("// lines ${offset + 1}..$end of ${lines.size}")
+                            for (i in offset until end) {
+                                appendLine(lines[i])
+                            }
+                        }
+                    }
+                }
                 "offset_to_va" -> {
                     val off = parseVaArg(args["file_offset"] ?: args["offset"])
                         ?: return toolResult("Invalid or missing 'file_offset'", isError = true)
@@ -698,6 +721,17 @@ class ReMcpServer(
             desc = "Run cross-block dataflow over function CFG to recover indirect calls (GOT/vtable), call arguments, struct field accesses, and return value.",
             props = mapOf(
                 "va" to mapOf("type" to "string", "description" to "Address inside target function (hex)"),
+            ),
+            required = listOf("va"),
+        ),
+        toolSchema(
+            name = "decompile_function",
+            desc = "Generate lightweight C-like pseudo-code for a function at the given VA (read-only, cached LRU, optional line paging).",
+            props = mapOf(
+                "va" to mapOf("type" to "string", "description" to "Function VA or address inside function (hex e.g. 0x1a2b30)"),
+                "addr_comments" to mapOf("type" to "boolean", "description" to "Append // 0xVA comments on statements (default false)"),
+                "offset_line" to mapOf("type" to "integer", "description" to "Optional 0-based line offset for large functions"),
+                "max_lines" to mapOf("type" to "integer", "description" to "Max lines 1..500 per call (default 300)"),
             ),
             required = listOf("va"),
         ),
@@ -997,6 +1031,14 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
                 appendLine("  ${a.siteVaHex}: ${a.baseArg}${a.offsetLabel} (${a.widthBytes}B ${a.mode})")
             }
         }
+    }
+
+    override fun decompileFunctionText(targetVa: Long, addrComments: Boolean): String {
+        val flags = if (addrComments) 1 else 0
+        return session.decompileFunction(targetVa, flags)
+            .getOrElse { err ->
+                throw IllegalStateException("Unable to decompile ${ReTsvParser.formatHex(targetVa)}: $err")
+            }
     }
 
     override fun offsetToVaText(fileOffset: Long): String {

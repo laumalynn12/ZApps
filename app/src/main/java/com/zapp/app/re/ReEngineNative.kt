@@ -55,9 +55,30 @@ object ReEngineNative {
     @JvmStatic
     external fun nativeOffsetToVa(handle: Long, fileOffset: Long): Long
 
+    @JvmStatic
     external fun nativeInspectCfg(handle: Long, targetVa: Long): String
 
+    @JvmStatic
     external fun nativeInspectDataflow(handle: Long, targetVa: Long): String
+
+    @JvmStatic
+    external fun nativeDecompileFunction(handle: Long, targetVa: Long, flags: Int): String
+
+    @JvmStatic
+    external fun nativeExportAll(
+        handle: Long,
+        fd: Int,
+        flags: Int,
+        filterKind: Int,
+        rangeStart: Long,
+        rangeEnd: Long,
+    ): Int
+
+    @JvmStatic
+    external fun nativeExportProgress(handle: Long): Int
+
+    @JvmStatic
+    external fun nativeExportCancel(handle: Long)
 }
 
 /**
@@ -128,6 +149,41 @@ class ReSession private constructor(
     fun inspectDataflow(targetVa: Long): FunctionDataflowInfo? = lock.read {
         if (!isOpen) return null
         ReTsvParser.parseFunctionDataflow(ReEngineNative.nativeInspectDataflow(handle, targetVa))
+    }
+
+    fun decompileFunction(targetVa: Long, flags: Int = 0): Result<String> = lock.read {
+        if (!isOpen) return Result.failure(IllegalStateException("Session closed"))
+        val code = ReEngineNative.nativeDecompileFunction(handle, targetVa, flags)
+        if (code.isEmpty()) {
+            val err = ReEngineNative.nativeLastError().ifBlank { "Decompilation failed" }
+            Result.failure(IllegalStateException(err))
+        } else {
+            Result.success(code)
+        }
+    }
+
+    fun exportAll(
+        detachedFd: Int,
+        flags: Int,
+        filterKind: Int,
+        rangeStart: Long = 0L,
+        rangeEnd: Long = 0L,
+    ): Int = lock.read {
+        if (!isOpen) return -1
+        ReEngineNative.nativeExportAll(handle, detachedFd, flags, filterKind, rangeStart, rangeEnd)
+    }
+
+    fun exportProgress(): Int {
+        val h = handle
+        if (closed || h == 0L) return 0
+        return ReEngineNative.nativeExportProgress(h)
+    }
+
+    fun exportCancel() {
+        val h = handle
+        if (!closed && h != 0L) {
+            ReEngineNative.nativeExportCancel(h)
+        }
     }
 
     fun close() {

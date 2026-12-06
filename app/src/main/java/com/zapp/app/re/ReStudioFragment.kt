@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
  */
 class ReStudioFragment : Fragment() {
 
-    private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM }
+    private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM, PSEUDO }
     private enum class FlowKind { CALLERS, CALLEES, DATA_REFS, CFG_BLOCKS, DEEP_CALLS }
 
     private data class NavSpot(val va: Long, val highlightVa: Long, val label: String)
@@ -180,6 +180,28 @@ class ReStudioFragment : Fragment() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val pseudoSaveLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> pseudoController.onSaveUriChosen(uri) }
+
+    private val pseudoExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> pseudoController.onExportUriChosen(uri) }
+
+    private val pseudoController by lazy {
+        PseudoTabController(
+            fragment = this,
+            worker = worker,
+            mainHandler = mainHandler,
+            getBinding = { _binding },
+            getSession = { session },
+            getFallbackVa = { if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L) },
+            launchSaveDocument = { name -> pseudoSaveLauncher.launch(name) },
+            launchExportDocument = { name -> pseudoExportLauncher.launch(name) },
+            onJumpToVa = { targetVa, name -> openPseudoFor(targetVa, name) },
+        )
+    }
+
     private var lastOpenedCachedPath: String = ""
     private var lastOpenedDisplayName: String = ""
 
@@ -205,6 +227,7 @@ class ReStudioFragment : Fragment() {
         setupTabs()
         setupSearchAndFilters()
         setupXrefAndDisasmBars()
+        pseudoController.bindHeaderActions(binding)
         ReMcpController.addListener(mcpStatusListener)
         updateMcpChipUi(ReMcpController.server.status())
 
@@ -265,6 +288,7 @@ class ReStudioFragment : Fragment() {
     override fun onDestroy() {
         super.onDestroy()
         ReMcpController.attachSession(null)
+        pseudoController.shutdown()
         worker.execute { session?.close(); session = null }
         worker.shutdown()
     }
@@ -307,6 +331,7 @@ class ReStudioFragment : Fragment() {
             binding.btnTabSymbols to Tab.SYMBOLS,
             binding.btnTabXrefs to Tab.XREFS,
             binding.btnTabDisasm to Tab.DISASM,
+            binding.btnTabPseudo to Tab.PSEUDO,
         )
         for ((btn, tab) in tabPairs) {
             btn.setOnClickListener { switchTab(tab) }
@@ -603,6 +628,7 @@ class ReStudioFragment : Fragment() {
                         parseMs,
                     )
                     resetSessionViewState()
+                    pseudoController.onSessionChanged()
                     updateLibInfoHeader(sess.displayName, newSummary)
                     refreshActiveTab()
                 }.onFailure { err ->
@@ -748,6 +774,11 @@ class ReStudioFragment : Fragment() {
             return
         }
 
+        if (currentTab == Tab.PSEUDO) {
+            pseudoController.loadOrRestore()
+            return
+        }
+
         val cached = if (currentTab == Tab.XREFS) {
             xrefHistoryCache[xrefTargetVa]?.also { tabListCache[Tab.XREFS] = it }
         } else {
@@ -791,6 +822,7 @@ class ReStudioFragment : Fragment() {
             binding.btnTabSymbols to Tab.SYMBOLS,
             binding.btnTabXrefs to Tab.XREFS,
             binding.btnTabDisasm to Tab.DISASM,
+            binding.btnTabPseudo to Tab.PSEUDO,
         )
         for ((btn, t) in tabs) {
             val active = t == currentTab
@@ -804,6 +836,7 @@ class ReStudioFragment : Fragment() {
             if (currentTab == Tab.FUNCTIONS || currentTab == Tab.SYMBOLS) View.VISIBLE else View.GONE
         binding.rowXrefHeader.visibility = if (currentTab == Tab.XREFS) View.VISIBLE else View.GONE
         binding.panelDisasmHeader.visibility = if (currentTab == Tab.DISASM) View.VISIBLE else View.GONE
+        binding.panelPseudoHeader.visibility = if (currentTab == Tab.PSEUDO) View.VISIBLE else View.GONE
 
         binding.etSearch.hint = when (currentTab) {
             Tab.STRINGS -> getString(R.string.re_search_strings)
@@ -815,7 +848,11 @@ class ReStudioFragment : Fragment() {
         updateFilterButtons()
         updateDisasmScopeUi()
 
-        val targetAdapter = if (currentTab == Tab.DISASM) disasmAdapter else listAdapter
+        val targetAdapter = when (currentTab) {
+            Tab.DISASM -> disasmAdapter
+            Tab.PSEUDO -> pseudoController.adapter
+            else -> listAdapter
+        }
         if (binding.rvContent.adapter !== targetAdapter) {
             binding.rvContent.adapter = targetAdapter
         }
@@ -860,6 +897,11 @@ class ReStudioFragment : Fragment() {
         if (currentTab == Tab.DISASM) {
             val target = if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L)
             loadDisasmInitial(target, disasmHighlightVa, genSnapshot)
+            return
+        }
+
+        if (currentTab == Tab.PSEUDO) {
+            pseudoController.loadOrRestore()
             return
         }
 
@@ -1046,7 +1088,7 @@ class ReStudioFragment : Fragment() {
             }
             res.totalCount to rows
         }
-        Tab.DISASM -> 0 to emptyList()
+        Tab.DISASM, Tab.PSEUDO -> 0 to emptyList()
     }
 
     private fun updateStatusLabel(tab: Tab, total: Int) {
@@ -1061,6 +1103,7 @@ class ReStudioFragment : Fragment() {
             } else {
                 "Linear disasm • tap call / branch / data refs to follow"
             }
+            Tab.PSEUDO -> "Pseudo-code • tap function name to jump"
         }
     }
 
@@ -1147,6 +1190,17 @@ class ReStudioFragment : Fragment() {
             val label = row.comment.ifBlank { row.targetVaHex }
             openXrefsForTarget(row.targetVa, label)
         }
+    }
+
+    private fun openPseudoFor(va: Long, label: String) {
+        if (va == 0L) return
+        mainHandler.removeCallbacks(searchRunnable)
+        saveActiveTabScrollState()
+        disasmStartVa = va
+        disasmHighlightVa = va
+        currentTab = Tab.PSEUDO
+        applyTabChrome()
+        pseudoController.loadOrRestore(va, label)
     }
 
     private fun openXrefsForTarget(targetVa: Long, label: String) {
@@ -1792,6 +1846,7 @@ class ReStudioFragment : Fragment() {
     private fun showRowContextActions(row: ReRowUi) {
         val options = listOf(
             ReDialogOption("Open in Disassembly", row.rightVa, "ASM", R.color.teal),
+            ReDialogOption("Decompile (Pseudo-C)", row.rightVa, "PSEUDO", R.color.magenta),
             ReDialogOption("Find Xrefs To", "Cross-references targeting ${row.rightVa}", "XREF", R.color.pink),
             ReDialogOption("Copy Name / Value", row.primary.take(64), "COPY", R.color.orange),
             ReDialogOption("Copy VA Address", row.rightVa, "HEX", R.color.violet),
@@ -1803,12 +1858,13 @@ class ReStudioFragment : Fragment() {
         ) { which ->
             when (which) {
                 0 -> if (row.va != 0L) navigateToDisasm(row.va, row.va, row.primary, true)
-                1 -> {
+                1 -> if (row.va != 0L) openPseudoFor(row.va, row.primary)
+                2 -> {
                     val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
                     if (target != 0L) openXrefsForTarget(target, row.primary)
                 }
-                2 -> copyToClipboard(row.primary, "value")
-                3 -> copyToClipboard(row.rightVa, "VA")
+                3 -> copyToClipboard(row.primary, "value")
+                4 -> copyToClipboard(row.rightVa, "VA")
             }
         }
     }
@@ -1828,6 +1884,9 @@ class ReStudioFragment : Fragment() {
                 openXrefsForTarget(row.targetVa, row.comment.ifBlank { row.targetVaHex })
             }
         }
+
+        options.add(ReDialogOption("Decompile Function (Pseudo-C)", row.vaHex, "PSEUDO", R.color.magenta))
+        actions.add { openPseudoFor(row.va, "${row.mnemonic} @ ${row.vaHex}") }
 
         options.add(ReDialogOption("Find Xrefs To This Instruction", row.vaHex, "XREF", R.color.pink))
         actions.add { openXrefsForTarget(row.va, "${row.mnemonic} @ ${row.vaHex}") }

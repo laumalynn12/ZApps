@@ -28,6 +28,8 @@ class ReMcpServerTest {
         override fun disasmWindowText(startVa: Long, count: Int) = "Disasm 0x${startVa.toString(16)} x$count"
         override fun inspectCfgText(targetVa: Long) = "CFG 0x${targetVa.toString(16)}"
         override fun inspectDataflowText(targetVa: Long) = "Dataflow 0x${targetVa.toString(16)}"
+        override fun decompileFunctionText(targetVa: Long, addrComments: Boolean) =
+            "// 0x${targetVa.toString(16)} fake\nvoid sub_${targetVa.toString(16)}(void) {\n  return;\n}\n"
         override fun offsetToVaText(fileOffset: Long) = "0x${fileOffset.toString(16)} -> 0x2000"
     }
 

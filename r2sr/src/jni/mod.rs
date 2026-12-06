@@ -314,6 +314,61 @@ pub fn jni_inspect_dataflow(
     to_jstring(&mut env, &out)
 }
 
+pub fn jni_decompile_function(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+    flags: jint,
+) -> jstring {
+    let out = with_session(handle, String::new(), |s| match s.decompile_function(target_va as u64, flags) {
+        Ok(code) => code,
+        Err(err) => {
+            set_error(err);
+            String::new()
+        }
+    });
+    to_jstring(&mut env, &out)
+}
+
+pub fn jni_export_all(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    fd: jint,
+    flags: jint,
+    filter_kind: jint,
+    range_start: jlong,
+    range_end: jlong,
+) -> jint {
+    let Some(session) = get_session(handle) else {
+        #[cfg(unix)]
+        if fd >= 0 {
+            use std::os::fd::FromRawFd;
+            unsafe {
+                drop(std::fs::File::from_raw_fd(fd));
+            }
+        }
+        set_error("Invalid RE session handle.");
+        return -1;
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        session.export_all_fd(fd, flags, filter_kind, range_start as u64, range_end as u64)
+    }));
+    res.unwrap_or_else(|_| {
+        set_error("Native panic during pseudo-code export.");
+        -2
+    })
+}
+
+pub fn jni_export_progress(_env: JNIEnv, _cls: JClass, handle: jlong) -> jint {
+    with_session(handle, 0, |s| s.export_progress().min(i32::MAX as usize) as jint)
+}
+
+pub fn jni_export_cancel(_env: JNIEnv, _cls: JClass, handle: jlong) {
+    with_session(handle, (), |s| s.export_cancel());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

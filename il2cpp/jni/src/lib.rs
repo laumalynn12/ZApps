@@ -363,3 +363,55 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeInspectDataflow
 ) -> jstring {
     r2sr::jni::jni_inspect_dataflow(env, cls, handle, target_va)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeDecompileFunction(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+    flags: jint,
+) -> jstring {
+    r2sr::jni::jni_decompile_function(env, cls, handle, target_va, flags)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeExportAll(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    fd: jint,
+    flags: jint,
+    filter_kind: jint,
+    range_start: jlong,
+    range_end: jlong,
+) -> jint {
+    r2sr::jni::jni_export_all(
+        env,
+        cls,
+        handle,
+        fd,
+        flags,
+        filter_kind,
+        range_start,
+        range_end,
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeExportProgress(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) -> jint {
+    r2sr::jni::jni_export_progress(env, cls, handle)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeExportCancel(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) {
+    r2sr::jni::jni_export_cancel(env, cls, handle);
+}

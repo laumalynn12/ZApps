@@ -16,6 +16,29 @@
     <string name="re_tab_symbols">Symbols</string>
     <string name="re_tab_xrefs">Xrefs</string>
     <string name="re_tab_disasm">Disassembly</string>
+    <string name="re_tab_pseudo">Pseudo</string>
+
+    <string name="re_pseudo_empty_hint">Select a Function or open Disassembly, then switch to Pseudo to decompile</string>
+    <string name="re_pseudo_addr_comments">Addr</string>
+    <string name="re_pseudo_copy">Copy pseudo-code</string>
+    <string name="re_pseudo_save">Save .c file</string>
+    <string name="re_pseudo_share">Share pseudo-code</string>
+    <string name="re_pseudo_export_all">Export all functions</string>
+    <string name="re_pseudo_export_title">Export All Pseudo-code</string>
+    <string name="re_pseudo_export_sub">Streams decompiled C functions directly to a .c file</string>
+    <string name="re_pseudo_filter_range">Range</string>
+    <string name="re_pseudo_addr_comments_off">Address comments: OFF</string>
+    <string name="re_pseudo_addr_comments_on">Address comments: ON</string>
+    <string name="re_pseudo_export_btn">Export…</string>
+    <string name="re_pseudo_cancel">Cancel</string>
+    <string name="re_pseudo_too_large_title">Output exceeds 400 KB</string>
+    <string name="re_pseudo_too_large_msg">Copying large pseudo-code (%1$s) to Android clipboard can exceed Binder limits. Save or Share instead?</string>
+    <string name="re_pseudo_save_btn">Save (.c)</string>
+    <string name="re_pseudo_share_btn">Share</string>
+    <string name="re_pseudo_saved">Saved to file (%1$s)</string>
+    <string name="re_pseudo_export_done">Exported %1$d functions</string>
+    <string name="re_pseudo_export_failed">Export failed (code %1$d)</string>
+    <string name="re_pseudo_exporting">Exporting function #%1$d…</string>
 
     <string name="re_search_strings">Filter strings or VA…</string>
     <string name="re_search_functions">Filter functions or VA…</string>

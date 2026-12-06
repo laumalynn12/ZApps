@@ -208,7 +208,8 @@
             android:id="@+id/btnTabDisasm"
             android:layout_width="0dp"
             android:layout_height="34dp"
-            android:layout_weight="11.2"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="8.8"
             android:background="@drawable/bg_re_tab_inactive"
             android:gravity="center"
             android:maxLines="1"
@@ -218,7 +219,25 @@
             android:textColor="@color/text_secondary"
             android:textStyle="bold"
             app:autoSizeMaxTextSize="11.5sp"
-            app:autoSizeMinTextSize="7sp"
+            app:autoSizeMinTextSize="6.5sp"
+            app:autoSizeStepGranularity="0.5sp"
+            app:autoSizeTextType="uniform" />
+
+        <androidx.appcompat.widget.AppCompatTextView
+            android:id="@+id/btnTabPseudo"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="7.6"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="3dp"
+            android:paddingEnd="3dp"
+            android:text="@string/re_tab_pseudo"
+            android:textColor="@color/text_secondary"
+            android:textStyle="bold"
+            app:autoSizeMaxTextSize="11.5sp"
+            app:autoSizeMinTextSize="6.5sp"
             app:autoSizeStepGranularity="0.5sp"
             app:autoSizeTextType="uniform" />
     </LinearLayout>
@@ -626,6 +645,87 @@
                         android:layout_marginTop="4dp"
                         android:nestedScrollingEnabled="true" />
                 </LinearLayout>
+            </LinearLayout>
+
+            <!-- Pseudo-code Header & Export Toolbar (Pseudo tab only) -->
+            <LinearLayout
+                android:id="@+id/panelPseudoHeader"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvPseudoFuncTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:ellipsize="middle"
+                    android:fontFamily="monospace"
+                    android:singleLine="true"
+                    android:textColor="@color/teal"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnPseudoAddrCmt"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="@drawable/bg_re_tab_inactive"
+                    android:gravity="center"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:text="@string/re_pseudo_addr_comments"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <ImageButton
+                    android:id="@+id/btnPseudoCopy"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="@drawable/bg_re_tab_inactive"
+                    android:contentDescription="@string/re_pseudo_copy"
+                    android:padding="6dp"
+                    android:src="@drawable/ic_paste"
+                    app:tint="@color/teal" />
+
+                <ImageButton
+                    android:id="@+id/btnPseudoSave"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="@drawable/bg_re_tab_inactive"
+                    android:contentDescription="@string/re_pseudo_save"
+                    android:padding="6dp"
+                    android:src="@drawable/ic_save"
+                    app:tint="@color/text_primary" />
+
+                <ImageButton
+                    android:id="@+id/btnPseudoShare"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="@drawable/bg_re_tab_inactive"
+                    android:contentDescription="@string/re_pseudo_share"
+                    android:padding="6dp"
+                    android:src="@drawable/ic_share"
+                    app:tint="@color/orange" />
+
+                <ImageButton
+                    android:id="@+id/btnPseudoExportAll"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:background="@drawable/bg_re_tab_inactive"
+                    android:contentDescription="@string/re_pseudo_export_all"
+                    android:padding="6dp"
+                    android:src="@drawable/ic_export"
+                    app:tint="@color/magenta" />
             </LinearLayout>
 
             <!-- Compact Status Strip (no Prev/Next pagination controls) -->
