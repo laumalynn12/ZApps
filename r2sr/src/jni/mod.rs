@@ -14,7 +14,7 @@ struct SessionSlot {
 
 static SESSION_TABLE: RwLock<Vec<SessionSlot>> = RwLock::new(Vec::new());
 
-/// Process-wide last-error string (audit #60/D2).
+/// Process-wide last-error string.
 ///
 /// Deliberately NOT thread-local: Kotlin reads the error from the thread
 /// that made the failing call, which may differ from the worker thread
@@ -107,7 +107,7 @@ fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     match env.new_string(s) {
         Ok(js) => js.into_raw(),
         Err(_) => {
-            // Audit #60/D2: Kotlin declares every one of these returns as
+            // Kotlin declares every one of these returns as
             // a non-null `String`, so a null on OOM would surface in the
             // caller as an NPE instead of the real failure. Fall back to
             // an empty (still non-null) string; if even that allocation

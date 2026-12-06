@@ -64,7 +64,7 @@ pub enum StructuredItem {
     /// Counted loop `for (init; cond; step) { body }` — only emitted
     /// when the induction variable, its constant init, its header
     /// comparison and its latch increment are all provably the same
-    /// variable (see `try_take_for_parts`).
+    /// variable.
     For {
         init: Stmt,
         cond: Expr,
@@ -167,7 +167,7 @@ struct StructCtx<'a> {
     referenced_labels: BTreeSet<usize>,
     /// While emitting one loop body, the blocks whose `CondBranch`
     /// term has been hoisted into the loop header (`while (cond)`) or
-    /// the loop footer (`do ... while (cond)`): their branch is not
+    /// the loop footer (`do... while (cond)`): their branch is not
     /// printed as an `if`. `continue_to` is the block the region
     /// continues at (`Some` for a header test, `None` for a latch test,
     /// which ends the body). A stack because loop bodies nest; each
@@ -182,9 +182,9 @@ struct SuppressedBranch {
 }
 
 /// What shape a natural loop takes, decided from its header/latch
-/// terminators (Ghidra `ruleBlockWhileDo` / `ruleBlockDoWhile`).
+/// terminators.
 enum LoopForm {
-    /// No provable condition: `while (1) { ... }` with `break`/`goto`.
+    /// No provable condition: `while (1) {... }` with `break`/`goto`.
     Plain,
     /// Header block is a two-way branch: one successor stays in the
     /// loop, the other is the primary exit.
@@ -262,7 +262,7 @@ impl<'a> StructCtx<'a> {
                 .get(&bid)
                 .filter(|_| active_loop.map(|l| l.header != bid).unwrap_or(true));
             if let Some(loop_nodes) = entering_new_loop {
-                // All blocks outside the loop reachable from it (F-3.2).
+                // All blocks outside the loop reachable from it.
                 // `break_target` is the primary exit: the single exit, or
                 // the header's post-dominator when it is an exit, or the
                 // earliest exit in reverse-postorder otherwise.
@@ -275,7 +275,7 @@ impl<'a> StructCtx<'a> {
                 };
                 let mut loop_body = Vec::new();
                 // Hoist the loop condition out of the header (`while (c)`)
-                // or the latch (`do ... while (c)`); otherwise `while (1)`.
+                // or the latch (`do... while (c)`); otherwise `while (1)`.
                 // The header block alone used to be emitted here and the
                 // rest of the body was left to become an island — the
                 // continuation below now emits the whole body in order.
@@ -302,7 +302,7 @@ impl<'a> StructCtx<'a> {
                             );
                         }
                         self.suppressed_branches.pop();
-                        // Counted loop: `i = 0; while (i < N) { ...; i++ }`
+                        // Counted loop: `i = 0; while (i < N) {...; i++ }`
                         // folds to `for (i = 0; i < N; i++)` when the
                         // induction variable is provably the same one.
                         match self.try_take_for_parts(bid, loop_nodes, &cond, &mut loop_body, out) {
@@ -375,7 +375,7 @@ impl<'a> StructCtx<'a> {
                 // The primary exit continues this region; every other
                 // exit is emitted right after it (in scope, in order)
                 // instead of becoming a far-away island reached only by
-                // `goto` (F-3.2). Exits outside this region's merge are
+                // `goto`. Exits outside this region's merge are
                 // left to the island sweep — emitting them here would
                 // put them under the wrong scope.
                 match break_target {
@@ -492,14 +492,14 @@ impl<'a> StructCtx<'a> {
                 ..
             } => {
                 // The loop condition was hoisted into `while (cond)` /
-                // `do ... while (cond)`: this branch is that condition,
+                // `do... while (cond)`: this branch is that condition,
                 // not an `if` — just continue into the loop body (or end
                 // it, for a latch test).
                 if let Some(sup) = self.suppressed_branches.iter().find(|s| s.block == bid) {
                     return sup.continue_to;
                 }
-                // Ghidra `ConditionalJoin`-style: a run of branches to
-                // the same target folds into one `if (c1 || c2 || ...)`.
+                // A run of branches to the same target folds into one
+                // `if (c1 || c2 ||...)`.
                 if let Some(next) = self.try_emit_branch_chain(
                     bid,
                     cond,
@@ -513,7 +513,7 @@ impl<'a> StructCtx<'a> {
                 ) {
                     return next;
                 }
-                // F-3.3: switch bounds check (`cmp; b.hi default` in
+                // Switch bounds check (`cmp; b.hi default` in
                 // this block, fallthrough into a `Switch` block whose
                 // default is the branch target). For a dense switch
                 // the check *is* the default semantics, so emitting
@@ -641,7 +641,7 @@ impl<'a> StructCtx<'a> {
                     .flatten()
                     .filter(|&m| m < self.blocks.len() && m != bid);
                 let inner_stop = merge.or(stop_blk);
-                // F-3.3: emit the default body FIRST. A case target
+                // Emit the default body FIRST. A case target
                 // that shares the default block (Tick: cases 4 and 9
                 // == default) must then become a `goto` to the
                 // default label (via `emit_edge_jump`, since the block
@@ -660,7 +660,7 @@ impl<'a> StructCtx<'a> {
                     if let Some(tb) = *tb_opt {
                         if !self.visited[tb] && Some(tb) != inner_stop {
                             self.emit_region(tb, inner_stop, active_loop, &mut cbody, depth + 1);
-                            // F-3.4: `break` only when the case does not
+                            // `break` only when the case does not
                             // already leave the switch (return / tail-call
                             // / goto / break / continue / indirect jump,
                             // or an empty body that falls through to the
@@ -690,7 +690,7 @@ impl<'a> StructCtx<'a> {
         }
     }
 
-    /// F-3.3: when a `CondBranch` is a switch bounds check — one side
+    /// When a `CondBranch` is a switch bounds check — one side
     /// is a `Switch` block and the other side is exactly that switch's
     /// `default_block` — returns the switch block to continue into
     /// (skipping the `if` that would otherwise swallow the default).
@@ -887,7 +887,7 @@ impl<'a> StructCtx<'a> {
         if !init_ok {
             return None;
         }
-        // All checks passed: take the init out of `out` ...
+        // All checks passed: take the init out of `out`...
         let init_stmt = match out.last_mut() {
             Some(StructuredItem::BlockStmts { stmts, .. }) => stmts.pop(),
             _ => None,
@@ -912,10 +912,10 @@ impl<'a> StructCtx<'a> {
         Some((init_stmt, step_stmt))
     }
 
-    /// Ghidra `ConditionalJoin`-style merge (F-3.1d): a run of
-    /// consecutive two-way branches that all jump to the same target
+    /// Merge of consecutive two-way branches that all jump to
+    /// the same target
     /// `T` — each test falling through to the next — folds into one
-    /// `if (c1 || c2 || ...) { <jump to T> }`, and the region continues
+    /// `if (c1 || c2 ||...) { <jump to T> }`, and the region continues
     /// at the final fall-through destination. Returns `Some(next)` when
     /// a chain was emitted (`next` is the region continuation) and
     /// `None` when no chain matched (caller uses the normal `if`).
@@ -971,7 +971,7 @@ impl<'a> StructCtx<'a> {
                     && self.preds[cur][0] == prev;
                 if !is_link {
                     // Not a link — but it can still be the chain's
-                    // destination: the merged `if (c1 || c2 || ...)`
+                    // destination: the merged `if (c1 || c2 ||...)`
                     // falls through to it, and its statements are
                     // emitted right after (never skipped). This is the
                     // common real-world shape: a run of empty test
@@ -1104,8 +1104,8 @@ impl<'a> StructCtx<'a> {
         }
     }
 
-    /// Emits a collected branch chain (see `try_emit_branch_chain`) and
-    /// returns the region continuation after the final destination.
+    /// Emits a collected branch chain and returns the region
+    /// continuation after the final destination.
     fn emit_branch_chain(
         &mut self,
         chain: Vec<(usize, Expr)>,
@@ -1151,7 +1151,7 @@ impl<'a> StructCtx<'a> {
         }
     }
 
-    /// Whether a `switch` case body needs a trailing `break` (F-3.4):
+    /// Whether a `switch` case body needs a trailing `break` :
     /// only when its last item does not already leave the switch. An
     /// empty body falls through to the next case, so it needs none.
     fn case_needs_break(cbody: &[StructuredItem]) -> bool {
@@ -1178,7 +1178,7 @@ impl<'a> StructCtx<'a> {
     }
 
     /// Every block outside `loop_nodes` that a loop edge can reach
-    /// (F-3.2: a loop may have several exits, not just one).
+    /// (a loop may have several exits, not just one).
     fn loop_exit_blocks(&self, loop_nodes: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut exits = BTreeSet::new();
         for &u in loop_nodes {
@@ -1242,8 +1242,7 @@ impl<'a> StructCtx<'a> {
         false
     }
 
-    /// Decides the loop shape from the header/latch terminators
-    /// (Ghidra `ruleBlockWhileDo` / `ruleBlockDoWhile`).
+    /// Decides the loop shape from the header/latch terminators.
     fn detect_loop_form(
         &self,
         header: usize,
@@ -1257,7 +1256,7 @@ impl<'a> StructCtx<'a> {
         // condition. One successor stays in the loop, the other is the
         // primary exit. The header must have no statements of its own:
         // they run before the test on every iteration in the CFG, but
-        // `while (cond) { <stmts> ... }` tests first — reordering them
+        // `while (cond) { <stmts>... }` tests first — reordering them
         // would change the first iteration whenever a statement feeds
         // the condition. A header that only tests (`cmp` / `cbz`
         // produce no statement) is the common case and is exactly
@@ -1293,7 +1292,7 @@ impl<'a> StructCtx<'a> {
                 }
             }
         }
-        // (b) `do ... while (cond)`: a unique latch block (the only
+        // (b) `do... while (cond)`: a unique latch block (the only
         // non-header block with an edge back to the header) tests the
         // loop condition. The header must not also loop back on itself
         // — that shape belongs to (a) — and the latch must not itself
@@ -1609,7 +1608,7 @@ mod tests {
     #[test]
     fn while_cond_synthesized_from_header() {
         // 0: header (empty, `if (v1 < 10) goto 1 else goto 3`)
-        // 1: body -> 2 ; 2: latch, jump -> 0 ; 3: exit, return.
+        // 1: body -> 2; 2: latch, jump -> 0; 3: exit, return.
         let blocks = vec![
             blk(
                 0,
@@ -1649,7 +1648,7 @@ mod tests {
     #[test]
     fn while_cond_not_synthesized_when_header_has_stmts() {
         // Same shape, but the header computes the tested value
-        // (`v1 = ...` before the test). Hoisting the test above those
+        // (`v1 =...` before the test). Hoisting the test above those
         // statements would change the first iteration, so the loop
         // must stay `while (1)` with the test inside.
         let blocks = vec![
@@ -1690,8 +1689,8 @@ mod tests {
 
     #[test]
     fn do_while_synthesized_from_latch() {
-        // 0: header -> 1 ; 1: body -> 2 ; 2: latch
-        // (`if (v1 != 0) goto 0 else goto 3`) ; 3: exit, return.
+        // 0: header -> 1; 1: body -> 2; 2: latch
+        // (`if (v1 != 0) goto 0 else goto 3`); 3: exit, return.
         let blocks = vec![
             blk(
                 0,
@@ -1734,8 +1733,8 @@ mod tests {
 
     #[test]
     fn for_loop_synthesized_from_counted_pattern() {
-        // 0: `v1 = 0` -> 1 ; 1: header (`if (v1 < 10) goto 2 else 4`)
-        // 2: body -> 3 ; 3: latch (`v1 = v1 + 1`) -> 1 ; 4: exit.
+        // 0: `v1 = 0` -> 1; 1: header (`if (v1 < 10) goto 2 else 4`)
+        // 2: body -> 3; 3: latch (`v1 = v1 + 1`) -> 1; 4: exit.
         let blocks = vec![
             blk(
                 0,
@@ -1790,9 +1789,9 @@ mod tests {
     fn branch_chain_merges_to_or() {
         // BuyAmmoPistol shape (0x32BB0A0-0x32BB0B8): four branches to
         // the same target 5, each falling through to the next test.
-        // 0: entry -> 1 ; 1: `x0 == 0 -> 5 else 2`
-        // 2: `x1 != 0 -> 5 else 3` ; 3: `x2 == 0 -> 5 else 4`
-        // 4: `x3 != 0 -> 5 else 6` ; 5: target ; 6: fall-through.
+        // 0: entry -> 1; 1: `x0 == 0 -> 5 else 2`
+        // 2: `x1 != 0 -> 5 else 3`; 3: `x2 == 0 -> 5 else 4`
+        // 4: `x3 != 0 -> 5 else 6`; 5: target; 6: fall-through.
         let reg = |r: u8| Expr::Reg { reg: r, bits: 64 };
         let eq0 = |r: u8| Expr::Binary(BinOp::Eq, Box::new(reg(r)), Box::new(Expr::Imm(0)));
         let ne0 = |r: u8| Expr::Binary(BinOp::Ne, Box::new(reg(r)), Box::new(Expr::Imm(0)));
@@ -2140,12 +2139,12 @@ mod tests {
 
     #[test]
     fn switch_bounds_check_does_not_swallow_default() {
-        // F-3.3: a bounds check `if (v9 > 12) goto default else goto
+        // A bounds check `if (v9 > 12) goto default else goto
         // switch` must not be emitted as an `if` that swallows the
         // default block — the switch must print its `default:` arm.
         // 0: bounds check (true -> 2 default, false -> 1 switch)
         // 1: switch (case 0 -> 3, default -> 2)
-        // 2: default body -> 3 ; 3: merge, return.
+        // 2: default body -> 3; 3: merge, return.
         let blocks = vec![
             blk(
                 0,

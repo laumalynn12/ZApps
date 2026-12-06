@@ -10,4 +10,5 @@ path = "src/lib.rs"
 [dependencies]
 capstone = "=0.14.0"
 jni = "0.21"
+memchr = "=2.8.4"
 memmap2 = "0.9"

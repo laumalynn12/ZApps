@@ -26,6 +26,158 @@ pub struct PropResult {
     pub single_def_vars: HashSet<u32>,
 }
 
+// Drop trailing call arguments no register justifies. An argument
+// register counts only when it was defined earlier in the function
+// or belongs to the function's own parameter set (an entry-live
+// register actually read outside call arguments). Only a trailing
+// run is dropped, so the arguments that stay keep their positions.
+// With no parameter set at all (a pure forwarder), the arguments
+// are left alone. Tail calls are never trimmed: forwarding all
+// arguments is what a wrapper does.
+fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
+    let n = blocks.len();
+    if n == 0 {
+        return;
+    }
+    // Parameter set: GPR argument registers read anywhere except as
+    // a `Stmt::Call` argument (those reads are the circularity this
+    // trim breaks: an argument register passed to a call is not, by
+    // that alone, a parameter of this function).
+    let mut param_set = [false; 8];
+    {
+        let mut usage = [ArgUsage::default(); 8];
+        let collect = |e: &Expr, usage: &mut [ArgUsage; 8]| e.collect_arg_usage(usage);
+        for blk in blocks.iter() {
+            for st in &blk.stmts {
+                match st {
+                    Stmt::Assign { dst, src, .. } => {
+                        match dst {
+                            LVal::Field { base, .. } => collect(base, &mut usage),
+                            LVal::Mem { addr, .. } => collect(addr, &mut usage),
+                            _ => {}
+                        }
+                        collect(src, &mut usage);
+                    }
+                    Stmt::Call { .. } => {}
+                    Stmt::Return { value: Some(v), .. } => collect(v, &mut usage),
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                BlockTerm::CondBranch { cond, .. } => collect(cond, &mut usage),
+                BlockTerm::Switch { index, .. } => collect(index, &mut usage),
+                BlockTerm::Return { value: Some(v), .. } => collect(v, &mut usage),
+                BlockTerm::TailCall { args, .. } => {
+                    for a in args {
+                        collect(a, &mut usage);
+                    }
+                }
+                BlockTerm::IndirectJump { target, .. } => collect(target, &mut usage),
+                _ => {}
+            }
+        }
+        for (i, u) in usage.iter().enumerate() {
+            param_set[i] = u.used_as_ptr || u.read_32 || u.read_64;
+        }
+    }
+    if !param_set.iter().any(|b| *b) {
+        return;
+    }
+    // Definitions reaching each block: plain assignments, call
+    // results, and `asm` clobbers only (no call-clobber mask: a
+    // clobbered register holds no value this function produced).
+    let mut blk_def = vec![0u32; n];
+    for (i, b) in blocks.iter().enumerate() {
+        let mut d = 0u32;
+        for st in &b.stmts {
+            match st {
+                Stmt::Assign {
+                    dst: LVal::Reg { reg, .. },
+                    ..
+                } if *reg < 31 => d |= 1u32 << *reg,
+                Stmt::Call {
+                    ret_reg: Some(rr), ..
+                } if *rr < 31 => d |= 1u32 << *rr,
+                Stmt::Asm { writes, .. } => d |= *writes & 0x1FFF_FFFF,
+                _ => {}
+            }
+        }
+        blk_def[i] = d;
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for e in &cfg.edges {
+        if let Some(tb) = e.to_block {
+            if e.from_block < n && tb < n {
+                preds[tb].push(e.from_block);
+            }
+        }
+    }
+    let mut def_before = vec![0u32; n];
+    for _ in 0..64 {
+        let mut changed = false;
+        for b in 0..n {
+            let mut m = 0u32;
+            for &p in &preds[b] {
+                m |= def_before[p] | blk_def[p];
+            }
+            if m != def_before[b] {
+                def_before[b] = m;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Walk each block in statement order, trimming trailing
+    // unjustified argument registers from every call.
+    for (bi, blk) in blocks.iter_mut().enumerate() {
+        let mut defined = def_before[bi];
+        for st in blk.stmts.iter_mut() {
+            match st {
+                Stmt::Assign {
+                    dst: LVal::Reg { reg, .. },
+                    ..
+                } if *reg < 31 => defined |= 1u32 << *reg,
+                Stmt::Call { ret_reg, args, .. } => {
+                    let mut keep = args.len();
+                    while keep > 0 {
+                        let last = &args[keep - 1];
+                        let keep_it = match last {
+                            // An entry argument is kept only when it
+                            // is a parameter of this function; a
+                            // redefined register would not be
+                            // reported as an entry argument at all.
+                            Expr::Arg { index, .. } if (*index as usize) < 8 => {
+                                param_set[*index as usize]
+                            }
+                            // A bare register placeholder stands for
+                            // whatever the register holds: a value
+                            // defined here, or a parameter.
+                            Expr::Reg { reg, .. } if (*reg as usize) < 8 => {
+                                ((defined >> *reg) & 1) == 1 || param_set[*reg as usize]
+                            }
+                            _ => true,
+                        };
+                        if keep_it {
+                            break;
+                        }
+                        keep -= 1;
+                    }
+                    args.truncate(keep);
+                    if let Some(rr) = ret_reg {
+                        if *rr < 31 {
+                            defined |= 1u32 << *rr;
+                        }
+                    }
+                }
+                Stmt::Asm { writes, .. } => defined |= *writes & 0x1FFF_FFFF,
+                _ => {}
+            }
+        }
+    }
+}
+
 pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> PropResult {
     let n = blocks.len();
     if n == 0 {
@@ -38,6 +190,11 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         };
     }
 
+    // Call arguments the dataflow cannot justify (registers never
+    // defined here and outside this function's parameter set) would
+    // otherwise be counted as parameters by the liveness fallback
+    // below, so they are trimmed before liveness is computed.
+    trim_call_args(cfg, blocks);
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for e in &cfg.edges {
         if let Some(tb) = e.to_block {
@@ -79,25 +236,39 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
 
     // Compute live registers at entry block and return status
     let entry_live: u8 = (live_in[0] & 0xFF) as u8;
-    // F-4.1: `returns_value` is NOT "x0 was ever written" — almost
-    // every function writes x0 (e.g. `void AMan::AddMoney` moves x0
-    // at 0x334D734 before its `blr`). It is "the value reaching the
-    // Return terminator was produced by a non-call definition".
-    // Track, per block, what kind of definition last produced x0:
-    // a plain assignment — or the incoming argument, which is what
-    // a bare `return a1` compiles to — versus a call result. A
-    // trailing call's result is not counted: `void f(){ foo(); }`
-    // and `int f(){ return foo(); }` are indistinguishable from the
-    // IR alone, and the same holds across blocks (AddMoney's
-    // `blr x20` feeds the epilogue block, whose `ret` must stay
-    // void). Note the naive liveness reading ("x0 live-in at the
-    // return block") is wrong here: the synthetic `Return` value
-    // itself counts as a use in `compute_block_use_def`, so every
-    // return block that does not define x0 would look live.
+    // `returns_value` is not "x0 was ever written". It is whether
+    // the value reaching `ret` was computed inside the function by
+    // a plain assignment. A trailing call result does not count:
+    // `void f(){ foo(); }` and `int f(){ return foo(); }` look the
+    // same in the IR. An untouched entry argument does not count
+    // either: a register never defined here just passes through.
+    // A bare `return a1` with no assignment is indistinguishable
+    // from passthrough; that is the cost of the rule. (Liveness
+    // alone cannot decide this: the synthetic `Return` value counts
+    // as a use, so every return block that does not define x0 would
+    // look live.)
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum X0Def {
+        /// x0 was assigned by a plain (non-call) definition inside
+        /// the function — the only kind that counts as a return.
         NonCall,
+        /// x0 was last produced by a call (or an `asm` clobber).
         Call,
+        /// x0 still holds the untouched entry-argument value: no
+        /// definition of x0 anywhere on this path. Pure passthrough
+        /// is not a return value.
+        Entry,
+    }
+    /// Join for the x0 reaching-definition kind: NonCall dominates
+    /// (a path that computed a value), Entry is bottom (a path that
+    /// left x0 untouched yields to the other path), Call joins with
+    /// itself.
+    fn join_x0(a: X0Def, b: X0Def) -> X0Def {
+        match (a, b) {
+            (X0Def::NonCall, _) | (_, X0Def::NonCall) => X0Def::NonCall,
+            (X0Def::Entry, other) | (other, X0Def::Entry) => other,
+            (X0Def::Call, X0Def::Call) => X0Def::Call,
+        }
     }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, ss) in succs.iter().enumerate() {
@@ -106,7 +277,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         }
     }
     let mut entry_kind: Vec<Option<X0Def>> = vec![None; n];
-    entry_kind[0] = Some(X0Def::NonCall);
+    entry_kind[0] = Some(X0Def::Entry);
     let block_exit_kind = |entry: X0Def, b: &LiftedBlock| -> X0Def {
         let mut kind = entry;
         for st in &b.stmts {
@@ -137,9 +308,9 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
             for &p in &preds[b] {
                 if let Some(pk) = entry_kind[p] {
                     let ek = block_exit_kind(pk, &blocks[p]);
-                    joined = Some(match (joined, ek) {
-                        (Some(X0Def::NonCall), _) | (_, X0Def::NonCall) => X0Def::NonCall,
-                        (Some(X0Def::Call), X0Def::Call) | (None, X0Def::Call) => X0Def::Call,
+                    joined = Some(match joined {
+                        None => ek,
+                        Some(j) => join_x0(j, ek),
                     });
                 }
             }
@@ -299,7 +470,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         }
     }
 
-    // 3. Compact renumbering of emitted Var IDs (v1, v2, ...) & param type inference
+    // 3. Compact renumbering of emitted Var IDs (v1, v2,...) & param type inference
     let (compact_var_types, single_def_vars) = compact_var_ids(blocks, &var_types);
     let (param_count, param_kinds) = infer_params(blocks, entry_live, &compact_var_types);
 
@@ -346,19 +517,19 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32) {
                 }
                 def_mask |= 0x0007_FFFF;
             }
-            // F-4.1: the synthetic `Return` value is a real use of x0
-            // for liveness — a return block that does not itself
-            // define x0 then has x0 live-in exactly when the return
-            // value flows in from a predecessor (and a block that
-            // defines x0 masks it, as for any other use-after-def).
+            // The synthetic `Return` value is a real use of x0 for
+            // liveness: a return block that does not define x0 has
+            // x0 live-in exactly when the value flows in from a
+            // predecessor (a block that defines x0 masks it, as for
+            // any other use-after-def).
             Stmt::Return { value: Some(v), .. } => {
                 note_read_expr(v, def_mask, &mut use_mask);
             }
             Stmt::Return { value: None, .. } => {}
-            // Issue #15-part: an `asm(...)` statement defines the
-            // registers in its `writes` mask, so a later read never
-            // reuses a stale value and liveness never treats a
-            // register as live across it.
+            // An `asm(...)` statement defines the registers in its
+            // `writes` mask, so a later read never reuses a stale
+            // value and liveness never treats a register as live
+            // across it.
             Stmt::Asm { writes, .. } => {
                 def_mask |= *writes & 0x1FFF_FFFF;
             }
@@ -719,11 +890,11 @@ fn process_block_ssa(
                 ver_stmts.push(Stmt::Return { va, value: new_val });
             }
             Stmt::Asm { va, text, writes } => {
-                // Issue #15-part: an `asm(...)` defines the registers
-                // in its `writes` mask — a later read must not reuse
-                // the stale SSA slot. An `asm` that mentions an FP
-                // register may write one too, so FP slots are dropped
-                // as well (other `asm`, e.g. barriers, keeps them).
+                // An `asm(...)` defines the registers in its `writes`
+                // mask — a later read must not reuse the stale SSA
+                // slot. An `asm` that mentions an FP register may
+                // write one too, so FP slots are dropped as well
+                // (other `asm`, e.g. barriers, keeps them).
                 for r in 0..31u8 {
                     if (writes & (1u32 << r)) != 0 {
                         cur_slot[r as usize] = RegSlot::Uninit;
@@ -940,7 +1111,7 @@ fn process_block_ssa(
         let mut acc = 0usize;
         barrier_prefix.push(0);
         for st in &ver_stmts {
-            // F-2.5: `Stmt::Asm` is a barrier too. An `asm(...)` statement
+            // `Stmt::Asm` is a barrier too. An `asm(...)` statement
             // may write memory (e.g. `str`/`stlxr`/FP stores that lifting
             // did not model), so a load must not be inlined across it —
             // the re-executed load could observe a different value.
@@ -995,7 +1166,7 @@ fn process_block_ssa(
                         .unwrap_or(Expr::Var { id: vid, bits })
                 })
             };
-            // F-2.6: `Expr::map_vars` returns an expression unchanged when
+            // `Expr::map_vars` returns an expression unchanged when
             // its depth is `>= MAX_EXPR_DEPTH`, so substitution into (or
             // out of) such an expression silently does nothing. Inlining a
             // definition in that case would leave a use pointing at a `Var`
@@ -1228,13 +1399,13 @@ fn simplify_and_recover_idioms(expr: Expr, defs: &HashMap<u32, (usize, Expr, Val
         other => other,
     };
     let folded = fold_constants(rewritten);
-    // F-2.1: a `mov`/`movk` chain such as `Or(And(v, 0xFFFF0000), 0x6667)`
+    // A `mov`/`movk` chain such as `Or(And(v, 0xFFFF0000), 0x6667)`
     // folds to its constant once `v` resolves through `defs`, even though
     // `fold_constants` alone cannot fold it (one side is a `Var`).
     if let Some(v) = eval_const_expr(&folded, defs, 0) {
         return Expr::Imm(v);
     }
-    // F-2.2: the same, for FP constants: `fmov s1, #2.0; fadd s2, s1,
+    // The same, for FP constants: `fmov s1, #2.0; fadd s2, s1,
     // s1` folds to `4.0` once `s1` resolves through `defs`.
     if let Some(fv) = eval_fp_const_expr(&folded, defs, 0) {
         return Expr::FImm(fv);
@@ -1284,7 +1455,7 @@ fn fold_constants(expr: Expr) -> Expr {
             let lhs = fold_constants(*a);
             let rhs = fold_constants(*b);
 
-            // F-2.2: FP constant folding (`fadd`/`fsub`/`fmul`/`fdiv`
+            // FP constant folding (`fadd`/`fsub`/`fmul`/`fdiv`
             // on `FImm` constants). Integer constants are folded just
             // below; the two never mix (an `Imm` operand means the
             // operation is an integer one, even under a float-typed
@@ -1380,7 +1551,7 @@ fn as_const_u64(e: &Expr) -> Option<u64> {
     }
 }
 
-/// FP analogue of `eval_const_expr` (F-2.2): evaluates an expression
+/// FP analogue of `eval_const_expr` : evaluates an expression
 /// to an `f64` constant by resolving FP-typed `Var`s through `defs`.
 /// Only `FImm` leaves count — an integer `Imm` operand never folds
 /// into a float (that would be a bit-pattern reinterpretation, not a
@@ -1434,7 +1605,7 @@ fn eval_fp_const_expr(
 /// and folding pure integer operations. This evaluates `mov`/`movz`/`movk`
 /// chains that `fold_constants` cannot fold because one side is a `Var`:
 /// e.g. `Or(And(Imm(0x66660000), 0xFFFF0000), 0x6667)` evaluates to
-/// `0x66666667` once the `Var` resolves to its `mov` definition (F-2.1).
+/// `0x66666667` once the `Var` resolves to its `mov` definition.
 /// Returns `None` for anything involving memory, calls, args, or values
 /// that are not compile-time constants. Depth-capped, so it always
 /// terminates on SSA def chains.
@@ -1583,7 +1754,7 @@ fn verify_magic_divisor(m: u64, shift: u64, signed: bool) -> Option<i64> {
             return Some(n as i64);
         }
     }
-    // F-2.3: negative magic. `m` as a signed 32-bit value is negative, so
+    // Negative magic. `m` as a signed 32-bit value is negative, so
     // the divisor is negative: `N = -round(2^s / |M|)`, verified against
     // `-ceil(2^s / |N|) == M`.
     if signed {
@@ -1616,7 +1787,7 @@ fn extract_mul_wide_x_and_m<'a>(
     if op != expected {
         return None;
     }
-    // F-2.1: the magic constant is usually built by a `mov`/`movk` chain,
+    // The magic constant is usually built by a `mov`/`movk` chain,
     // so it is not an `Imm` literal — evaluate it through `defs` instead
     // of only accepting a literal operand.
     if let Some(m_val) = eval_const_expr(b, defs, 0) {
@@ -1682,8 +1853,8 @@ fn match_magic_div_expr(
                 None
             }
         }
-        // Issue #38: GCC -O2 signed division emits the sign correction
-        // as a SUBTRACTION instead of the Clang `Add` pair above:
+        // Signed division can emit the sign correction as a
+        // SUBTRACTION instead of the `Add` pair above:
         //   q = (smull(x, M) >> s) - (x >> 31)
         // (e.g. `x / 10`: `smull; asr #35; asr w1, w0, #31; sub w0, w0, w1`).
         // Verified numerically: for `x = -10`, the `Add` form gives -3
@@ -1771,8 +1942,7 @@ fn verify_add_shift_div(m: i32, k: u64, n: i64) -> bool {
     true
 }
 
-/// Matches the LLVM signed-division shape (issue #39-part companion
-/// to #38):
+/// Matches the signed-division shape:
 ///   `smull x8, w0, w9; lsr x8, x8, #32; add w8, w0, w8; asr w8, w8, #k;
 ///    add w8, w8, w0, lsr #31`
 /// i.e. `q = ((x + (prod >> 32)) >> k) + (x >> 31)`, where `prod` is
@@ -2290,12 +2460,12 @@ fn infer_params(
         if used {
             highest_used = i + 1;
         }
-        // F-4.2: FP argument registers (`sN`/`dN`) type the parameter
+        // FP argument registers (`sN`/`dN`) type the parameter
         // `float`/`double`. A slot read both as an integer and as a
-        // float is ambiguous (AAPCS keeps separate GPR/FP arg
-        // sequences, this table has one slot per register number);
-        // the FP reading wins, since an integer reading of the same
-        // number usually comes from the `wN` half of an FP value.
+        // float is ambiguous (one slot per register number, while
+        // the ABI keeps separate GPR/FP arg sequences); the FP
+        // reading wins, since an integer reading of the same number
+        // usually comes from the `wN` half of an FP value.
         kinds[i] = if u.used_as_ptr {
             ParamKind::Ptr
         } else if u.read_f32 && !u.read_f64 {
@@ -2521,7 +2691,7 @@ mod tests {
 
     #[test]
     fn fp_folding_fadd_fmul_fsub_fdiv() {
-        // F-2.2: `fmov s1, #2.0; fadd s2, s1, s1` folds to `4.0`,
+        // `fmov s1, #2.0; fadd s2, s1, s1` folds to `4.0`,
         // then `fmul`/`fsub`/`fdiv` on the folded constants fold too.
         // The stores keep every value alive (a bare FP result would
         // be dead-store-eliminated before it could be observed).
@@ -2548,7 +2718,7 @@ mod tests {
 
     #[test]
     fn fp_literal_pool_decodes_float_not_int_bits() {
-        // F-2.2: a literal-pool entry holding `2.0f` (`0x40000000`)
+        // A literal-pool entry holding `2.0f` (`0x40000000`)
         // must decode to the float `2.0`, never `Imm(1073741824)`.
         // `ldr s0, =0x1014; fadd s1, s0, s0; str s1, [sp, #8]; ret`.
         let words: [u32; 6] = [
@@ -2572,7 +2742,7 @@ mod tests {
 
     #[test]
     fn fp_mov_bit_transfer_decodes_float() {
-        // F-2.2: `mov w0, #0x3f800000; fmov s0, w0` is the float
+        // `mov w0, #0x3f800000; fmov s0, w0` is the float
         // `1.0f`, so `fadd s1, s0, s0` folds to `2.0`.
         let words: [u32; 5] = [
             0x52a7_f000, // movz w0, #0x3f80, lsl #16  (0x3f800000)
@@ -2594,7 +2764,7 @@ mod tests {
 
     #[test]
     fn cset_produces_bool_type() {
-        // F-4.2: a `cset` result is a condition — typed `bool`, not `int`.
+        // A `cset` result is a condition — typed `bool`, not `int`.
         // The value is stored twice so its assignment survives
         // single-use inlining and can be observed.
         let words: [u32; 5] = [
@@ -2619,7 +2789,7 @@ mod tests {
 
     #[test]
     fn fp_arg_param_is_float_and_double() {
-        // F-4.2: an `s0` parameter prints as `float`, a `d0` one as `double`.
+        // An `s0` parameter prints as `float`, a `d0` one as `double`.
         let (blocks, prop) = run_through_prop_full(&[
             0x1e21_2800, // fadd s0, s0, s1
             0xbd00_0be0, // str s0, [sp, #8]
@@ -2716,9 +2886,8 @@ mod tests {
 
     #[test]
     fn returns_value_is_reaching_def_kind_not_ever_written() {
-        // F-4.1, AddMoney shape: x0 is written (`mov x0, x19`) and a
-        // call clobbers it, but nothing carries a value to `ret` —
-        // the function returns void.
+        // x0 is written, then a call clobbers it, but nothing
+        // carries a value to `ret` — the function returns void.
         let mut blocks = vec![LiftedBlock {
             id: 0,
             start_va: 0x1000,
@@ -2823,12 +2992,12 @@ mod tests {
             "value carried across blocks to `ret` must return a value"
         );
 
-        // AddMoney shape across blocks: block 0 ends with a call
-        // that defines x0; block 1 is just the epilogue + `ret`.
-        // The call's result must not count as a return value, even
-        // though x0 is "live" at the `ret` (the synthetic `Return`
-        // use makes it look live — that reading is exactly the bug
-        // this rule fixes).
+        // Cross-block shape: block 0 ends with a call that defines
+        // x0; block 1 is just the epilogue + `ret`. The call's
+        // result must not count as a return value, even though x0
+        // is "live" at the `ret` (the synthetic `Return` use makes
+        // it look live — that reading is exactly the bug this rule
+        // fixes).
         let mut blocks4 = vec![
             LiftedBlock {
                 id: 0,
@@ -2868,11 +3037,195 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_entry_arg_is_not_a_return_value() {
+        // x0 is read (copied to x1) but never defined anywhere: the
+        // value reaching `ret` is the untouched entry argument, so
+        // the function returns void and `return x0` is stripped.
+        let mut blocks = vec![LiftedBlock {
+            id: 0,
+            start_va: 0x1000,
+            end_va: 0x1010,
+            stmts: vec![Stmt::Assign {
+                va: 0x1000,
+                dst: LVal::Reg { reg: 1, bits: 64 },
+                src: Expr::Arg { index: 0, bits: 64 },
+                ty: ValType::I64,
+            }],
+            term: BlockTerm::Return {
+                va: 0x1004,
+                value: Some(Expr::Reg { reg: 0, bits: 64 }),
+            },
+            regs_read: 0,
+            regs_written: 0,
+        }];
+        let prop = propagate_hand_built(&mut blocks, vec![]);
+        assert!(
+            !prop.returns_value,
+            "untouched entry x0 reaching `ret` must be void"
+        );
+        assert!(
+            matches!(blocks[0].term, BlockTerm::Return { value: None, .. }),
+            "return x0 must be stripped for a void function: {:?}",
+            blocks[0].term
+        );
+    }
+
+    #[test]
+    fn call_args_trim_to_defined_or_parameter_registers() {
+        // Only x0 and x1 are read outside calls, so a call that was
+        // lifted with six argument registers keeps just two, and the
+        // function has two parameters.
+        let mut blocks = vec![LiftedBlock {
+            id: 0,
+            start_va: 0x1000,
+            end_va: 0x1020,
+            stmts: vec![
+                Stmt::Assign {
+                    va: 0x1000,
+                    dst: LVal::Reg { reg: 1, bits: 64 },
+                    src: Expr::Arg { index: 0, bits: 64 },
+                    ty: ValType::I64,
+                },
+                Stmt::Assign {
+                    va: 0x1004,
+                    dst: LVal::Reg { reg: 2, bits: 64 },
+                    src: Expr::Arg { index: 1, bits: 32 },
+                    ty: ValType::I64,
+                },
+                Stmt::Call {
+                    va: 0x1008,
+                    ret_reg: Some(0),
+                    ret_var: None,
+                    target_va: None,
+                    target: "Callee".to_string(),
+                    args: (0..6).map(|i| Expr::Arg { index: i, bits: 64 }).collect(),
+                    is_tail: false,
+                },
+            ],
+            term: BlockTerm::Return {
+                va: 0x1010,
+                value: Some(Expr::Reg { reg: 0, bits: 64 }),
+            },
+            regs_read: 0,
+            regs_written: 0,
+        }];
+        let prop = propagate_hand_built(&mut blocks, vec![]);
+        assert_eq!(prop.param_count, 2, "only x0/x1 are parameters");
+        let call = blocks[0]
+            .stmts
+            .iter()
+            .find_map(|st| match st {
+                Stmt::Call { args, .. } => Some(args),
+                _ => None,
+            })
+            .expect("call must survive propagation");
+        assert_eq!(
+            call.len(),
+            2,
+            "call must keep only the justified arguments: {call:?}"
+        );
+        assert!(
+            matches!(call[0], Expr::Arg { index: 0, .. })
+                && matches!(call[1], Expr::Arg { index: 1, .. }),
+            "kept arguments must be x0 and x1: {call:?}"
+        );
+    }
+
+    #[test]
+    fn call_args_keep_defined_registers_and_tail_calls() {
+        // A bare register placeholder stands for a value defined
+        // earlier in the function, so it stays an argument; an
+        // unjustified trailing argument after it is still dropped.
+        // A tail call forwards everything untouched.
+        let mut blocks = vec![LiftedBlock {
+            id: 0,
+            start_va: 0x1000,
+            end_va: 0x1010,
+            stmts: vec![
+                Stmt::Assign {
+                    va: 0x1000,
+                    dst: LVal::Reg { reg: 1, bits: 64 },
+                    src: Expr::Arg { index: 0, bits: 64 },
+                    ty: ValType::I64,
+                },
+                Stmt::Assign {
+                    va: 0x1004,
+                    dst: LVal::Reg { reg: 2, bits: 64 },
+                    src: Expr::Imm(7),
+                    ty: ValType::I64,
+                },
+                Stmt::Call {
+                    va: 0x1008,
+                    ret_reg: Some(0),
+                    ret_var: None,
+                    target_va: None,
+                    target: "Callee".to_string(),
+                    args: vec![
+                        Expr::Arg { index: 0, bits: 64 },
+                        Expr::Reg { reg: 2, bits: 64 },
+                        Expr::Arg { index: 3, bits: 64 },
+                    ],
+                    is_tail: false,
+                },
+            ],
+            term: BlockTerm::Return {
+                va: 0x100c,
+                value: Some(Expr::Reg { reg: 0, bits: 64 }),
+            },
+            regs_read: 0,
+            regs_written: 0,
+        }];
+        let prop = propagate_hand_built(&mut blocks, vec![]);
+        let call = blocks[0]
+            .stmts
+            .iter()
+            .find_map(|st| match st {
+                Stmt::Call { args, .. } => Some(args),
+                _ => None,
+            })
+            .expect("call must survive propagation");
+        assert_eq!(
+            call.len(),
+            2,
+            "defined x2 stays, trailing x3 goes: {call:?}"
+        );
+        assert!(
+            matches!(call[0], Expr::Arg { index: 0, .. }),
+            "first kept argument must be x0: {call:?}"
+        );
+        let _ = prop;
+
+        // Wrapper shape: the tail call forwards all three arguments.
+        let mut wrap = vec![LiftedBlock {
+            id: 0,
+            start_va: 0x1000,
+            end_va: 0x1008,
+            stmts: vec![],
+            term: BlockTerm::TailCall {
+                va: 0x1000,
+                target: "Callee".to_string(),
+                target_va: None,
+                args: (0..3).map(|i| Expr::Arg { index: i, bits: 64 }).collect(),
+            },
+            regs_read: 0,
+            regs_written: 0,
+        }];
+        let prop_w = propagate_hand_built(&mut wrap, vec![]);
+        assert_eq!(prop_w.param_count, 3, "wrapper forwards 3 params");
+        match &wrap[0].term {
+            BlockTerm::TailCall { args, .. } => {
+                assert_eq!(args.len(), 3, "tail call keeps all arguments: {args:?}")
+            }
+            t => panic!("expected a tail call term, got {t:?}"),
+        }
+    }
+
+    #[test]
     fn asm_writes_invalidate_stale_register() {
-        // Issue #15-part: an `asm(...)` that writes x9 must invalidate
-        // the SSA slot for x9 — a later read must not reuse the value
-        // from before the `asm`, and x9 must not be live-in to the
-        // block on the strength of that read.
+        // An `asm(...)` that writes x9 must invalidate the SSA slot
+        // for x9 — a later read must not reuse the value from before
+        // the `asm`, and x9 must not be live-in to the block on the
+        // strength of that read.
         let mut blocks = vec![
             LiftedBlock {
                 id: 0,
@@ -2933,8 +3286,8 @@ mod tests {
 
     #[test]
     fn recovers_gcc_sub_div10() {
-        // Issue #38: GCC -O2 `x / 10` emits `Sub(AShr(prod, 35),
-        // AShr(x, 31))` instead of the Clang `Add` pair.
+        // `x / 10` lowers to `Sub(AShr(prod, 35),
+        // AShr(x, 31))` instead of the `Add` pair.
         //   mov w8, #0xCCCD; movk w8, #0xCCCC, lsl #16  (M = 0xCCCCCCCD)
         //   smull x8, w0, w8; asr x9, x8, #35
         //   asr w1, w0, #31; sub w0, w9, w1; ret
@@ -2955,7 +3308,7 @@ mod tests {
 
     #[test]
     fn recovers_llvm_add_shift_div7() {
-        // Issue #39-part: LLVM `x / 7` emits
+        // `x / 7` lowers to
         //   `smull; lsr x8, x8, #32; add w8, w0, w8; asr w8, w8, #2;
         //    add w8, w8, w0, lsr #31`  (M = 0x92492493, signed magic).
         // The `mov w0, w8` returns the quotient so the division
@@ -3009,8 +3362,8 @@ mod tests {
 
     #[test]
     fn stack_slot_spill_reload_share_name() {
-        // Issue #39-part: `str w1, [sp, #8]` / `ldr w0, [sp, #8]`
-        // name the same stable stack local instead of `sp + 8`.
+        // `str w1, [sp, #8]` / `ldr w0, [sp, #8]` name the same
+        // stable stack local instead of `sp + 8`.
         let words: [u32; 3] = [
             0xb900_0be1, // str w1, [sp, #8]
             0xb940_0be0, // ldr w0, [sp, #8]
@@ -3054,7 +3407,7 @@ mod tests {
 
     #[test]
     fn verify_magic_divisors_known_pairs() {
-        // F-2.1/F-2.3 ground truth (checked against Python + real codegen):
+        // (checked against Python + real codegen):
         assert_eq!(verify_magic_divisor(0x6666_6667, 33, true), Some(5));
         assert_eq!(verify_magic_divisor(0x5555_5556, 32, true), Some(3));
         assert_eq!(verify_magic_divisor(0x2492_4925, 32, true), Some(7));
@@ -3064,7 +3417,7 @@ mod tests {
         assert_eq!(verify_magic_divisor(0x6666_6667, 34, true), Some(10));
         // Unsigned magic still works.
         assert_eq!(verify_magic_divisor(0x6666_6667, 33, false), Some(5));
-        // F-2.3: negative magic (LLVM `x / -5`: `mov w8, #0x99999999`).
+        // Negative magic (LLVM `x / -5`: `mov w8, #0x99999999`).
         assert_eq!(verify_magic_divisor(0x9999_9999, 33, true), Some(-5));
         // Bogus pairs must not verify.
         assert_eq!(verify_magic_divisor(0x6666_6667, 32, true), None);
@@ -3077,12 +3430,12 @@ mod tests {
         // Exact bytes of AWeapon::AddAmmo (libUE4.so 0x331AA94), plus
         // `mov w0, w9; ret` so the recovered value is returned:
         //   ldrsw x8, [x0, #820]
-        //   mov w9, #0x66660000; movk w9, #0x6667   ; M = 0x66666667
-        //   add w10, w8, #0x1                        ; x = field + 1
+        //   mov w9, #0x66660000; movk w9, #0x6667; M = 0x66666667
+        //   add w10, w8, #0x1; x = field + 1
         //   smull x9, w10, w9
         //   lsr x11, x9, #63; asr x9, x9, #33
-        //   add w9, w9, w11; add w9, w9, w9, lsl #2 ; q * 5
-        //   sub w9, w10, w9                          ; (x + 1) % 5
+        //   add w9, w9, w11; add w9, w9, w9, lsl #2; q * 5
+        //   sub w9, w10, w9; (x + 1) % 5
         let words: [u32; 12] = [
             0xb9833408, 0x52acccc9, 0x728ccce9, 0x1100050a, 0x9b297d49, 0xd37ffd2b, 0x9361fd29,
             0x0b0b0129, 0x0b090929, 0x4b090149, 0x2a0903e0, 0xd65f03c0,
@@ -3096,7 +3449,7 @@ mod tests {
 
     #[test]
     fn recovers_llvm_div10_div100_and_neg5() {
-        // LLVM/rustc -O codegen (ground truth from aarch64 rustc):
+        // LLVM/rustc -O codegen (from aarch64 rustc):
         //   d10:  smull; asr #34; add (lsr #63)   M = 0x66666667
         let d10: [u32; 6] = [
             0x528ccce8, 0x72acccc8, 0x9b287c08, 0x9362fd09, 0x8b48fd20, 0xd65f03c0,
@@ -3143,7 +3496,7 @@ mod tests {
 
     #[test]
     fn asm_is_barrier_for_load_inlining() {
-        // F-2.5: a single-use load must not be inlined across an `asm(...)`
+        // A single-use load must not be inlined across an `asm(...)`
         // that may write memory; its definition must survive.
         let mut blocks = vec![LiftedBlock {
             id: 0,
@@ -3210,7 +3563,7 @@ mod tests {
 
     #[test]
     fn deep_expr_does_not_dangle_after_inlining() {
-        // F-2.6: v1 is used exactly once, inside an expression whose depth
+        // v1 is used exactly once, inside an expression whose depth
         // is >= MAX_EXPR_DEPTH, where `map_vars` is a no-op. Inlining v1
         // would kill its definition while the use still names it.
         let mut deep: Expr = Expr::Var { id: 1, bits: 64 };

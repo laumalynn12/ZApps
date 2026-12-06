@@ -49,9 +49,9 @@ pub fn demangle_symbol_with_scratch(name: &str, scratch: &mut DemangleScratch) -
         return name.to_string();
     };
     // Reject partial/malformed parses unless trailing bytes are compiler
-    // clone tags (e.g. .part.0 / @plt). The tag is preserved the way
+    // clone tags (e.g..part.0 / @plt). The tag is preserved the way
     // `c++filt` prints it: `@...` verbatim (`f()@plt`), `.part.0` /
-    // `.cold` as ` [clone .part.0]`.
+    // `.cold` as ` [clone.part.0]`.
     let demangled = if parser.pos < parser.buf.len() {
         let rest = parser.buf[parser.pos];
         if rest != b'.' && rest != b'@' {
@@ -366,7 +366,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     saw = true;
                 }
                 _ => {
-                    // A type may be a pack expansion (`Dp ...`) producing
+                    // A type may be a pack expansion (`Dp...`) producing
                     // several parameters (or none, for an empty pack); a
                     // `Dp` token still counts as a parameter being present.
                     // An empty expansion result (a placeholder substitution
@@ -966,7 +966,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 None
             }
-            // A template argument may be a pack expansion (`Dp ...`).
+            // A template argument may be a pack expansion (`Dp...`).
             _ => self.parse_type_multi(),
         }
     }
@@ -1409,9 +1409,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             b'S' => {
                 // A substitution is a complete unqualified name on its
-                // own; a following source name is not a tail (see the
-                // `S` arm of `parse_name`). The one exception is the `St`
-                // prefix, which joins a following name (`std::vector`).
+                // own; a following source name is not a tail. The one
+                // exception is the `St` prefix, which joins a following
+                // name (`std::vector`).
                 let (sub, kind) = self.parse_substitution()?;
                 if kind == SubKind::StdPrefix {
                     if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
@@ -1595,7 +1595,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     /// Parse one type, which may expand to several types when it is a
-    /// parameter-pack expansion (`Dp ...`).
+    /// parameter-pack expansion (`Dp...`).
     fn parse_type_multi(&mut self) -> Option<Vec<String>> {
         if self.peek() == Some(b'D') && self.buf.get(self.pos + 1) == Some(&b'p') {
             self.pos += 2;
@@ -1617,7 +1617,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// operand and the expansion result); one yielding 2+ types pushes
     /// none.
     fn parse_pack_expansion(&mut self) -> Option<Vec<String>> {
-        // Qualifiers on the operand (`DpOT0_`, `DpROT0_`, ...), outermost
+        // Qualifiers on the operand (`DpOT0_`, `DpROT0_`,...), outermost
         // first.
         let mut quals: Vec<u8> = Vec::new();
         while let Some(b) = self.peek() {
@@ -1784,7 +1784,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let resolved = self.parse_template_param(true)?;
                 if self.peek() == Some(b'I') {
                     // Template-id whose template name is a template
-                    // parameter (`T_<args>`, e.g. `TSharedRef<T_<S1_>, ...>`
+                    // parameter (`T_<args>`, e.g. `TSharedRef<T_<S1_>,...>`
                     // in libUE4.so).
                     let (targs, (_, _)) = self.parse_template_args()?;
                     self.last_name = Some(last_name_component(&resolved).to_string());
@@ -2178,7 +2178,7 @@ fn declarator_paren(head: &str) -> Option<usize> {
     if i < end && i > 0 && bytes[i - 1] == b'(' {
         return Some(i - 1);
     }
-    // Member-pointer declarator (`(Class::*)`, `(Class::*&)`, ...): the
+    // Member-pointer declarator (`(Class::*)`, `(Class::*&)`,...): the
     // `*`/`&` run is preceded by `::`; scan back over the class name
     // (which may contain `::` and `<...>`) to find the opening paren.
     if i < end && i >= 2 && bytes[i - 1] == b':' && bytes[i - 2] == b':' {
@@ -2228,7 +2228,7 @@ fn top_level_array_bracket(s: &str) -> Option<usize> {
 
 /// Template-nesting depth (`<` minus `>`) at byte position `pos` of `s`.
 /// Used to tell a top-level declarator apart from one nested inside
-/// template arguments (`TPairInitializer<char16_t const (&) [15], ...>` is
+/// template arguments (`TPairInitializer<char16_t const (&) [15],...>` is
 /// not a reference type, even though it contains `(&) [15]`).
 fn angle_depth_at(s: &str, pos: usize) -> i32 {
     let mut depth = 0i32;
@@ -2464,7 +2464,7 @@ mod tests {
                 ""
             );
         }
-        // Real doubling bomb: f(Pair<T,T>, ...)
+        // Real doubling bomb: f(Pair<T,T>,...)
         let real_bomb = format!("_Z1f4Seed{}", "S_S_".repeat(12));
         let out = demangle_symbol(&real_bomb);
         assert!(out.len() <= 4096);
@@ -2481,7 +2481,7 @@ mod tests {
         );
     }
 
-    /// Audit C1 repros: substitution table must not drift.
+    /// Substitution table must not drift.
     #[test]
     fn substitution_table_does_not_drift() {
         assert_eq!(demangle_symbol("_ZN1N1fE1AS0_"), "N::f(A, A)");
@@ -2499,7 +2499,7 @@ mod tests {
         );
     }
 
-    /// Audit C2: template parameters, char16_t, expressions, lambdas, arrays,
+    /// Template parameters, char16_t, expressions, lambdas, arrays,
     /// variadic, extern-"C", address literals, conversion operators, wchar_t,
     /// decltype / nullptr_t — all with real libUE4.so `.dynsym` names
     /// (expected outputs verified with `c++filt`), except `FY` for which

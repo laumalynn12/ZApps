@@ -1,4 +1,4 @@
-//! Compile-time-ish sync check between Kotlin and Rust (audit #44/D2).
+//! Compile-time-ish sync check between Kotlin and Rust.
 //!
 //! Parses the Kotlin `external fun` declarations in
 //! `app/src/main/java/com/zapp/app/re/` and `.../il2cpp/` and the Rust

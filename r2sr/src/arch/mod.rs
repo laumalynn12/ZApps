@@ -28,7 +28,7 @@ use std::rc::Rc;
 /// interface — do not rename fields or silently change their meaning):
 /// - `reg`: index (0-31) of the first accessed register (load destination /
 ///   store source) in the GPR file; 31 when the accessed register is not a
-///   GPR (e.g. an FP/SIMD register — see `fp_reg` / `is_fp`).
+///   GPR (e.g. an FP/SIMD register).
 /// - `reg2`: second register of `ldp` / `stp` / `ldpsw`, as an index into
 ///   the same register file as `reg` / `fp_reg` (GPR index when `!is_fp`,
 ///   FP index when `is_fp`); `None` for single-register loads/stores.
@@ -147,7 +147,7 @@ pub struct DecodedInsn {
     /// `.inst`/`.hword` fallback mnemonic is still filled so the bytes
     /// stay visible. Deliberate data items (`data_item`) are NOT marked.
     pub decode_failed: bool,
-    /// x86/x86-64 register masks, bit = `x86_gpr_index` (rax=0 .. r15=15):
+    /// x86/x86-64 register masks, bit = `x86_gpr_index` (rax=0.. r15=15):
     /// written/read GPRs, including Mem-operand base/index reads and, for
     /// calls, the System V caller-saved clobber (x86-64: rax, rcx, rdx,
     /// rsi, rdi, r8-r11; x86-32: eax, ecx, edx).
@@ -680,7 +680,7 @@ pub fn decode_instruction_ex(
 }
 
 /// Advances the Thumb IT-block state machine for one streamed
-/// instruction and fixes up its `cond` (audit F6).
+/// instruction and fixes up its `cond`.
 ///
 /// `it` (16-bit `0xBFxx`: firstcond in bits 7-4, mask in bits 3-0)
 /// opens a block of `popcount(mask)` instructions; mask bit 3 is the
@@ -755,8 +755,8 @@ pub fn scan_instructions<F>(
             return;
         };
         // Thumb IT-block state, tracked here because Capstone's `d.cc()`
-        // does not reflect the enclosing IT block in this build (audit
-        // F6). An `it` resets the state; skipping bytes (iter.reset)
+        // does not reflect the enclosing IT block in this build.
+        // An `it` resets the state; skipping bytes (iter.reset)
         // clears it.
         let mut it_left: u8 = 0;
         let mut it_pos: u8 = 0;
@@ -859,7 +859,7 @@ fn extract_decoded(
 
     let Ok(detail) = cs.insn_detail(insn) else {
         // Detail failure: the mnemonic/operands are still usable, but no
-        // consumer may trust the derived flags — mark it (audit F8).
+        // consumer may trust the derived flags — mark it.
         out.decode_failed = true;
         return out;
     };
@@ -1212,7 +1212,7 @@ fn extract_decoded(
             }
             // Per-instruction condition (A32 cond bits; for Thumb IT
             // blocks the condition comes from the `scan_instructions`
-            // state machine, not from `d.cc()` — see `cond`).
+            // state machine, not from `d.cc()`).
             out.cond = arm_cc_code(d.cc() as u32);
             out.is_table_branch = matches!(out.mnemonic.as_str(), "tbb" | "tbh");
             let ops: Vec<capstone::arch::arm::ArmOperand> = d.operands().collect();
@@ -1590,7 +1590,7 @@ fn extract_decoded(
                     }
                 }
             }
-            // Memory operand (audit F7): base/index/scale/disp plus the
+            // Memory operand : base/index/scale/disp plus the
             // operand size as the access width. `shift` carries log2(scale)
             // so the effective index contribution stays `index << shift`,
             // as in `MemOpSummary`'s A64 contract. A missing/non-GPR base
@@ -1754,7 +1754,7 @@ fn extract_decoded(
                     _ => None,
                 });
             }
-            // Loads/stores (audit F8): `lw/sw` and friends, including the
+            // Loads/stores : `lw/sw` and friends, including the
             // compressed `c.lw/c.sw/c.ld/c.sd(+sp)` forms. Width comes from
             // the mnemonic; FP loads/stores (`flw/fld/fsw/fsd`) are not
             // covered — no FP register mapping exists for RISC-V yet.
@@ -1967,7 +1967,7 @@ fn a64_extend_code(ext: Arm64Extender) -> u8 {
     }
 }
 
-/// Shift amount carried by an operand (`lsl #n` / extend `#n` / ...);
+/// Shift amount carried by an operand (`lsl #n` / extend `#n` /...);
 /// 0 when the operand has no shift.
 fn a64_shift_amount(shift: Arm64Shift) -> u32 {
     match shift {
@@ -1981,7 +1981,7 @@ fn a64_shift_amount(shift: Arm64Shift) -> u32 {
 }
 
 /// ARM condition code (0-13) from a Capstone `cc` value. Both the ARM
-/// and AArch64 enums number EQ=1 .. LE=14, AL=15, INVALID=0, so one
+/// and AArch64 enums number EQ=1.. LE=14, AL=15, INVALID=0, so one
 /// mapping serves both; `None` means unconditional (AL/INVALID/NV).
 fn arm_cc_code(cc: u32) -> Option<u8> {
     if (1..=14).contains(&cc) {
@@ -1992,7 +1992,7 @@ fn arm_cc_code(cc: u32) -> Option<u8> {
 }
 
 /// Access width in bytes implied by an ARM32 load/store mnemonic
-/// (audit F6): byte/halfword/doubleword suffixes win over the default
+/// byte/halfword/doubleword suffixes win over the default
 /// word width. Condition suffixes (`ldrbeq`, …) are harmless because the
 /// match is a prefix test. `ldm`/`stm` transfer 4 bytes per register.
 fn arm_mem_width(mnem: &str) -> u8 {
@@ -2252,7 +2252,7 @@ mod tests {
         assert!(dec.toggles_thumb);
         assert_eq!(dec.branch_target, Some(0x1010));
 
-        // Unallocated AArch64 opcode (0x00010000) falls back to 4-byte .inst cleanly.
+        // Unallocated AArch64 opcode (0x00010000) falls back to 4-byte.inst cleanly.
         let bad = decode_instruction_ex(
             Arch::AArch64,
             0x2000,
@@ -2290,7 +2290,7 @@ mod tests {
 
     #[test]
     fn a64_mem_regs_read_write_and_writeback() {
-        // Ground truth from libUE4.so (audit F1/F2):
+        // Observed in libUE4.so:
         // 0x331ab78: ldr x8, [x8, x9, lsl #3]
         let dec = decode_instruction(Arch::AArch64, 0x331ab78, &0xf869_7908u32.to_le_bytes());
         assert_eq!(dec.mnemonic, "ldr");
@@ -2640,7 +2640,7 @@ mod tests {
 
     #[test]
     fn arm_add_pc_imm_form() {
-        // `add r1, pc, #8` -> arm_add_pc, NOT add_imm_pair (audit F6).
+        // `add r1, pc, #8` -> arm_add_pc, NOT add_imm_pair.
         let dec = decode_instruction_ex(
             Arch::Arm,
             0x1000,
@@ -2956,7 +2956,7 @@ mod tests {
 
     #[test]
     fn fixture_arm32_it_block_pop_and_add_pc() {
-        // Ground truth from libUE4_32bit.so (ELF 32-bit ARM, SHA256
+        // From libUE4_32bit.so (ELF 32-bit ARM, SHA256
         // 83005440…): real Thumb IT block, real `pop {…, pc}`, real
         // `add rd, pc, #imm` — VAs verified against
         // arm-linux-gnueabihf-objdump first.

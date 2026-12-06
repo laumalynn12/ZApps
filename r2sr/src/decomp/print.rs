@@ -89,7 +89,7 @@ pub fn render_function(
     let mut all_locals = BTreeSet::new();
     collect_locals_items(&structured.body, &mut all_locals);
 
-    // Top-level single-definition SSA locals can be initialized inline: `<type> v1 = ...;`.
+    // Top-level single-definition SSA locals can be initialized inline: `<type> v1 =...;`.
     // Locals defined inside branches/loops or assigned multiple times are pre-declared at top.
     let mut inline_decls = HashSet::new();
     for item in &structured.body {
@@ -419,7 +419,7 @@ fn write_field_access(
     depth: usize,
 ) {
     if off >= 0 {
-        // F-4.4: `(int)a1->field_0x10` only works because `->` binds
+        // `(int)a1->field_0x10` only works because `->` binds
         // tighter than the cast; parenthesize the whole access so the
         // cast cannot be misread: `(int)(a1->field_0x10)`.
         let cast = if signed {
@@ -461,7 +461,7 @@ fn write_field_access(
 
 fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_arith: bool) {
     if depth >= MAX_PRINT_DEPTH {
-        // F-4.4: a bare `...` is not a valid C expression; print a
+        // A bare `...` is not a valid C expression; print a
         // parenthesized placeholder instead.
         out.push_str("(/* truncated */ 0)");
         return;
@@ -522,7 +522,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
         }
         Expr::Sym { name, .. } => out.push_str(name),
         Expr::Raw(s) => {
-            // F-4.4: a `Raw` string is only printed verbatim when it is
+            // A `Raw` string is only printed verbatim when it is
             // a value, not an identifier: a numeric literal (`2.0`,
             // `0.0`) or an FP/SIMD register name (`s0`, `d3`) — the
             // latter follows the same convention as the bare GPR names
@@ -561,7 +561,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 UnaryOp::LogNot => out.push('!'),
                 UnaryOp::Sxt8 => out.push_str("(int8_t)"),
                 UnaryOp::Sxt16 => out.push_str("(int16_t)"),
-                // F-4.3: `sxtw` sign-extends from bit 31. A bare
+                // `sxtw` sign-extends from bit 31. A bare
                 // `(int64_t)` would zero-extend a `uint32_t` inner
                 // value; `(int64_t)(int32_t)` reinterprets the low 32
                 // bits as signed first, then extends.
@@ -611,7 +611,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
             // `||`: the operands are 0/1-valued, so the value is the
             // same as `|`, and `||` short-circuits left-to-right —
             // exactly the evaluation order of the branch chain the
-            // structurer merged (F-3.1d). `||` binds looser than every
+            // structurer merged. `||` binds looser than every
             // other operator, so a `||` child needs parentheses under
             // any parent that does not itself print as `||`.
             let parent_logical_or =
@@ -694,7 +694,7 @@ fn is_condition_expr(e: &Expr) -> bool {
 }
 
 /// Whether an expression prints as logical `||`: an `Or` whose
-/// operands are both conditions (see `is_condition_expr`).
+/// operands are both conditions.
 fn is_logical_or_expr(e: &Expr) -> bool {
     match e {
         Expr::Binary(BinOp::Or, a, b) => is_condition_expr(a) && is_condition_expr(b),
@@ -792,7 +792,7 @@ fn write_reg(out: &mut String, r: u8) {
 
 /// Whether an `Expr::Raw` string may be printed verbatim: a numeric
 /// literal or an FP/SIMD register name. Anything else is an undefined
-/// identifier or not valid C (see `write_expr`).
+/// identifier or not valid C.
 fn raw_prints_verbatim(s: &str) -> bool {
     is_numeric_literal(s) || is_fp_reg_name(s) || is_stack_addr_name(s)
 }
@@ -866,7 +866,7 @@ fn is_fp_reg_name(s: &str) -> bool {
     s[1..].parse::<u8>().map(|n| n <= 31).unwrap_or(false)
 }
 
-/// Makes a `Raw` string safe to embed in a `/* ... */` comment:
+/// Makes a `Raw` string safe to embed in a `/*... */` comment:
 /// breaks the comment terminator and replaces control characters,
 /// caps length.
 fn sanitize_raw_comment(s: &str) -> String {
@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn sxt32_sign_extends_from_bit_31() {
-        // F-4.3: `(int64_t)` alone would zero-extend a `uint32_t`
+        // `(int64_t)` alone would zero-extend a `uint32_t`
         // inner value; the print must reinterpret the low 32 bits as
         // signed first.
         let e = Expr::Unary(UnaryOp::Sxt32, Box::new(Expr::Var { id: 5, bits: 32 }));
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn raw_prints_comment_placeholder_not_identifier() {
-        // F-4.4: `cond_b.hi` is not valid C at all; `switch_idx` /
+        // `cond_b.hi` is not valid C at all; `switch_idx` /
         // `indirect_target` are undefined identifiers. All print as a
         // comment-marked `0`, keeping the text visible.
         assert_eq!(
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn depth_overflow_prints_parenthesized_placeholder() {
-        // F-4.4: a literal `...` is not a valid C expression.
+        // A literal `...` is not a valid C expression.
         let mut e = Expr::Imm(1);
         for _ in 0..24 {
             e = Expr::Binary(BinOp::Add, Box::new(e), Box::new(Expr::Imm(1)));
@@ -1185,7 +1185,7 @@ mod tests {
 
     #[test]
     fn field_access_cast_wraps_whole_access() {
-        // F-4.4: `(int)a1->field_0x10` only works because `->` binds
+        // `(int)a1->field_0x10` only works because `->` binds
         // tighter than the cast; the cast must wrap the whole access.
         let e = Expr::Field {
             base: Box::new(Expr::Arg { index: 0, bits: 64 }),

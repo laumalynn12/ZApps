@@ -75,7 +75,7 @@ pub struct AnalysisSession {
     decomp_cache: Mutex<VecDeque<(DecompCacheKey, String)>>,
     export_cancel: AtomicBool,
     export_progress: AtomicUsize,
-    /// Shared cancel flag for `decompile_function` (audit #54/E5). The
+    /// Shared cancel flag for `decompile_function`. The
     /// previous code created a throwaway `AtomicBool` per call that no
     /// caller could ever set, so the only guard was the 1500 ms default
     /// timeout in `DecompOpts`. One decompile at a time is assumed (as with
@@ -141,10 +141,14 @@ impl AnalysisSession {
         {
             let _ = mmap.advise(memmap2::Advice::WillNeed);
         }
-        let elf = ElfBinary::parse_fast(&mmap)?;
+        let mut elf = ElfBinary::parse_header(&mmap)?;
+        // The string scan only needs sections/segments, so it runs on a
+        // header-only copy while the symbol phase fills in this one.
+        let scan_elf = elf.clone();
         let (strings, layer1_funcs) = std::thread::scope(|scope| {
-            let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
-            let f_handle = scope.spawn(|| discover_layer1_functions(&elf));
+            let s_handle = scope.spawn(|| scan_strings(&mmap, &scan_elf));
+            elf.complete_symbols(&mmap, false);
+            let layer1_funcs = discover_layer1_functions(&elf);
             // No vtable-map warmup here: the map build costs ~37 ms of
             // CPU (14k `_ZTV` names: allocations + demangle fallbacks),
             // which would come straight out of the <100 ms open budget.
@@ -153,16 +157,13 @@ impl AnalysisSession {
             // are likewise NOT warmed here, for the same reason.
 
             // A panicking worker yields empty partial results rather than
-            // panicking open() (audit #53/E4).
-            (
-                s_handle.join().unwrap_or_default(),
-                f_handle.join().unwrap_or_default(),
-            )
+            // panicking open().
+            (s_handle.join().unwrap_or_default(), layer1_funcs)
         });
 
-        // Enrichment is always deferred (audit #43/E2): running full
-        // discovery (Layer-3 sweep + .eh_frame parse) inside open() can
-        // exceed the 100 ms open budget even for small .so files, and the
+        // Enrichment is always deferred : running full
+        // discovery (Layer-3 sweep +.eh_frame parse) inside open() can
+        // exceed the 100 ms open budget even for small.so files, and the
         // threshold cannot be time-budgeted because discovery is not
         // interruptible. The JNI bridge spawns a background thread that
         // calls run_enrichment() after open; other callers do the same.
@@ -192,7 +193,7 @@ impl AnalysisSession {
 
     #[inline]
     pub fn functions_arc(&self) -> Arc<Vec<FunctionEntry>> {
-        // Recover from a poisoned lock (audit #53/E4) instead of panicking.
+        // Recover from a poisoned lock instead of panicking.
         self.functions
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -205,7 +206,7 @@ impl AnalysisSession {
     }
 
     /// Completes deferred `.eh_frame` + `.text` Layer-3 function discovery.
-    /// This is a blocking call on the calling thread (audit #52/E3: the old
+    /// This is a blocking call on the calling thread (the old
     /// docstring said "in the background", but nothing is spawned here — the
     /// JNI bridge runs it on its own background thread). Guarded by
     /// `enrich_started` so it runs at most once; `is_enriched()` reports
@@ -722,7 +723,7 @@ impl AnalysisSession {
             .map(|f| f.va)
             .unwrap_or(target_va);
         if let Ok(mut guard) = self.cfg_cache.lock() {
-            // True LRU (audit #54/E5): a hit promotes the entry to the back,
+            // True LRU : a hit promotes the entry to the back,
             // like decomp_cache, instead of the old FIFO behaviour where a
             // hit left the entry at the front to be evicted first.
             if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
@@ -1024,7 +1025,7 @@ impl AnalysisSession {
         self.strings.get(idx)
     }
 
-    /// Symbol VA index, built lazily on first use (see the field doc).
+    /// Symbol VA index, built lazily on first use.
     fn symbol_va_index(&self) -> &[(u64, u32)] {
         self.symbol_va_index
             .get_or_init(|| build_symbol_va_index(&self.elf.symbols))
@@ -1128,7 +1129,7 @@ impl AnalysisSession {
             addr_comments: (flags & 1) != 0,
             ..Default::default()
         };
-        // Real cancel handle (audit #54/E5): the flag is cleared here and
+        // Real cancel handle : the flag is cleared here and
         // `cancel_decompile()` sets it, so a caller can abort an in-progress
         // decompile instead of relying only on the 1500 ms default timeout.
         self.decomp_cancel.store(false, Ordering::Release);
@@ -1365,7 +1366,7 @@ mod tests {
 
     #[test]
     fn functions_arc_recovers_from_poisoned_lock() {
-        // Audit #53/E4: a thread that panics while holding the functions
+        // A thread that panics while holding the functions
         // write lock must not make every later query panic in
         // `functions_arc()` — it recovers via `into_inner()`.
         let path = std::env::current_dir().unwrap().join(format!(
@@ -1387,7 +1388,7 @@ mod tests {
 
     #[test]
     fn open_defers_enrichment() {
-        // Audit #43/E2: open() must not run full discovery, so a fresh
+        // Open() must not run full discovery, so a fresh
         // session reports not-enriched until run_enrichment() is called.
         let path = std::env::current_dir().unwrap().join(format!(
             "target/test-defer-minimal-{}.so",
@@ -1404,7 +1405,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn export_all_fd_closes_fd_on_success() {
-        // Audit #60/D2: `export_all_fd` takes ownership of the raw fd via
+        // `export_all_fd` takes ownership of the raw fd via
         // `File::from_raw_fd`, so the descriptor must be closed when the
         // call returns — including on the success path. A minimal-ELF
         // session has no functions, so the export itself is instant.

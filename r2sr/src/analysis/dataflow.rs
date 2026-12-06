@@ -64,12 +64,11 @@ impl AbsVal {
     }
 }
 
-/// Abstract spill-stack capacity (audit #39/F-2.4): the old 16-slot model
+/// Abstract spill-stack capacity: the old 16-slot model
 /// silently evicted the oldest spill in any function with more than 16
 /// live `[sp, #off]` slots. 64 slots covers every function measured on the
-/// ground-truth libUE4.so (see `measures_max_stack_slots_on_fixture`); an
-/// eviction past this bound still sets `stack_evicted` and is reported via
-/// `FunctionDataflow::truncated`, never silently dropped.
+/// libUE4.so fixture; an eviction past this bound still sets `stack_evicted`
+/// and is reported via `FunctionDataflow::truncated`, never silently dropped.
 const ABS_STACK_SLOTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,9 +304,8 @@ pub struct FunctionDataflow {
     /// so partial results are never mistaken for complete ones.
     pub truncated: bool,
     /// Most abstract spill-stack slots simultaneously live in any block
-    /// state of this function (audit #39: proves the [`ABS_STACK_SLOTS`]
-    /// bound against real code; see
-    /// `measures_max_stack_slots_on_fixture`).
+    /// state of this function (proves the [`ABS_STACK_SLOTS`] bound
+    /// against real code).
     pub max_stack_slots: usize,
     pub call_sites: Vec<CallSiteAnalysis>,
     pub struct_accesses: Vec<StructAccess>,
@@ -893,7 +891,7 @@ where
 }
 
 /// Destination FP register of an unhandled FP-arithmetic instruction
-/// (`fadd s0, ...`, `fcvt d2, ...`, ...), parsed from the operand string.
+/// (`fadd s0,...`, `fcvt d2,...`,...), parsed from the operand string.
 /// `fcmp`/`fccmp` write no register and are excluded, as is `fmov`
 /// (handled structurally above). Used to invalidate stale float values.
 fn fp_arith_dest(insn: &DecodedInsn) -> Option<usize> {
@@ -1373,7 +1371,7 @@ mod tests {
         assert!(!df.truncated, "small synthetic function must not truncate");
     }
 
-    /// The ground-truth fixture, parsed with real layer-1 functions.
+    /// The fixture, parsed with real layer-1 functions.
     /// Returns `None` (and skips the test) when the fixture is absent.
     fn fixture() -> Option<(Vec<u8>, ElfBinary, Vec<FunctionEntry>)> {
         let path = "/home/hatch/workspace/fixtures/libUE4.so";
@@ -1419,7 +1417,7 @@ mod tests {
 
     #[test]
     fn resolves_slot_load_from_relative_reloc() {
-        // _ZTV4AMan+0x208 (0x6e27210) lives in .data.rel.ro: the raw file
+        // _ZTV4AMan+0x208 (0x6e27210) lives in.data.rel.ro: the raw file
         // bytes there are 0, so only the RELATIVE reloc yields the real
         // value 0x2fa4e28 (UObject::GetConfigOverridePlatform() const).
         let Some((data, elf, _funcs)) = fixture() else {
@@ -1529,7 +1527,7 @@ mod tests {
             cs.target_label
         );
         assert_eq!(cs.confidence, Confidence::Resolved);
-        // PauseRendering (0x2f7beb4): the chain goes through a .bss object
+        // PauseRendering (0x2f7beb4): the chain goes through a.bss object
         // whose runtime value is statically unknowable, so the site must
         // exist as an indirect `br` with no resolved target.
         let Some(df) = analyze_fixture(0x2f7beb4) else {
@@ -1668,7 +1666,7 @@ mod tests {
     #[test]
     fn marks_truncated_on_stack_eviction() {
         // 65 distinct stack stores overflow the 64-slot spill model
-        // (audit #39: the old 16-slot bound evicted at 17 stores).
+        // (the old 16-slot bound evicted at 17 stores).
         let mut words = Vec::with_capacity(66);
         for i in 0..65u32 {
             // str x0, [sp, #(i*8)]: 0xF9000000 | ((i) << 10) | (31 << 5)
@@ -1701,9 +1699,9 @@ mod tests {
 
     #[test]
     fn measures_max_stack_slots_on_fixture() {
-        // Audit #39/F-2.4: prove the 64-slot bound against real code. Run
-        // cfg + dataflow over a spread sample of ground-truth libUE4.so
-        // layer-1 functions plus the big audit-example functions, and
+        // Prove the 64-slot bound against real code. Run
+        // cfg + dataflow over a spread sample of libUE4.so
+        // layer-1 functions plus the big example functions, and
         // record the high-water mark of simultaneously live spill slots.
         // The bound is safe only if no sampled function evicts (i.e. the
         // max stays below the capacity with headroom to spare).
@@ -1728,7 +1726,7 @@ mod tests {
             })
         };
         // Spread sample: every 113th layer-1 function (covers the whole
-        // file) + the audit-example functions, which are among the largest.
+        // file) + the example functions, which are among the largest.
         let mut sample: Vec<u64> = funcs.iter().step_by(113).take(250).map(|f| f.va).collect();
         for va in [0x331aa94u64, 0x334d700, 0x32bb088, 0x3399ec8, 0x331aae4] {
             sample.push(va);
@@ -1744,10 +1742,10 @@ mod tests {
                 worst_va = *va;
             }
             if df.truncated {
-                // `truncated` also covers the per-block visit cap
-                // (audit #45, not the stack bound): with max_seen below
-                // the capacity no sampled function evicted a spill slot,
-                // so any truncation here is the visit cap, not the stack.
+                // `truncated` also covers the per-block visit cap:
+                // with max_seen below the capacity no sampled function
+                // evicted a spill slot, so any truncation here is the
+                // visit cap, not the stack.
                 visit_cap_truncated += 1;
             }
         }

@@ -30,7 +30,7 @@ pub struct FunctionFlow {
 }
 
 const MAX_XREF_HITS: usize = 500;
-/// ADRP+use window in instructions. Raised from 16 to 64 (audit #7/X1): a
+/// ADRP+use window in instructions. Raised from 16 to 64 : a
 /// real ADRP at 0x2E6FD8C in libUE4.so is first used 17 instructions later,
 /// and hoisted table bases have been seen up to ~260 instructions away. The
 /// parallel-chunk warmup and the prefilter expiry below both read this same
@@ -88,7 +88,7 @@ pub fn step_adrp_state(
         wmask &= wmask - 1;
     }
 
-    // MOV propagation (audit #32/X3): `adrp x8, page; mov x0, x8` carries the
+    // MOV propagation : `adrp x8, page; mov x0, x8` carries the
     // page to x0. Applied after clobber invalidation (the source is only
     // read by the move, so its entry survives) and keeping the original
     // ADRP index so the window still expires ADRP_WINDOW_INSNS after the
@@ -107,7 +107,7 @@ pub fn step_adrp_state(
     resolved
 }
 
-/// Resolves a GOT-indirection (audit #13/X2): when `dva` is a GOT slot, the
+/// Resolves a GOT-indirection : when `dva` is a GOT slot, the
 /// value the loader writes there is the real target. Prefers the relocation
 /// addend (`RelocTable::relocated_value`, which is the only copy of the
 /// target when the raw qword in `.data.rel.ro`/`.got` is 0 in a PIE), and
@@ -240,7 +240,7 @@ pub fn find_xrefs_to(
         target_va
     };
 
-    // 1. Data relocation xrefs (.rel/.rela, Android packed .rela.dyn, .relr.dyn)
+    // 1. Data relocation xrefs (.rel/.rela, Android packed.rela.dyn,.relr.dyn)
     let relocs = elf.relocs(data);
     for key in [target_va, norm_target] {
         if key == 0 {
@@ -261,10 +261,10 @@ pub fn find_xrefs_to(
         }
     }
 
-    // 1b. Raw data-table pointer fallback (audit #33/X4): when the target has
+    // 1b. Raw data-table pointer fallback : when the target has
     // no relocation hits at all (e.g. RELR-style binaries where pointers
     // exist only as raw words in the file, not as relocation addends), scan
-    // pointer-sized words in .data.rel.ro / .rodata / .data for the target
+    // pointer-sized words in.data.rel.ro /.rodata /.data for the target
     // VA. In this libUE4 the relocation path already covers vtable pointers,
     // so this runs only as a fallback.
     let reloc_hits = if relocs.is_empty() {
@@ -320,7 +320,7 @@ pub fn find_xrefs_to(
         return (out, total);
     };
     // GOT page ranges, so the A64 prefilter also decodes ADRP sequences that
-    // point at `.got` / `.got.plt` (GOT-indirection, audit #13/X2).
+    // point at `.got` / `.got.plt` (GOT-indirection).
     let got_ranges: Vec<(u64, u64)> = [".got", ".got.plt"]
         .iter()
         .filter_map(|n| elf.section_by_name(n))
@@ -446,7 +446,7 @@ pub fn find_xrefs_to(
                 }
 
                 if let Some((dva, tag)) = step_adrp_state(&mut adrp_pages, insn_idx, dec) {
-                    // GOT-indirection (audit #13/X2): `adrp; ldr` may resolve
+                    // GOT-indirection : `adrp; ldr` may resolve
                     // to a GOT slot whose relocated value is the real target.
                     if dva == target_va || got_redirect(elf, data, dva) == Some(target_va) {
                         total += 1;
@@ -807,7 +807,7 @@ fn scan_a64_xref_chunk(
                 }
             }
             if let Some((dva, tag)) = step_adrp_state(&mut adrp_pages, idx, &dec) {
-                // GOT-indirection (audit #13/X2): the ADRP+LDR may resolve to
+                // GOT-indirection : the ADRP+LDR may resolve to
                 // a GOT slot whose relocated value is the real target.
                 if record && (dva == target_va || got_redirect(elf, data, dva) == Some(target_va)) {
                     total += 1;
@@ -1185,7 +1185,7 @@ mod tests {
 
     #[test]
     fn finds_adrp_add_xref_17_insns_away() {
-        // Audit #7/X1 ground truth: ADRP x9 at 0x2E6FD8C in libUE4.so is first
+        // ADRP x9 at 0x2E6FD8C in libUE4.so is first
         // used as a base 17 instructions later (ldr q7,[x9,#3984] at
         // 0x2E6FDD0). The old 16-instruction window missed it.
         let adrp_x0_plus2 = 0x9000_0000u32 | (2 << 29);
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn finds_got_indirection_xref() {
-        // Audit #13/X2: `adrp x0, .got; ldr x0, [x0, #0x10]` loads a function
+        // `adrp x0,.got; ldr x0, [x0, #0x10]` loads a function
         // pointer from GOT slot 0x3010, whose RELATIVE reloc addend is the
         // target 0x5000. The raw slot bytes are 0 (PIE), so only the
         // relocation resolves it.
@@ -1266,7 +1266,7 @@ mod tests {
 
     #[test]
     fn step_adrp_state_propagates_mov() {
-        // Audit #32/X3: `adrp x8, 0x3000; mov x0, x8; add x0, x0, #0x20`.
+        // `adrp x8, 0x3000; mov x0, x8; add x0, x0, #0x20`.
         let words = [0xD000_0008u32, 0xAA08_03E0, 0x9100_8000];
         let mut bytes = Vec::new();
         for w in words {
@@ -1291,7 +1291,7 @@ mod tests {
 
     #[test]
     fn finds_register_offset_load_xref_weak() {
-        // Audit #32/X3: `adrp x9, 0x3000; ldr x0, [x9, x8, lsl #3]` resolves
+        // `adrp x9, 0x3000; ldr x0, [x9, x8, lsl #3]` resolves
         // weakly to the table base 0x3000 (the index value is unknown).
         let adrp_x9_plus2 = 0x9000_0000u32 | (2 << 29) | 9;
         let ldr_x0_base9_idx8 = 0xF868_7920u32;
@@ -1319,7 +1319,7 @@ mod tests {
 
     #[test]
     fn finds_raw_data_table_pointer_xref() {
-        // Audit #33/X4 fallback: a raw qword in .data.rel.ro pointing at the
+        // Fallback: a raw qword in.data.rel.ro pointing at the
         // target, with no relocation covering it (RELR-style binary).
         let mut bytes = Vec::new();
         for _ in 0..3 {

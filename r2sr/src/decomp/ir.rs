@@ -779,7 +779,7 @@ pub struct CmpFlags {
     pub lhs: Expr,
     pub rhs: Expr,
     pub is_tst: bool,
-    /// Set for `ccmp`/`ccmn` (F-1.3): `(gate_cc, gate_prev, else_nzcv)`.
+    /// Set for `ccmp`/`ccmn` : `(gate_cc, gate_prev, else_nzcv)`.
     /// The comparison in `lhs`/`rhs` only takes effect when `gate_cc`
     /// holds under `gate_prev` (the flags before the `ccmp`); when the
     /// gate is false the NZCV flags are the 4-bit `else_nzcv` immediate
@@ -911,7 +911,7 @@ pub enum Stmt {
         text: String,
         /// GPR write mask (`a64_regs_written`, bit `r` = `xR` written).
         /// `prop` invalidates these slots so a later read never reuses a
-        /// stale value (F-1.2 / issue #15-part); 0 when unknown.
+        /// stale value; 0 when unknown.
         writes: u32,
     },
 }

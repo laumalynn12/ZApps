@@ -3,7 +3,8 @@
 use crate::arch::{decode_instruction_ex, is_prologue_bytes, scan_raw_insns};
 use crate::binary::demangle::DemangleScratch;
 use crate::binary::elf::{
-    demangle_raw_with_scratch, read_u16, read_u32, Arch, ElfBinary, SymbolKind,
+    demangle_raw_with_scratch, radix_sort_u64_pairs, read_u16, read_u32, Arch, ElfBinary,
+    SymbolKind,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -139,21 +140,56 @@ pub fn discover_layer1_functions(elf: &ElfBinary) -> Vec<FunctionEntry> {
             is_named: true,
         });
     }
-    list.sort_unstable_by(|a, b| {
-        a.va.cmp(&b.va)
-            .then(b.source.priority().cmp(&a.source.priority()))
-            .then(b.size.cmp(&a.size))
-    });
-    list.dedup_by(|b, a| {
-        if a.va == b.va {
-            if a.size == 0 && b.size > 0 {
-                a.size = b.size;
-            }
-            true
-        } else {
-            false
+    // Order by va with a stable radix sort over (va, symbol index)
+    // pairs, then resolve each same-va group with the same winner rule
+    // the comparison sort used: highest priority wins, then largest
+    // size; a size-0 winner takes the size of the first duplicate in
+    // (priority desc, size desc) order that has one.
+    let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(list.len());
+    for (idx, e) in list.iter().enumerate() {
+        pairs.push((e.va, idx as u64));
+    }
+    radix_sort_u64_pairs(&mut pairs);
+    let mut out: Vec<FunctionEntry> = Vec::with_capacity(list.len());
+    let mut i = 0;
+    while i < pairs.len() {
+        let va = pairs[i].0;
+        let mut j = i + 1;
+        while j < pairs.len() && pairs[j].0 == va {
+            j += 1;
         }
-    });
+        if j - i == 1 {
+            out.push(list[pairs[i].1 as usize].clone());
+        } else {
+            let mut best = i;
+            let mut best_prio = 0u8;
+            let mut best_size = 0u64;
+            let mut fill_prio = 0u8;
+            let mut fill_size = 0u64;
+            for k in i..j {
+                let e = &list[pairs[k].1 as usize];
+                let prio = e.source.priority();
+                if e.size > 0 && (prio > fill_prio || (prio == fill_prio && e.size > fill_size)) {
+                    fill_prio = prio;
+                    fill_size = e.size;
+                }
+                // Exact ties keep the first symbol: pairs are in
+                // symbol-index order, so a stable-style first-wins rule.
+                if prio > best_prio || (prio == best_prio && e.size > best_size) {
+                    best = k;
+                    best_prio = prio;
+                    best_size = e.size;
+                }
+            }
+            let mut winner = list[pairs[best].1 as usize].clone();
+            if winner.size == 0 {
+                winner.size = fill_size;
+            }
+            out.push(winner);
+        }
+        i = j;
+    }
+    let mut list = out;
     for i in 0..list.len() {
         if list[i].size == 0 {
             let cur_va = list[i].va;
@@ -199,7 +235,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         });
     }
 
-    // Layer 2: Compiler unwind tables (.eh_frame / .ARM.exidx) + .init/.init_array constructors.
+    // Layer 2: Compiler unwind tables (.eh_frame /.ARM.exidx) +.init/.init_array constructors.
     for unw in elf.unwinds(data) {
         if unw.va == 0 {
             continue;
@@ -248,7 +284,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     let known_count = list.len();
     let mut l3_extra: HashMap<u64, FunctionEntry> = HashMap::new();
 
-    // Layer 3: Linear sweep over executable .text for BL targets & standard prologues.
+    // Layer 3: Linear sweep over executable.text for BL targets & standard prologues.
     let mut text_end_va = 0u64;
     if let Some((text_va, start_off, len)) = elf.text_range() {
         let end_off = start_off.saturating_add(len).min(data.len());
@@ -335,7 +371,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
             }
 
             // Promote weak prologues corroborated by being a BL/B target
-            // (audit #12/F2): a weak `stp` shape at an address that code
+            // A weak `stp` shape at an address that code
             // actually branches to is a function entry, not a mid-function save.
             for va in weak_pro_vas {
                 let delta = va.wrapping_sub(text_va);
@@ -565,8 +601,8 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         }
     }
 
-    // Layer 3b: seed from relocation / data-pointer targets (audit #28/F3).
-    // RELATIVE/ABS64 addends pointing into .text are low-priority CallTarget
+    // Layer 3b: seed from relocation / data-pointer targets.
+    // RELATIVE/ABS64 addends pointing into.text are low-priority CallTarget
     // candidates, filtered by `covered` and by a prologue check at the
     // target (the data pointer itself corroborates a weak prologue shape).
     // Enumerated via RelocTable::relocated_value over pointer slots in
@@ -577,9 +613,9 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         let relocs = elf.relocs(data);
         let mut seeds: Vec<u64> = Vec::new();
         // Only sections that can hold absolute code pointers are scanned:
-        // RELATIVE relocs in this libUE4 live in .data.rel.ro (511k), .got
-        // (58k), .data (4k) and .init_array (618) — none in .rodata,
-        // .eh_frame or .eh_frame_hdr, so scanning those (~17 MB) would be
+        // RELATIVE relocs in this libUE4 live in.data.rel.ro (511k),.got
+        // (58k),.data (4k) and.init_array (618) — none in.rodata,
+        // .eh_frame or.eh_frame_hdr, so scanning those (~17 MB) would be
         // pure waste. Types: PROGBITS (1), INIT_ARRAY (14), FINI_ARRAY (15),
         // PREINIT_ARRAY (16).
         for sec in elf.sections.iter().filter(|s| {
@@ -644,11 +680,11 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         list.dedup_by_key(|f| f.va);
     }
 
-    // Fill missing function sizes using the next function boundary inside .text.
-    // Cap raised to 1 MiB (audit #29/F4: the old 64 KiB cap truncated real
+    // Fill missing function sizes using the next function boundary inside.text.
+    // Cap raised to 1 MiB (the old 64 KiB cap truncated real
     // functions; 3 FDEs in libUE4 exceed 64 KiB). An L1/L2 entry is never cut
     // by a following L3 entry: its boundary is the next L1/L2 entry (or the
-    // end of .text), and only size==0 entries are filled.
+    // end of.text), and only size==0 entries are filled.
     for i in 0..list.len() {
         if list[i].size == 0 {
             let cur_va = list[i].va;
@@ -691,7 +727,7 @@ fn scan_a64_l3_chunk(
         let va = reg_va.wrapping_add((idx * 4) as u64);
 
         // BL (0x25) and unconditional B (0x05) targets are call / tail-call
-        // candidates (audit #11/F1: 5,646 4-byte `b` thunks in libUE4).
+        // candidates (5,646 4-byte `b` thunks in libUE4).
         // B.cond only when its target lies outside every known function (a
         // branch inside a known function is control flow, not a call); the
         // covered-interval filter applied when the bits are harvested drops
@@ -725,10 +761,10 @@ fn scan_a64_l3_chunk(
 
         // Check prologue shape (fast bitwise check first, before the binary
         // search on `covered`). Strong shapes are recorded directly; weak
-        // shapes (audit #12/F2) need corroboration — a following `stp`
+        // shapes need corroboration — a following `stp`
         // within 1-2 instructions here, or being a BL/B target (promoted by
         // the caller from `weak_pro_vas` via `call_bits`). A bare `sub sp`
-        // (audit #49/F6) is additionally corroborated by sitting on a
+        // Is additionally corroborated by sitting on a
         // 16-byte boundary: real function entries are 16-byte aligned far
         // more often than a mid-function stack adjustment is.
         match prologue_class(w) {
@@ -753,18 +789,18 @@ fn scan_a64_l3_chunk(
     }
 }
 
-/// Prologue-word classification for AArch64 (audit #12/F2, #49/F6).
+/// Prologue-word classification for AArch64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrologueClass {
     None,
     /// `stp x29,x30,[sp,#-imm]!` or BTI/PAC words. (A bare `sub sp` is
-    /// deliberately NOT strong: audit #49/F6 counted 53,891 `sub sp`
-    /// words in `.text`, most of them mid-function stack adjustments.)
+    /// deliberately NOT strong: 53,891 `sub sp` words in `.text`, most
+    /// of them mid-function stack adjustments.)
     Strong,
     /// Any other `stp [sp,#-imm]!` register pair, `str x30,[sp,#-imm]!`,
     /// or a bare `sub sp,sp,#imm`. Needs corroboration (a following `stp`
     /// within 1-2 instructions, being a BL/B target, or — for `sub sp`
-    /// only — sitting on a 16-byte boundary) — see `scan_a64_l3_chunk`.
+    /// only — sitting on a 16-byte boundary).
     Weak,
 }
 
@@ -772,20 +808,20 @@ fn prologue_class(w: u32) -> PrologueClass {
     if is_a64_prologue_word(w) {
         return PrologueClass::Strong;
     }
-    // Bare `sub sp,sp,#imm` (audit #49/F6): a stack adjustment on its own
+    // Bare `sub sp,sp,#imm` : a stack adjustment on its own
     // is not a prologue — it is only a WEAK candidate, corroborated by a
     // following frame `stp`, a BL/B target, or 16-byte alignment.
     if is_bare_sub_sp_word(w) {
         return PrologueClass::Weak;
     }
     // Any-pair `stp [sp,#-imm]!`: STP 64-bit pre-index opcode with Rn == SP
-    // (x31) and a negative immediate (the stack grows down). Ground truth:
+    // (x31) and a negative immediate (the stack grows down). :
     // 0xa9be6ffc = `stp x28,x27,[sp,#-32]!` at 0x55AD394 in libUE4.
     if (w & 0xFFC0_0000) == 0xA980_0000 && (w >> 5) & 31 == 31 && (w & 0x0020_0000) != 0 {
         return PrologueClass::Weak;
     }
     // `str x30,[sp,#-imm]!`: STR 64-bit pre-index, Rn == SP, Rt == x30, and
-    // a negative immediate. Ground truth: 0xF81F0FFE in libUE4. (The mask
+    // a negative immediate. : 0xF81F0FFE in libUE4. (The mask
     // clears the imm9 field, so the comparison value has it cleared too.)
     if (w & 0xFFE0_03FF) == 0xF800_03FE && (w & 0x0010_0000) != 0 {
         return PrologueClass::Weak;
@@ -820,7 +856,7 @@ fn weak_prologue_corroborated(slice: &[u8], idx: usize, is_le: bool) -> bool {
 }
 
 /// True when the word(s) at `va` look like a function prologue. Used by
-/// relocation seeding (audit #28/F3), where the data pointer itself is the
+/// relocation seeding, where the data pointer itself is the
 /// corroboration for a weak shape, so strong and weak shapes are both
 /// accepted without a further look-ahead.
 fn has_prologue_at(data: &[u8], elf: &ElfBinary, va: u64) -> bool {
@@ -849,7 +885,7 @@ fn is_a64_prologue_word(w: u32) -> bool {
 }
 
 /// Bare `sub sp,sp,#imm` (64-bit SUB immediate, Rd == Rn == SP).
-/// Classified `Weak`, never `Strong` (audit #49/F6).
+/// Classified `Weak`, never `Strong`.
 #[inline]
 fn is_bare_sub_sp_word(w: u32) -> bool {
     (w & 0xFF80_03FF) == 0xD100_03FF
@@ -1021,7 +1057,7 @@ mod tests {
 
     #[test]
     fn discovers_b_tail_call_and_bcond_targets() {
-        // Audit #11/F1: unconditional `b` targets are tail-call candidates,
+        // Unconditional `b` targets are tail-call candidates,
         // and `b.cond` targets outside any known function are too.
         // 0x1000: B 0x1010 (0x14000004); 0x1020: B.EQ 0x1030 (0x54000080).
         let words = [
@@ -1081,7 +1117,7 @@ mod tests {
 
     #[test]
     fn discovers_any_pair_stp_prologue() {
-        // Audit #12/F2 ground truth: 0x55AD394 in libUE4 starts with
+        // 0x55AD394 in libUE4 starts with
         // `stp x28,x27,[sp,#-32]!` (0xa9be6ffc) followed by
         // `stp x29,x30,[sp,#16]` (0xa9017bfd) — a valid prologue with a
         // register pair other than x29/x30.
@@ -1126,14 +1162,14 @@ mod tests {
 
     #[test]
     fn discovers_str_x30_prologue() {
-        // Audit #12/F2: `str x30,[sp,#-16]!` (0xF81F0FFE) is a weak prologue
+        // `str x30,[sp,#-16]!` (0xF81F0FFE) is a weak prologue
         // on its own (no following `stp`, no BL target), so Layer 3 alone
         // must not invent it — but it is still a prologue shape.
         assert_eq!(prologue_class(0xF81F_0FFE), PrologueClass::Weak);
         assert_eq!(prologue_class(0xA9BE_6FFC), PrologueClass::Weak);
         assert_eq!(prologue_class(0xA9BF_7BFD), PrologueClass::Strong);
         assert_eq!(prologue_class(0xD65F_03C0), PrologueClass::None);
-        // Audit #49/F6: a bare `sub sp,sp,#imm` is Weak, never Strong.
+        // A bare `sub sp,sp,#imm` is Weak, never Strong.
         assert_eq!(prologue_class(0xD100_C3FF), PrologueClass::Weak);
         assert!(is_bare_sub_sp_word(0xD100_C3FF));
         assert!(!is_bare_sub_sp_word(0xA9BF_7BFD));
@@ -1178,7 +1214,7 @@ mod tests {
 
     #[test]
     fn bare_sub_sp_mid_function_is_not_a_function() {
-        // Audit #49/F6: a bare `sub sp,sp,#0x30` in the middle of nowhere —
+        // A bare `sub sp,sp,#0x30` in the middle of nowhere —
         // 8-byte aligned, not followed by a frame `stp`, not a BL target —
         // must not invent a function. Only the real `stp x29,x30` entry
         // at 0x1000 is found.
@@ -1198,7 +1234,7 @@ mod tests {
 
     #[test]
     fn bare_sub_sp_with_corroboration_is_a_function() {
-        // Audit #49/F6: the same bare `sub sp` IS a function entry when
+        // The same bare `sub sp` IS a function entry when
         // corroborated — by a following frame `stp` (0x1000, the
         // AMan::AddMoney shape), by 16-byte alignment (0x1010), or by
         // being a BL target (0x1034).
@@ -1234,7 +1270,7 @@ mod tests {
 
     #[test]
     fn bare_sub_sp_prologues_on_fixture_are_corroborated() {
-        // Audit #49/F6, ground truth: every Layer-3 Prologue entry in the
+        // Every Layer-3 Prologue entry in the
         // real libUE4.so whose first word is a bare `sub sp` must satisfy
         // at least one corroboration — a frame `stp` within 1-2
         // instructions, a BL/B target, or 16-byte alignment. A bare
@@ -1250,7 +1286,7 @@ mod tests {
         let Some((text_va, text_off, text_len)) = elf.text_range() else {
             return;
         };
-        // BL/B/B.cond targets over .text (same decoding as scan_a64_l3_chunk).
+        // BL/B/B.cond targets over.text (same decoding as scan_a64_l3_chunk).
         let mut targets = std::collections::HashSet::new();
         let text_end = text_off.saturating_add(text_len).min(data.len());
         let text = &data[text_off..text_end];
@@ -1308,7 +1344,7 @@ mod tests {
 
     #[test]
     fn seeds_functions_from_relocation_targets() {
-        // Audit #28/F3: a RELATIVE reloc addend pointing at 0x1010 seeds a
+        // A RELATIVE reloc addend pointing at 0x1010 seeds a
         // function there. 0x1010 starts with `str x30,[sp,#-16]!` — a weak
         // prologue with no following `stp` and no BL target, so Layer 3
         // alone does not discover it; the data pointer is the corroboration.
@@ -1365,7 +1401,7 @@ mod tests {
 
     #[test]
     fn function_size_not_capped_at_64kib_and_l3_does_not_cut_l1() {
-        // Audit #29/F4: a 128 KiB function keeps its full size, and an L3
+        // A 128 KiB function keeps its full size, and an L3
         // prologue found inside it (0x1080) does not cut the L1 entry.
         let mut elf = ElfBinary {
             is_64: true,

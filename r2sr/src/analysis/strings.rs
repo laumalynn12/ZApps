@@ -21,7 +21,7 @@ impl StringEncoding {
 pub struct StringEntry {
     pub va: u64,
     pub file_offset: u32,
-    /// Byte length of the string data (audit #50/S3: was `u16`, so any
+    /// Byte length of the string data (was `u16`, so any
     /// string over 65,535 bytes silently truncated; `u32` covers every
     /// realistically scannable section).
     pub byte_len: u32,
@@ -65,11 +65,18 @@ impl StringEntry {
 
 const MIN_STRING_CHARS: usize = 4;
 
+/// Initial capacity for a string buffer scanning `bytes` bytes: about
+/// one string per 128 bytes on typical data, capped to bound
+/// over-allocation on sparse inputs.
+fn initial_strings_capacity(bytes: usize) -> usize {
+    (bytes / 128).min(262_144)
+}
+
 pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
-    let mut results = Vec::new();
     let target_sections = string_sections(data, elf);
 
     let total_bytes: usize = target_sections.iter().map(|&(_, _, s, e)| e - s).sum();
+    let mut results = Vec::with_capacity(initial_strings_capacity(total_bytes));
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -151,7 +158,7 @@ const PARALLEL_SCAN_MIN_BYTES: usize = 1 << 20;
 
 /// One chunk of one section to scan on one thread: `[start, end)` inside
 /// the section starting at `sec_start` (used for VA math). Both bounds are
-/// safe boundaries (see `find_safe_boundary`).
+/// safe boundaries.
 struct ScanChunk {
     sec_idx: u16,
     base_va: u64,
@@ -222,13 +229,13 @@ fn scan_strings_parallel(
     if chunks.len() <= 1 {
         return None;
     }
-    let mut results: Vec<StringEntry> = Vec::new();
+    let mut results: Vec<StringEntry> = Vec::with_capacity(initial_strings_capacity(total));
     let mut ok = true;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(chunks.len());
         for ch in &chunks {
             handles.push(scope.spawn(move || {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(initial_strings_capacity(ch.end - ch.start));
                 scan_ascii_range(
                     data,
                     ch.sec_idx,
@@ -326,8 +333,8 @@ fn is_string_section(name: &str, sh_type: u32, flags: u64) -> bool {
     if is_exec || !is_alloc {
         return false;
     }
-    // Writable sections hold pointers/zeros, not string literals (audit
-    // #31/S2: `.data.rel.ro` alone is 5.8 MB of pointers/zeros, `.got`
+    // Writable sections hold pointers/zeros, not string literals
+    // (`.data.rel.ro` alone is 5.8 MB of pointers/zeros, `.got`
     // 0.46 MB). Only scan a writable section when it is explicitly a
     // string table (SHF_STRINGS).
     let is_write = (flags & 0x1) != 0;
@@ -335,7 +342,7 @@ fn is_string_section(name: &str, sh_type: u32, flags: u64) -> bool {
     if is_write && !is_strings {
         return false;
     }
-    // Exclude STRTAB (3: .dynstr/.strtab), NOBITS (8), SYMTAB/DYNSYM (2/11),
+    // Exclude STRTAB (3:.dynstr/.strtab), NOBITS (8), SYMTAB/DYNSYM (2/11),
     // REL/RELA/RELR (9/4/19), HASH/DYNAMIC/NOTE (5/6/7/0x6..).
     if matches!(
         sh_type,
@@ -382,7 +389,7 @@ fn scan_ascii_range(
 ) {
     let mut i = start;
     // Skip-ahead for failed UTF-16 runs (perf): after a run fails for lack
-    // of a terminator (see `U16Run`), UTF-16 attempts at later positions
+    // of a terminator, UTF-16 attempts at later positions
     // with the same byte parity up to the failure position would only
     // re-walk the same units and fail the same way, so they are skipped.
     // FString attempts and ASCII runs are never skipped — only the UTF-16
@@ -393,7 +400,7 @@ fn scan_ascii_range(
     while i < end {
         if !is_printable_ascii(data[i]) {
             // Try a UE4 length-prefixed FString, then a UTF-16LE run starting
-            // here (audit #30/S1 + S3: UTF-16 detection must not depend on a
+            // here (UTF-16 detection must not depend on a
             // preceding 1-char ASCII run). The UTF-16 attempt is guarded to
             // first units with a zero high byte (an ASCII-range or Latin-1
             // lead character): without the guard, the NUL byte that separates
@@ -440,9 +447,9 @@ fn scan_ascii_range(
         }
         let run_len = i - run_start;
         let null_terminated = i < end && data[i] == 0;
-        // Audit #50/S3 off-by-one: a run that reaches the end of the
+        // Off-by-one: a run that reaches the end of the
         // section is terminated by the section itself, just like a UTF-16
-        // run (see `scan_utf16le_run`); the old code only accepted an
+        // run; the old code only accepted an
         // unterminated run of >= 8 chars, so a 4-7 char ASCII string at
         // the very end of a section was silently dropped.
         let at_section_end = i >= end;
@@ -463,13 +470,13 @@ fn scan_ascii_range(
             // First unit of a UTF-16LE string (e.g. `H\0\xe9\0...`): try the
             // UTF-16 run regardless of the next byte's printability, so
             // non-ASCII characters inside the string are not missed.
-            // Audit #50/S3 merge, investigated and deliberately NOT split:
+            // Merge, investigated and deliberately NOT split:
             // a standalone 1-char ASCII string `"X\0"` directly before a
             // UTF-16 string is byte-identical to a UTF-16 string starting
             // with `X` (`"X\0"+"Boss"` vs UTF-16 `"XBoss"`), so no local
             // rule can separate them — and splitting whenever the tail is
             // a valid UTF-16 run would corrupt real strings. Measured on
-            // the ground-truth libUE4.so `.rodata`: 23,059 of the 23,336
+            // the libUE4.so `.rodata`: 23,059 of the 23,336
             // all-ASCII UTF-16 runs are exactly this ambiguous shape, and
             // the samples are genuine UTF-16 strings (`"Unknown"`,
             // `"/UE4Game/..."`, `"APP_EVENT_..."`), not 1-char ASCII
@@ -508,7 +515,7 @@ fn scan_ascii_range(
 }
 
 /// True when a UTF-16 unit may appear inside a string: any BMP unit except
-/// NUL and controls (audit #30/S1 — the old scanner only accepted ASCII
+/// NUL and controls (the old scanner only accepted ASCII
 /// units, so non-ASCII text was cut off or missed entirely). Surrogates,
 /// 0xFFFE/0xFFFF and 0x007F are handled by the caller / ratio check.
 fn is_utf16_text_unit(unit: u16) -> bool {
@@ -552,7 +559,7 @@ fn utf16_unit_step(data: &[u8], i: usize, end: usize) -> Option<(usize, bool)> {
 /// when the walk failed solely for lack of a double-NUL (or end-of-section)
 /// terminator after it — i.e. it had >= 4 units and >= 80% printable units
 /// but the terminator was absent. The caller uses that case for a skip-ahead
-/// (see `scan_ascii_range`): a retry at a later position with the same byte
+/// A retry at a later position with the same byte
 /// parity walks a suffix of the same units, stops at the same `fail_pos`
 /// with the same absent terminator, and so also fails — attempting it only
 /// re-walks the run. Retries with the opposite parity pair the bytes
@@ -570,7 +577,7 @@ fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> U16Run {
     let mut i = start;
     let mut units = 0usize;
     let mut printable = 0usize;
-    // Cap the run at u32::MAX bytes (audit #50/S3: the old u16::MAX cap
+    // Cap the run at u32::MAX bytes (the old u16::MAX cap
     // truncated any UTF-16 run over 64 KiB, matching the old u16 byte_len).
     while (i - start) < u32::MAX as usize {
         match utf16_unit_step(data, i, end) {
@@ -607,7 +614,7 @@ fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> U16Run {
             no_terminator: false,
         }
     } else if i + 1 >= end {
-        // End-of-section termination (audit #30/S1): a string running up to
+        // End-of-section termination : a string running up to
         // the end of the section needs no double-null terminator.
         U16Run {
             accepted: Some((i - start, i)),
@@ -728,7 +735,7 @@ mod tests {
 
     #[test]
     fn scans_utf16le_non_ascii_and_fstring() {
-        // Audit #30/S1: UTF-16 with a non-ASCII unit (é) must not be cut off,
+        // UTF-16 with a non-ASCII unit (é) must not be cut off,
         // and a UE4 int32 length-prefixed FString must be found.
         let mut blob = Vec::new();
         // UTF-16LE "Héllo" + double-null terminator.
@@ -785,7 +792,7 @@ mod tests {
 
     #[test]
     fn scans_utf16le_at_end_of_section_without_terminator() {
-        // Audit #30/S1: a UTF-16 run ending at the end of the section is a
+        // A UTF-16 run ending at the end of the section is a
         // valid string even without a double-null terminator.
         let mut blob = Vec::new();
         for u in [0x54u16, 0x61, 0x69, 0x6C] {
@@ -827,7 +834,7 @@ mod tests {
 
     #[test]
     fn does_not_scan_writable_data_sections() {
-        // Audit #31/S2: `.data.rel.ro` (pointers/zeros) must not be scanned,
+        // `.data.rel.ro` (pointers/zeros) must not be scanned,
         // while `.rodata` still is.
         let mut blob = Vec::new();
         blob.extend_from_slice(b"VisibleString\x00");
@@ -953,7 +960,7 @@ mod tests {
 
     #[test]
     fn strings_over_64k_are_not_truncated() {
-        // Audit #50/S3: byte_len was u16, so strings over 65,535 bytes
+        // byte_len was u16, so strings over 65,535 bytes
         // truncated. Both an ASCII and a UTF-16 run over the old cap keep
         // their full length now.
         let mut ascii = vec![b'A'; 70_000];
@@ -979,7 +986,7 @@ mod tests {
 
     #[test]
     fn short_ascii_string_at_section_end_without_nul_is_found() {
-        // Audit #50/S3 off-by-one: a 4-7 char ASCII run reaching the end
+        // Off-by-one: a 4-7 char ASCII run reaching the end
         // of the section is terminated by the section itself (like a
         // UTF-16 run), so it must be reported, not dropped for lack of a
         // NUL terminator.
@@ -993,9 +1000,9 @@ mod tests {
 
     #[test]
     fn utf16_run_starting_with_ascii_char_is_one_string() {
-        // Audit #50/S3 merge, documented decision: `"X\0"` followed by
+        // Merge, documented decision: `"X\0"` followed by
         // UTF-16 `"Boss"` is byte-identical to UTF-16 `"XBoss"`, and on
-        // the ground-truth libUE4.so `.rodata` 23,059 of 23,336 all-ASCII
+        // the libUE4.so `.rodata` 23,059 of 23,336 all-ASCII
         // UTF-16 runs have exactly this shape — the samples are genuine
         // UTF-16 strings (`"Unknown"`, `"/UE4Game/..."`), so the run is
         // reported as one UTF-16 string rather than split.
@@ -1013,7 +1020,7 @@ mod tests {
     fn parallel_scan_matches_single_threaded_on_fixture() {
         // The parallel scan splits sections at NUL-run boundaries; the
         // result must be bit-identical to the single-threaded scan on
-        // the ground-truth fixture (60,769 strings), or the split logic
+        // the fixture (60,769 strings), or the split logic
         // is wrong. Forces the parallel path with 4 threads even on
         // single-CPU machines, and also checks the public entry point.
         let path = "/home/hatch/workspace/fixtures/libUE4.so";

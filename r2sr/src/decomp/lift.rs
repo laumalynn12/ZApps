@@ -84,7 +84,7 @@ where
         // Known-constant GPR values in this block (`mov`/`movn`/`movk`
         // chains), for the `mov w0, #0x40000000; fmov s0, w0`
         // bit-transfer form: the integer bits are an IEEE-754 float
-        // literal, not an integer constant (F-2.2). Cleared for any
+        // literal, not an integer constant. Cleared for any
         // register an instruction writes, so it can never go stale.
         let mut gpr_imm: [Option<u64>; 32] = [None; 32];
         // Current SSA version (lift-minted `Var` id) of each FP/SIMD
@@ -271,9 +271,9 @@ where
             if rd == REG_SP || rd == REG_ZERO {
                 return;
             }
-            // Issue #39-part: `[sp, #off]` is a stable stack variable
-            // under the fixed-SP model, so `add x2, sp, #8` is the
-            // address of that slot — not `sp + 8`.
+            // `[sp, #off]` is a stable stack variable under the
+            // fixed-SP model, so `add x2, sp, #8` is the address
+            // of that slot — not `sp + 8`.
             if rn == REG_SP && imm >= 0 {
                 stmts.push(Stmt::Assign {
                     va: insn.va,
@@ -487,7 +487,7 @@ where
             };
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
 
-            // F-1.5 (writeback, self-overwriting base): when the access
+            // writeback, self-overwriting base: when the access
             // overwrites its own base register (`ldr x0, [x0, #8]!`),
             // the base update must be emitted BEFORE the access — a
             // later `base = base + disp` would read the just-loaded
@@ -506,7 +506,7 @@ where
                 };
             }
 
-            // F-1.1 (CRITICAL): exclusive stores (`stlxr`/`stxr`/`stxp`/…).
+            // Exclusive stores (`stlxr`/`stxr`/`stxp`/…).
             // Operand 0 is the STATUS register; the stored value is
             // operand 1 (operands 1 and 2 for pairs). The old code stored
             // operand 0 — the status — into memory and never assigned it,
@@ -615,13 +615,13 @@ where
                 }
             }
 
-            // F-1.4 (CRITICAL): FP/SIMD loads & stores (`ldr`/`str`/`ldp`/
+            // FP/SIMD loads & stores (`ldr`/`str`/`ldp`/
             // `stp` on `s`/`d`/`q` regs). The old code dropped FP loads
             // (the `mem.reg` fallback is SP, so `dst == SP` returned
             // silently) and stored `sp` as the value of FP stores.
-            // FP registers live in versioned lift-minted `Var`s (see
-            // `fp_read_expr`/`fp_write_lval`); the load/store width
-            // comes from `mem.width_bytes` (`s` = 4, `d` = 8, `q` = 16).
+            // FP registers live in versioned lift-minted `Var`s; the
+            // load/store width comes from `mem.width_bytes` (`s` = 4,
+            // `d` = 8, `q` = 16).
             if mem.is_fp {
                 let fp_ty = ValType::from_fp_width(mem.width_bytes);
                 if mn == "ldp" && ops.len() >= 3 {
@@ -998,7 +998,7 @@ where
                                 bits: rd_bits,
                             },
                             src: val,
-                            // F-4.2: a `cset`/`csetm` result is a
+                            // A `cset`/`csetm` result is a
                             // condition — `bool`, not `int`.
                             ty: ValType::Bool,
                         });
@@ -1043,7 +1043,7 @@ where
                     }
                 }
             }
-            // F-1.2: `cinc`/`cinv`/`cneg` are `csinc`/`csinv`/`csneg`
+            // `cinc`/`cinv`/`cneg` are `csinc`/`csinv`/`csneg`
             // with `rm == rn`: `rd = cond ? rn : rn±1 / ~rn / -rn`.
             "cinc" | "cinv" | "cneg" if ops.len() >= 3 => {
                 if let (Some((rd, rd_bits)), Some(rn), Some(cc)) = (
@@ -1082,7 +1082,7 @@ where
                     }
                 }
             }
-            // F-1.3: `ccmp`/`ccmn` update NZCV conditionally: when the
+            // `ccmp`/`ccmn` update NZCV conditionally: when the
             // gate condition (evaluated on the previous flags) holds,
             // the flags become `cmp(rn, op2)`; otherwise they become
             // the `#nzcv` immediate. Modelled exactly with a gated
@@ -1414,7 +1414,7 @@ where
                     }
                 }
             }
-            // F-1.4: scalar FP arithmetic, typed `F32`/`F64` (`q` = F128).
+            // Scalar FP arithmetic, typed `F32`/`F64` (`q` = F128).
             // FP values are lift-minted SSA `Var`s; a read of a register
             // with no definition in this block prints the raw name (`s0`),
             // like an uninitialised GPR read prints `xN`.
@@ -1789,7 +1789,7 @@ where
                     }
                 }
                 let idx_expr = switch_index.unwrap_or_else(|| Expr::Raw("switch_idx".to_string()));
-                // F-3.3: the default target comes from the CFG
+                // The default target comes from the CFG
                 // (bounds-check branch target recorded by
                 // `build_function_cfg`); it was always `None` before.
                 let (default_block, default_va) = match self.cfg.switch_default_va(last_va) {
@@ -1976,9 +1976,9 @@ where
                 };
             }
         }
-        // Issue #39-part: `[sp, #off]` is a stable stack variable
-        // (`stack_0x<off>`) under the fixed-SP model — a spill/reload
-        // pair names the same local instead of `*(…)(sp + off)`.
+        // `[sp, #off]` is a stable stack variable (`stack_0x<off>`)
+        // under the fixed-SP model — a spill/reload pair names the
+        // same local instead of `*(…)(sp + off)`.
         if pm.index.is_none() && pm.base_reg == REG_SP {
             if let Some(id) = stack_var_id(pm.disp) {
                 return Expr::Var {
@@ -2020,9 +2020,8 @@ where
                 };
             }
         }
-        // Issue #39-part: see `make_load_expr` — a store to
-        // `[sp, #off]` defines the same named stack local a later
-        // reload reads.
+        // A store to `[sp, #off]` defines the same named stack
+        // local a later reload reads.
         if pm.index.is_none() && pm.base_reg == REG_SP {
             if let Some(id) = stack_var_id(pm.disp) {
                 return LVal::Var {
@@ -2189,7 +2188,7 @@ fn is_exclusive_store(mn: &str) -> bool {
 }
 
 /// True when the instruction writes its own memory base register, so a
-/// writeback update must be emitted before the access (F-1.5). Stores
+/// writeback update must be emitted before the access. Stores
 /// never write their value register; exclusive stores write the status
 /// register (operand 0); loads write operand 0 (and operand 1 for
 /// pairs). FP destinations can never be the GPR base.
@@ -2209,7 +2208,7 @@ fn mem_base_overwritten(mn: &str, ops: &[&str], mem: &MemOpSummary) -> bool {
     })
 }
 
-/// F-1.5: after a load/store with writeback, the base register moves by
+/// After a load/store with writeback, the base register moves by
 /// `mem.disp` — for post-index the effective address was `[base]` and
 /// `disp` is the writeback amount; for pre-index the effective address
 /// already included it, so the new base is the same `base + disp`.
@@ -2877,8 +2876,7 @@ mod tests {
 
     #[test]
     fn add_money_decompiles_as_void_with_stack_slot() {
-        // F-4.1 + issue #39-part on the real `AMan::AddMoney`
-        // (0x334d700): it writes x0 at 0x334d734 (the argument to
+        // `AMan::AddMoney` writes x0 at 0x334d734 (the argument to
         // `ProcessEvent`) but returns nothing, so it must decompile
         // as `void` with no `return x0;` — and its `[sp, #8]` spill
         // must name the stable `stack_0x8` local.
@@ -2905,7 +2903,7 @@ mod tests {
 
     #[test]
     fn tick_and_release_resources_print_switch_default() {
-        // F-3.3 on the real functions: `FAppEventManager::Tick`
+        // On the real functions: `FAppEventManager::Tick`
         // (0x2f7b5f8, default 0x2f7b91c) and
         // `FVulkanRHI::FDeferredDeletionQueue::ReleaseResources`
         // (0x337c7c4, default 0x337c888) must both print a `switch`

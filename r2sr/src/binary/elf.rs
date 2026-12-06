@@ -224,7 +224,7 @@ pub struct RelocTable {
 
 /// Class name of a simply-mangled vtable symbol (`_ZTV4AMan` -> `AMan`):
 /// the raw name is exactly `_ZTV` + decimal length + name. Returns `None`
-/// for complex spellings (namespaces `_ZTVN...`, templates, ...) — those
+/// for complex spellings (namespaces `_ZTVN...`, templates,...) — those
 /// need the demangler.
 fn simple_vtable_class(raw: &[u8]) -> Option<&str> {
     let rest = raw.strip_prefix(b"_ZTV")?;
@@ -438,7 +438,7 @@ pub struct ElfLazyExtras {
     unwinds: OnceLock<Vec<UnwindFunc>>,
     init_funcs: OnceLock<Vec<u64>>,
     /// Demangled class name -> vtable VA (`AMan` -> `_ZTV4AMan`), built
-    /// once from the `_ZTV*` symbols (see `vtable_va_for_class`).
+    /// once from the `_ZTV*` symbols.
     vtable_by_class: OnceLock<HashMap<String, u64>>,
 }
 
@@ -537,7 +537,7 @@ impl ElfBinary {
                 // Fast path: a top-level non-template class `C` mangles
                 // its vtable as `_ZTV<len>C` — the class name follows
                 // without demangling. Only complex names (namespaces,
-                // templates, ...) pay the demangler.
+                // templates,...) pay the demangler.
                 if let Some(cls) = simple_vtable_class(raw) {
                     out.entry(cls.to_string()).or_insert(sym.va);
                     continue;
@@ -644,6 +644,17 @@ impl ElfBinary {
     }
 
     fn parse_with_options(data: &[u8], eager_unwind: bool) -> Result<Self, String> {
+        let mut bin = Self::parse_header(data)?;
+        bin.complete_symbols(data, eager_unwind);
+        Ok(bin)
+    }
+
+    /// First parse phase: ELF header, segments and sections only. The
+    /// returned binary has no symbols, PLT stubs or unwind tables yet;
+    /// `complete_symbols` fills those in. A header-only binary is enough
+    /// for work that only needs sections/segments, so that work can run
+    /// while the symbol phase runs.
+    pub(crate) fn parse_header(data: &[u8]) -> Result<Self, String> {
         if data.len() < 52 || &data[0..4] != b"\x7FELF" {
             return Err("Not a valid ELF binary (missing magic bytes).".to_string());
         }
@@ -849,17 +860,45 @@ impl ElfBinary {
             .collect();
 
         let has_symtab = sections.iter().any(|s| s.sh_type == SHT_SYMTAB);
+        Ok(Self {
+            is_64,
+            is_le,
+            arch,
+            e_type,
+            entry_va,
+            stripped: !has_symtab,
+            segments,
+            sections,
+            symbols: Vec::new(),
+            plt_by_va: HashMap::new(),
+            unwind_funcs: Vec::new(),
+            init_funcs: Vec::new(),
+            arm_map,
+            file_len: data.len(),
+            relocs_by_target: RelocTable::default(),
+            owned_sym_names: Vec::new(),
+            lazy: ElfLazyExtras::default(),
+        })
+    }
+
+    /// Second parse phase: symbols, PLT stubs and, when `eager_unwind`,
+    /// unwind tables. Runs after `parse_header`; the binary is complete
+    /// once this returns.
+    pub(crate) fn complete_symbols(&mut self, data: &[u8], eager_unwind: bool) {
+        let is_64 = self.is_64;
+        let is_le = self.is_le;
+        let arch = self.arch;
         let mut symbols = Vec::new();
         let mut dynsym_str_bytes: &[u8] = &[];
         let mut dynsym_str_off: usize = 0;
         let mut dynsym_name_offs: Vec<u32> = Vec::new();
         let mut dynsym_vals: Vec<u64> = Vec::new();
 
-        for sec in &sections {
+        for sec in &self.sections {
             if sec.sh_type != SHT_SYMTAB && sec.sh_type != SHT_DYNSYM {
                 continue;
             }
-            let str_sec = match sections.get(sec.link as usize) {
+            let str_sec = match self.sections.get(sec.link as usize) {
                 Some(s) => s,
                 None => continue,
             };
@@ -908,7 +947,7 @@ impl ElfBinary {
                     is_dynsym,
                 );
                 symbols.extend(chunk.0);
-                arm_map.extend(chunk.1);
+                self.arm_map.extend(chunk.1);
                 if is_dynsym {
                     dynsym_name_offs.extend(chunk.2);
                     dynsym_vals.extend(chunk.3);
@@ -942,7 +981,7 @@ impl ElfBinary {
                 });
                 for chunk in chunks {
                     symbols.extend(chunk.0);
-                    arm_map.extend(chunk.1);
+                    self.arm_map.extend(chunk.1);
                     if is_dynsym {
                         dynsym_name_offs.extend(chunk.2);
                         dynsym_vals.extend(chunk.3);
@@ -953,12 +992,22 @@ impl ElfBinary {
 
         let mut eager_dyn_info: Option<DynamicInfo> = None;
         if dynsym_name_offs.is_empty() {
-            eager_dyn_info = parse_dynamic_segment(data, &segments, is_64, is_le);
+            eager_dyn_info = parse_dynamic_segment(data, &self.segments, is_64, is_le);
             if let Some(ref di) = eager_dyn_info {
                 if di.symtab_va != 0 && di.strtab_va != 0 {
                     if let (Some(sym_off), Some(str_off)) = (
-                        va_to_off_segments(&segments, &sections, data.len(), di.symtab_va),
-                        va_to_off_segments(&segments, &sections, data.len(), di.strtab_va),
+                        va_to_off_segments(
+                            &self.segments,
+                            &self.sections,
+                            data.len(),
+                            di.symtab_va,
+                        ),
+                        va_to_off_segments(
+                            &self.segments,
+                            &self.sections,
+                            data.len(),
+                            di.strtab_va,
+                        ),
                     ) {
                         let default_ent = if is_64 { 24usize } else { 16usize };
                         let entsize = usize::try_from(di.syment)
@@ -972,7 +1021,15 @@ impl ElfBinary {
                             .min(data.len().saturating_sub(str_off));
                         let str_bytes = data.get(str_off..str_off + str_len).unwrap_or(&[]);
                         let count = estimate_dynsym_count(
-                            data, &segments, &sections, di, sym_off, str_off, entsize, is_64, is_le,
+                            data,
+                            &self.segments,
+                            &self.sections,
+                            di,
+                            sym_off,
+                            str_off,
+                            entsize,
+                            is_64,
+                            is_le,
                         );
                         if count > 0 {
                             let sym_end = sym_off.saturating_add(count * entsize).min(data.len());
@@ -993,7 +1050,7 @@ impl ElfBinary {
                             dynsym_str_bytes = str_bytes;
                             dynsym_str_off = str_off;
                             symbols.extend(chunk.0);
-                            arm_map.extend(chunk.1);
+                            self.arm_map.extend(chunk.1);
                             dynsym_name_offs = chunk.2;
                             dynsym_vals = chunk.3;
                         }
@@ -1005,8 +1062,8 @@ impl ElfBinary {
         let init_funcs = if eager_unwind {
             collect_init_functions(
                 data,
-                &segments,
-                &sections,
+                &self.segments,
+                &self.sections,
                 eager_dyn_info.as_ref(),
                 arch,
                 is_64,
@@ -1017,73 +1074,53 @@ impl ElfBinary {
         };
 
         if arch == Arch::Arm {
-            if let Some(plt) = sections.iter().find(|s| s.name == ".plt") {
-                if plt.addr != 0 {
-                    arm_map.push(ArmMapEntry {
-                        va: plt.addr,
+            let plt_va = self
+                .sections
+                .iter()
+                .find(|s| s.name == ".plt")
+                .map(|s| s.addr);
+            if let Some(va) = plt_va {
+                if va != 0 {
+                    self.arm_map.push(ArmMapEntry {
+                        va,
                         mode: ArmMode::Arm,
                         priority: 1,
                     });
                 }
             }
         }
-        arm_map.sort_by(|a, b| a.va.cmp(&b.va).then(b.priority.cmp(&a.priority)));
-        arm_map.dedup_by_key(|e| e.va);
+        self.arm_map
+            .sort_by(|a, b| a.va.cmp(&b.va).then(b.priority.cmp(&a.priority)));
+        self.arm_map.dedup_by_key(|e| e.va);
 
-        let dyn_cell = OnceLock::new();
         if let Some(di) = eager_dyn_info {
-            let _ = dyn_cell.set(Some(di));
+            let _ = self.lazy.dyn_info.set(Some(di));
         }
-        let dynsym_str_len = dynsym_str_bytes.len();
-        let mut bin = ElfBinary {
-            is_64,
-            is_le,
-            arch,
-            e_type,
-            entry_va,
-            stripped: !has_symtab,
-            segments,
-            sections,
-            symbols,
-            plt_by_va: HashMap::new(),
-            unwind_funcs: Vec::new(),
-            init_funcs,
-            arm_map,
-            file_len: data.len(),
-            relocs_by_target: RelocTable::default(),
-            owned_sym_names: Vec::new(),
-            lazy: ElfLazyExtras {
-                dynsym_vals,
-                dynsym_name_offs,
-                dynsym_str_off,
-                dynsym_str_len,
-                dyn_info: dyn_cell,
-                relocs: OnceLock::new(),
-                unwinds: OnceLock::new(),
-                init_funcs: OnceLock::new(),
-                vtable_by_class: OnceLock::new(),
-            },
-        };
+        self.symbols = symbols;
+        self.init_funcs = init_funcs;
+        self.lazy.dynsym_vals = dynsym_vals;
+        self.lazy.dynsym_name_offs = dynsym_name_offs;
+        self.lazy.dynsym_str_off = dynsym_str_off;
+        self.lazy.dynsym_str_len = dynsym_str_bytes.len();
 
         if eager_unwind {
             let (plt_map, plt_syms, plt_owned, unwinds) = std::thread::scope(|scope| {
-                let b = &bin;
+                let b = &*self;
                 let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
                 let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, &b.lazy.dynsym_name_offs);
                 (plt_res.0, plt_res.1, plt_res.2, unw_h.join().unwrap())
             });
-            bin.plt_by_va = plt_map;
-            bin.owned_sym_names = plt_owned;
-            bin.symbols.extend(plt_syms);
-            bin.unwind_funcs = unwinds;
+            self.plt_by_va = plt_map;
+            self.owned_sym_names = plt_owned;
+            self.symbols.extend(plt_syms);
+            self.unwind_funcs = unwinds;
         } else {
             let (plt_map, plt_syms, plt_owned) =
-                bin.collect_plt_stubs(data, dynsym_str_bytes, &bin.lazy.dynsym_name_offs);
-            bin.plt_by_va = plt_map;
-            bin.owned_sym_names = plt_owned;
-            bin.symbols.extend(plt_syms);
+                self.collect_plt_stubs(data, dynsym_str_bytes, &self.lazy.dynsym_name_offs);
+            self.plt_by_va = plt_map;
+            self.owned_sym_names = plt_owned;
+            self.symbols.extend(plt_syms);
         }
-        Ok(bin)
     }
 
     pub fn va_to_offset(&self, va: u64) -> Option<usize> {
@@ -1744,7 +1781,7 @@ impl ElfBinary {
         }
 
         if got_to_stub.is_empty() {
-            // No .plt/.plt.sec section (e.g. section headers stripped):
+            // No.plt/.plt.sec section (e.g. section headers stripped):
             // derive the PLT from DT_JMPREL + DT_PLTRELSZ / DT_PLTGOT and
             // scan the stubs out of the executable PT_LOAD segments.
             self.scan_plt_from_load_segments(data, pac_plt, &mut got_to_stub);
@@ -1754,9 +1791,9 @@ impl ElfBinary {
             return (plt_by_va, plt_syms, plt_owned);
         }
 
-        // Prefer .rela.plt/.rel.plt: scanning all of .rela.dyn (580k
+        // Prefer.rela.plt/.rel.plt: scanning all of.rela.dyn (580k
         // entries in libUE4.so) just to label the 540 PLT stubs is
-        // wasteful. Fall back to .rela.dyn only when no PLT reloc section
+        // wasteful. Fall back to.rela.dyn only when no PLT reloc section
         // exists, or when the PLT relocs yielded no stub at all.
         let mut scanned_relocs = false;
         for want_plt in [true, false] {
@@ -1855,7 +1892,7 @@ impl ElfBinary {
                     pos += 4;
                 }
                 // Entry stride: DT_AARCH64_PAC_PLT pins 24 bytes; otherwise
-                // measure it from the first two entries (radare2 plt.c).
+                // measure it from the first two entries.
                 // The PLT0 -> first-entry gap is 32 and is skipped.
                 let mut stride: u64 = 16;
                 if pac_plt {
@@ -1997,7 +2034,7 @@ impl ElfBinary {
             }
         }
         if slots.is_empty() && pltgot_va != 0 {
-            // .got.plt = [link_map, resolver, slot0, slot1, ...]
+            // .got.plt = [link_map, resolver, slot0, slot1,...]
             let ptr_sz = if self.is_64 { 8u64 } else { 4u64 };
             let n = pltrelsz / ent as u64;
             for i in 0..n {
@@ -2407,6 +2444,45 @@ fn read_cstr_cow(bytes: &[u8], off: usize) -> Cow<'_, str> {
     String::from_utf8_lossy(&slice[..end])
 }
 
+#[inline]
+fn field_u16<const N: usize>(ent: &[u8; N], off: usize, is_le: bool) -> u16 {
+    let b = [ent[off], ent[off + 1]];
+    if is_le {
+        u16::from_le_bytes(b)
+    } else {
+        u16::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn field_u32<const N: usize>(ent: &[u8; N], off: usize, is_le: bool) -> u32 {
+    let b = [ent[off], ent[off + 1], ent[off + 2], ent[off + 3]];
+    if is_le {
+        u32::from_le_bytes(b)
+    } else {
+        u32::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn field_u64<const N: usize>(ent: &[u8; N], off: usize, is_le: bool) -> u64 {
+    let b = [
+        ent[off],
+        ent[off + 1],
+        ent[off + 2],
+        ent[off + 3],
+        ent[off + 4],
+        ent[off + 5],
+        ent[off + 6],
+        ent[off + 7],
+    ];
+    if is_le {
+        u64::from_le_bytes(b)
+    } else {
+        u64::from_be_bytes(b)
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn parse_symbol_chunk(
     sym_bytes: &[u8],
@@ -2436,31 +2512,42 @@ fn parse_symbol_chunk(
 
     for idx in start_idx..end_idx {
         let base = idx * entsize;
+        // One bounds check per entry: callers guarantee base + entsize is
+        // inside sym_bytes and entsize covers every field read below, so
+        // the fixed-size entry makes the field reads check-free.
         let (st_name, info, shndx, value, size) = if is_64 {
+            let Some(ent) = sym_bytes
+                .get(base..base + 24)
+                .and_then(|s| <&[u8; 24]>::try_from(s).ok())
+            else {
+                continue;
+            };
             (
-                read_u32(sym_bytes, base, is_le).unwrap_or(0),
-                sym_bytes[base + 4],
-                read_u16(sym_bytes, base + 6, is_le).unwrap_or(0),
-                read_u64(sym_bytes, base + 8, is_le).unwrap_or(0),
-                read_u64(sym_bytes, base + 16, is_le).unwrap_or(0),
+                field_u32(ent, 0, is_le),
+                ent[4],
+                field_u16(ent, 6, is_le),
+                field_u64(ent, 8, is_le),
+                field_u64(ent, 16, is_le),
             )
         } else {
+            let Some(ent) = sym_bytes
+                .get(base..base + 16)
+                .and_then(|s| <&[u8; 16]>::try_from(s).ok())
+            else {
+                continue;
+            };
             (
-                read_u32(sym_bytes, base, is_le).unwrap_or(0),
-                sym_bytes[base + 12],
-                read_u16(sym_bytes, base + 14, is_le).unwrap_or(0),
-                read_u32(sym_bytes, base + 4, is_le).unwrap_or(0) as u64,
-                read_u32(sym_bytes, base + 8, is_le).unwrap_or(0) as u64,
+                field_u32(ent, 0, is_le),
+                ent[12],
+                field_u16(ent, 14, is_le),
+                field_u32(ent, 4, is_le) as u64,
+                field_u32(ent, 8, is_le) as u64,
             )
         };
 
         let slice_off = st_name as usize;
-        let name_len = if slice_off < str_bytes.len() {
-            let sub = &str_bytes[slice_off..];
-            sub.iter().position(|&b| b == 0).unwrap_or(sub.len())
-        } else {
-            0
-        };
+        let tail: &[u8] = str_bytes.get(slice_off..).unwrap_or(&[]);
+        let name_len = memchr::memchr(0, tail).unwrap_or(tail.len());
         if is_dynsym {
             dyn_offs.push(st_name);
             let rel_val = if arch == Arch::Arm && (info & 0x0F) == 2 {
@@ -2473,7 +2560,7 @@ fn parse_symbol_chunk(
         if name_len == 0 {
             continue;
         }
-        let raw_b = &str_bytes[slice_off..slice_off + name_len];
+        let raw_b = &tail[..name_len];
         if let Some(mode) = mapping_symbol_mode_bytes(arch, raw_b) {
             if shndx != 0 && value != 0 {
                 arm_map.push(ArmMapEntry {
@@ -2728,7 +2815,6 @@ fn parse_cie_fde_encoding(bytes: &[u8], start: usize, end: usize) -> Option<u8> 
 /// text-segment base (textrel), `func_base` the enclosing function's
 /// address (funcrel; 0 when unknown, e.g. while decoding an FDE's own
 /// initial_location, whose value is what funcrel would be relative to).
-/// Mirrors radare2 `eh_encoded` (`libr/bin/format/dwarf/eh_frame.c:65-129`).
 fn apply_eh_application(
     raw: i64,
     field_va: u64,
@@ -2766,8 +2852,8 @@ fn decode_eh_ptr_pair(
     let (range_val, _) = read_eh_raw(bytes, size_pos, enc & 0x0F, is_64, is_le)?;
     let mut start_va = apply_eh_application(raw_start, base_va, sec_va, text_base, func_base, enc)?;
     // DW_EH_PE_indirect (0x80): the computed value is a pointer to the
-    // real value. Radare2 notes this cannot be done from section bytes
-    // alone; here the whole file is reachable through `deref`.
+    // real value. That cannot be resolved from section bytes alone;
+    // here the whole file is reachable through `deref`.
     if enc & 0x80 != 0 {
         start_va = deref(start_va)?;
     }
@@ -3193,7 +3279,7 @@ mod tests {
         assert_eq!(mips.entry_va, 0x400100);
 
         // ARM32 mapping symbols ($a/$t/$d) + STT_FUNC bit0 without polluting user symbols.
-        // Layout: EHDR (52B) + SHDR[0..4] (4*40 = 160B at off 64) + .shstrtab + .strtab + .symtab.
+        // Layout: EHDR (52B) + SHDR[0..4] (4*40 = 160B at off 64) +.shstrtab +.strtab +.symtab.
         let mut arm = vec![0u8; 512];
         arm[0..4].copy_from_slice(b"\x7FELF");
         arm[4] = 1;
@@ -3264,7 +3350,7 @@ mod tests {
 
     #[test]
     fn guards_bounds_and_parses_relr_data_relocations() {
-        // ELF64 LE AArch64 with PT_LOAD(0..512 -> 0x1000..0x1200) + .relr.dyn pointing at 0x1100
+        // ELF64 LE AArch64 with PT_LOAD(0..512 -> 0x1000..0x1200) +.relr.dyn pointing at 0x1100
         let mut buf = vec![0u8; 512];
         buf[0..4].copy_from_slice(b"\x7FELF");
         buf[4] = 2;
@@ -3318,7 +3404,7 @@ mod tests {
         use crate::arch::decode_instruction_ex;
         use std::panic::{catch_unwind, AssertUnwindSafe};
 
-        // Base valid minimal ELF64 AArch64 fixture with .text and .rodata
+        // Base valid minimal ELF64 AArch64 fixture with.text and.rodata
         let mut base = vec![0u8; 512];
         base[0..4].copy_from_slice(b"\x7FELF");
         base[4] = 2;
@@ -3705,7 +3791,7 @@ mod tests {
         };
         let elf = ElfBinary::parse(&data).expect("parse libUE4.so");
         let relocs = elf.relocs(&data);
-        // _ZTV4AMan+0x208 (VA 0x6e27210): the raw qword in .data.rel.ro is 0;
+        // _ZTV4AMan+0x208 (VA 0x6e27210): the raw qword in.data.rel.ro is 0;
         // the R_AARCH64_RELATIVE addend 0x2fa4e28 is the relocated value.
         assert_eq!(relocs.relocated_value(0x6e27210), Some(0x2fa4e28));
         // The existing slots(target) API still works for the same pair.
@@ -3733,7 +3819,7 @@ mod tests {
             .find(|f| f.va == 0x364ca54)
             .expect("hdr entry 0x364ca54");
         assert_eq!(big.size, 0x166c4);
-        // The last hdr entry (0x5d20e94) runs to the end of .text
+        // The last hdr entry (0x5d20e94) runs to the end of.text
         // (0x5d20ea0) instead of getting size 0.
         let last = hdr.last().expect("hdr entries");
         assert_eq!(last.va, 0x5d20e94);
@@ -3800,8 +3886,8 @@ mod tests {
 
     #[test]
     fn jump_slot_and_abs64_pairs_for_undefined_and_defined_symbols() {
-        // ELF64 LE AArch64: .dynsym has a defined FUNC (sym 1, va 0x4000)
-        // and an undefined FUNC (sym 2); .rela.dyn mixes JUMP_SLOT to both
+        // ELF64 LE AArch64:.dynsym has a defined FUNC (sym 1, va 0x4000)
+        // and an undefined FUNC (sym 2);.rela.dyn mixes JUMP_SLOT to both
         // plus symbol-less ABS64/GLOB_DAT.
         let mut buf = vec![0u8; 2048];
         buf[0..4].copy_from_slice(b"\x7FELF");
@@ -3894,10 +3980,10 @@ mod tests {
 
     #[test]
     fn eh_frame_hdr_sizes_exceed_64k_and_last_entry_sized() {
-        // Synthetic .eh_frame_hdr (pcrel|sdata4 table, 3 FDEs) with a
-        // 0x1f000 gap between the first two entries and .text ending at
+        // Synthetic.eh_frame_hdr (pcrel|sdata4 table, 3 FDEs) with a
+        // 0x1f000 gap between the first two entries and.text ending at
         // 0x21000. The first size must not be capped at 64 KiB and the
-        // last entry must run to the end of .text instead of size 0.
+        // last entry must run to the end of.text instead of size 0.
         let mut buf = vec![0u8; 0x20400];
         buf[0..4].copy_from_slice(b"\x7FELF");
         buf[4] = 2;
@@ -4181,9 +4267,9 @@ mod tests {
         // Sectionless ELF64 LE (same layout as
         // parses_sectionless_elf_via_pt_dynamic_and_got_imports) plus one
         // AArch64 PLT stub in the executable PT_LOAD at VA 0x1600:
-        //   adrp x16, 0x1000 ; ldr x17, [x16, #0x700]  -> GOT slot 0x1700
-        //   add x16, x16, #0x700 ; br x17
-        // With no .plt section, the stub must be found from DT_JMPREL.
+        //   adrp x16, 0x1000; ldr x17, [x16, #0x700]  -> GOT slot 0x1700
+        //   add x16, x16, #0x700; br x17
+        // With no.plt section, the stub must be found from DT_JMPREL.
         let mut buf = vec![0u8; 2048];
         buf[0..4].copy_from_slice(b"\x7FELF");
         buf[4] = 2;
@@ -4376,7 +4462,7 @@ mod tests {
 
     #[test]
     fn relr_bitmap_entries_resolve_slots() {
-        // Audit #56/A5: RELR ground truth beyond the single base entry
+        // RELR beyond the single base entry
         // covered by `guards_bounds_and_parses_relr_data_relocations`.
         // `.relr.dyn` at off 352 (3 entries):
         //   0x1180            base  -> slot 0x1180
@@ -4410,7 +4496,7 @@ mod tests {
 
     #[test]
     fn relr_via_dynamic_tag_resolves_slots() {
-        // Audit #56/A5: the DT_RELR/DT_RELRSZ path (used when the ELF has
+        // The DT_RELR/DT_RELRSZ path (used when the ELF has
         // no relocation sections at all — the `dyn_info` fallback in
         // `collect_data_relocations`). Sectionless ELF64: PT_LOAD +
         // PT_DYNAMIC with DT_RELR = 0x1440, DT_RELRSZ = 16.
@@ -4462,7 +4548,7 @@ mod tests {
 
     #[test]
     fn android_packed_relocs_rela_resolve() {
-        // Audit #56/A5: Android packed relocations (APS2, RELA) via a
+        // Android packed relocations (APS2, RELA) via a
         // SHT_ANDROID_RELA section. Two R_AARCH64_RELATIVE (1027) entries
         // with per-reloc delta/info/addend (group flags = 8, has-addend).
         // Addends accumulate across the stream: 0x5000, then +0x100.
@@ -4496,7 +4582,7 @@ mod tests {
 
     #[test]
     fn android_packed_relocs_rel_grouped_via_dynamic_tag() {
-        // Audit #56/A5: Android packed relocations (APS2, REL — no
+        // Android packed relocations (APS2, REL — no
         // addends, values read from the slots themselves) via the
         // DT_ANDROID_REL/DT_ANDROID_RELSZ dynamic tags, with one group
         // sharing its delta and r_info (group flags = 1|2). Sectionless

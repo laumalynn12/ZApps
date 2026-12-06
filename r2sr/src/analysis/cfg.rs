@@ -93,7 +93,7 @@ pub struct FunctionCfg {
     /// `(br_va, default_va)` for each resolved switch: the default
     /// target is the bounds-check branch target (`cmp; b.hi default`)
     /// from the predecessor block that falls through into the switch
-    /// block (F-3.3). The lift uses it to fill `BlockTerm::Switch::default_block`.
+    /// block. The lift uses it to fill `BlockTerm::Switch::default_block`.
     pub switch_defaults: Vec<(u64, u64)>,
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<CfgEdge>,
@@ -430,7 +430,7 @@ pub fn build_function_cfg(
         .unwrap_or(func_end)
         .max(func_end);
 
-    // F-3.3: default target per switch. The bounds check lives in a
+    // Default target per switch. The bounds check lives in a
     // predecessor block that ends in a `CondBranch`: one edge falls
     // through into the switch block, the other (the `b.hi` target)
     // is the default. The default block may also be a case target
@@ -522,7 +522,7 @@ fn is_call_noreturn(
         .or_else(|| raw.strip_suffix("@got"))
         .unwrap_or(&raw);
     // Demangled C++ names carry namespaces and argument lists
-    // (`FDebug::AssertFailed(char const*, ...)`), so exact matching never
+    // (`FDebug::AssertFailed(char const*,...)`), so exact matching never
     // fires for them; strip the argument list first, then match the
     // remaining qualified name exactly or by stable substring.
     let base = clean.split('(').next().unwrap_or(clean);
@@ -826,7 +826,7 @@ fn resolve_br_tail_call(
 /// the table load are tied to the SAME index register (following `mov` /
 /// `and`-mask copies), so an unrelated indexed load or `cmp` cannot hijack
 /// either one. The resolver is run once when the `br` decodes and again as
-/// a second pass after all blocks are decoded (see `build_function_cfg`),
+/// a second pass after all blocks are decoded,
 /// because a `cmp` in a predecessor block may decode after the `br`.
 fn try_resolve_switch_table(
     data: &[u8],
@@ -1280,7 +1280,7 @@ mod tests {
         assert_eq!(switch_targets, vec![0x100E, 0x1012, 0x1016]);
     }
 
-    /// The ground-truth fixture, parsed with real layer-1 functions.
+    /// The fixture, parsed with real layer-1 functions.
     /// Returns `None` (and skips the test) when the fixture is absent.
     fn fixture() -> Option<(Vec<u8>, ElfBinary, Vec<FunctionEntry>)> {
         let path = "/home/hatch/workspace/fixtures/libUE4.so";
@@ -1657,7 +1657,7 @@ mod tests {
         // FGenericPlatformMisc::RequestExit(bool) (0x340d8e4) calls
         // abort@plt at 0x340d904; the block must end NoreturnCall.
         // (FDebug::AssertFailed / __cxa_throw / __android_log_assert do
-        // NOT exist in this libUE4.so's .dynsym, so the PLT path is the
+        // NOT exist in this libUE4.so's.dynsym, so the PLT path is the
         // only fixture-grounded noreturn check.)
         let Some((data, elf, funcs)) = fixture() else {
             return;
