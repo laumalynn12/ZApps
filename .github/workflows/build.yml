@@ -113,18 +113,7 @@ jobs:
 
           echo "=== Verify LOAD align >= 0x4000 (${{ matrix.abi }}) ==="
           "$bin/llvm-readelf" -lW "$so"
-          "$bin/llvm-readelf" -lW "$so" | python3 -c '
-import sys
-loads = []
-for line in sys.stdin:
-    parts = line.split()
-    if parts and parts[0] == "LOAD":
-        align = int(parts[-1], 16) if parts[-1].startswith("0x") else int(parts[-1])
-        loads.append(align)
-        print(f"LOAD align=0x{align:x} ({align})")
-        if align < 0x4000:
-            raise SystemExit(f"ERROR: LOAD align 0x{align:x} < 0x4000")
-assert loads, "No LOAD segments found"'
+          "$bin/llvm-readelf" -lW "$so" | python3 -c "import sys; aligns = [int(p[-1], 16) if p[-1].startswith('0x') else int(p[-1]) for line in sys.stdin for p in [line.split()] if p and p[0] == 'LOAD']; assert aligns, 'No LOAD segments'; print('aligns=', [hex(a) for a in aligns]); assert all(a >= 0x4000 for a in aligns), f'Align < 0x4000: {aligns}'"
 
       - name: Upload libTools.so (${{ matrix.abi }})
         uses: actions/upload-artifact@v4
