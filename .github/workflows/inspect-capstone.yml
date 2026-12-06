@@ -1,0 +1,46 @@
+name: Inspect Capstone Source
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Fetch latest capstone and print source files
+        run: |
+          VER=$(curl -sSf -A "zapp-ci" https://crates.io/api/v1/crates/capstone | jq -r '.crate.max_version')
+          echo "CAPSTONE_MAX_VERSION=$VER"
+          mkdir -p /tmp/cap_inspect/src
+          printf '[package]\nname="cap_inspect"\nversion="0.1.0"\nedition="2021"\n\n[dependencies]\ncapstone = "=%s"\n' "$VER" > /tmp/cap_inspect/Cargo.toml
+          echo 'pub fn dummy() {}' > /tmp/cap_inspect/src/lib.rs
+          (cd /tmp/cap_inspect && cargo generate-lockfile && cargo fetch)
+
+          echo "=== LOCKFILE VERSIONS ==="
+          grep -A3 'name = "capstone' /tmp/cap_inspect/Cargo.lock
+
+          CS_SYS=$(find ~/.cargo/registry/src -maxdepth 3 -type d -name "capstone-sys-*" | head -n1)
+          CS=$(find ~/.cargo/registry/src -maxdepth 3 -type d -name "capstone-[0-9]*" | head -n1)
+
+          echo "=== CAPSTONE-SYS FILES ==="
+          find "$CS_SYS" -maxdepth 3 | sort
+          echo "=== $CS_SYS/Cargo.toml ==="
+          cat "$CS_SYS/Cargo.toml"
+          echo "=== $CS_SYS/build.rs ==="
+          cat "$CS_SYS/build.rs"
+
+          echo "=== CAPSTONE FILES ==="
+          find "$CS/src" -type f | sort
+          echo "=== $CS/Cargo.toml ==="
+          cat "$CS/Cargo.toml"
+          for f in lib.rs capstone.rs instruction.rs error.rs constants.rs arch/mod.rs; do
+            if [ -f "$CS/src/$f" ]; then
+              echo "=== $CS/src/$f ==="
+              cat "$CS/src/$f"
+            fi
+          done
