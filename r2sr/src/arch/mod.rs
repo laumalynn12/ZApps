@@ -1116,10 +1116,10 @@ mod tests {
         assert!(rv.is_call);
         assert_eq!(rv.branch_target, Some(0x2010));
 
-        // RISC-V64 LE conditional branch: beq a0, zero, +8 -> 0x00050463
+        // RISC-V64 LE conditional branch: beq a0, zero, +8 -> Capstone pseudo "beqz"
         let rv_beq = 0x0005_0463u32.to_le_bytes();
         let rvb = decode_instruction_ex(Arch::RiscV64, 0x2000, &rv_beq, true, false);
-        assert_eq!(rvb.mnemonic, "beq");
+        assert_eq!(rvb.mnemonic, "beqz");
         assert!(rvb.is_cond_branch);
         assert_eq!(rvb.branch_target, Some(0x2008));
     }
