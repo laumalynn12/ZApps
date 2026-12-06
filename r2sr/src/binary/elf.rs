@@ -314,6 +314,7 @@ impl ElfBinary {
             kind,
         }
     }
+}
 
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
