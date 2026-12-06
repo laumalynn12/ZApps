@@ -1,6 +1,6 @@
 //! Custom zero-copy ELF32 & ELF64 parser (sections, segments, symbols, PLT imports, unwind bounds).
 
-use crate::binary::demangle::{demangle_symbol, demangle_symbol_with_scratch, DemangleScratch};
+use crate::binary::demangle::{demangle_symbol_with_scratch, DemangleScratch};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -653,8 +653,17 @@ impl ElfBinary {
         for sec in &self.sections {
             match sec.sh_type {
                 SHT_REL | SHT_RELA => {
-                    let div = if sec.entsize > 0 { sec.entsize } else if self.is_64 { 24 } else { 12 };
-                    approx += (sec.size / div.max(1)) as usize;
+                    if let Some(bytes) = slice_range(data, sec.offset, sec.size) {
+                        let min_ent = if sec.sh_type == SHT_RELA {
+                            if self.is_64 { 24 } else { 12 }
+                        } else if self.is_64 {
+                            16
+                        } else {
+                            8
+                        };
+                        let div = usize::try_from(sec.entsize).ok().filter(|&e| e >= min_ent).unwrap_or(min_ent);
+                        approx = approx.saturating_add(bytes.len() / div);
+                    }
                 }
                 _ => {}
             }
