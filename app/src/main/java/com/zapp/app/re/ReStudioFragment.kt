@@ -5,9 +5,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -25,6 +27,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
 import com.zapp.app.databinding.FragmentReStudioBinding
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -72,6 +75,24 @@ class ReStudioFragment : Fragment() {
     private var cachedCallersVa = 0L
     private var cachedCallers: List<XrefItem> = emptyList()
     private var activeFlowDrawer: FlowKind? = null
+
+    // Library load timing indicator state
+    private var loadStartNs = 0L
+    private var isLoadingLibrary = false
+    private var lastLoadTimingBadge = ""
+    private val loadTimerRunnable = object : Runnable {
+        override fun run() {
+            if (!isAdded || _binding == null || !isLoadingLibrary) return
+            val elapsedSec = ((System.nanoTime() - loadStartNs).coerceAtLeast(0L)) / 1_000_000_000.0
+            binding.tvLibSubtext.text = String.format(
+                Locale.US,
+                "%s (%.1fs)",
+                getString(R.string.re_loading_library),
+                elapsedSec,
+            )
+            mainHandler.postDelayed(this, 100L)
+        }
+    }
 
     // Back / Forward VA navigation stack
     private val navHistory = ArrayList<NavSpot>()
@@ -128,6 +149,7 @@ class ReStudioFragment : Fragment() {
 
     override fun onDestroyView() {
         mainHandler.removeCallbacks(searchRunnable)
+        stopLoadTimer()
         super.onDestroyView()
         _binding = null
     }
@@ -255,27 +277,54 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private fun onBinaryUriPicked(uri: android.net.Uri) {
+    private fun startLoadTimer(displayName: String) {
+        loadStartNs = System.nanoTime()
+        isLoadingLibrary = true
+        binding.tvLibName.text = displayName
+        binding.tvLibSubtext.text = getString(R.string.re_loading_library)
+        mainHandler.removeCallbacks(loadTimerRunnable)
+        mainHandler.postDelayed(loadTimerRunnable, 100L)
+    }
+
+    private fun stopLoadTimer() {
+        isLoadingLibrary = false
+        mainHandler.removeCallbacks(loadTimerRunnable)
+    }
+
+    private fun onBinaryUriPicked(uri: Uri) {
         val ctx = context ?: return
         setLoading(true)
-        binding.tvLibName.text = ReLibraryLoader.resolveFileName(ctx, uri)
-        binding.tvLibSubtext.text = getString(R.string.re_loading_library)
+        val pickedName = ReLibraryLoader.resolveFileName(ctx, uri)
+        startLoadTimer(pickedName)
+        val inspectStartNs = System.nanoTime()
 
         worker.execute {
             val inspected = ReLibraryLoader.inspectPickedUri(ctx.applicationContext, uri)
+            val ioMs = ((System.nanoTime() - inspectStartNs) / 1_000_000L).coerceAtLeast(0L)
             mainHandler.post {
-                if (!isAdded || _binding == null) return@post
+                if (!isAdded || _binding == null) {
+                    (inspected.getOrNull() as? ReLibraryLoader.PickInspection.ReadyElf)?.pfd?.close()
+                    return@post
+                }
                 inspected.onSuccess { result ->
                     when (result) {
                         is ReLibraryLoader.PickInspection.ReadyElf -> {
-                            openCachedElf(result.displayName, result.cachedPath)
+                            openCachedElf(result.displayName, result.cachedPath, result.pfd, uri, ioMs)
                         }
                         is ReLibraryLoader.PickInspection.ApkWithLibs -> {
+                            stopLoadTimer()
                             setLoading(false)
+                            if (summary == null) {
+                                binding.tvLibName.setText(R.string.re_no_library)
+                                binding.tvLibSubtext.setText(R.string.re_no_library_sub)
+                            } else {
+                                updateLibInfoHeader(session?.displayName ?: "", summary)
+                            }
                             showApkSoPickerDialog(uri, result.apkName, result.entries)
                         }
                     }
                 }.onFailure { err ->
+                    stopLoadTimer()
                     setLoading(false)
                     resetLibHeaderOnError(err.message ?: "Error")
                 }
@@ -284,7 +333,7 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun showApkSoPickerDialog(
-        apkUri: android.net.Uri,
+        apkUri: Uri,
         apkName: String,
         entries: List<ReLibraryLoader.ApkSoEntry>,
     ) {
@@ -314,15 +363,20 @@ class ReStudioFragment : Fragment() {
         ) { which ->
             val chosen = entries[which]
             setLoading(true)
-            binding.tvLibName.text = chosen.displayLabel
-            binding.tvLibSubtext.text = getString(R.string.re_loading_library)
+            startLoadTimer(chosen.displayLabel)
+            val extractStartNs = System.nanoTime()
             worker.execute {
                 val extracted = ReLibraryLoader.extractApkEntry(ctx.applicationContext, apkUri, chosen)
+                val ioMs = ((System.nanoTime() - extractStartNs) / 1_000_000L).coerceAtLeast(0L)
                 mainHandler.post {
-                    if (!isAdded || _binding == null) return@post
+                    if (!isAdded || _binding == null) {
+                        extracted.getOrNull()?.pfd?.close()
+                        return@post
+                    }
                     extracted.onSuccess { ready ->
-                        openCachedElf(ready.displayName, ready.cachedPath)
+                        openCachedElf(ready.displayName, ready.cachedPath, ready.pfd, null, ioMs)
                     }.onFailure { err ->
+                        stopLoadTimer()
                         setLoading(false)
                         resetLibHeaderOnError(err.message ?: "Error")
                     }
@@ -331,23 +385,54 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private fun openCachedElf(displayName: String, cachedPath: String) {
+    private fun openCachedElf(
+        displayName: String,
+        cachedPath: String,
+        pfd: ParcelFileDescriptor? = null,
+        fallbackUri: Uri? = null,
+        initialIoMs: Long = 0L,
+    ) {
+        val appCtx = context?.applicationContext
         setLoading(true)
         worker.execute {
             session?.close()
             session = null
-            val opened = ReSession.open(displayName, cachedPath)
+            var ioMs = initialIoMs
+            val openStartNs = System.nanoTime()
+            var opened: Result<ReSession> = try {
+                ReSession.open(displayName, cachedPath)
+            } finally {
+                runCatching { pfd?.close() }
+            }
+            if (opened.isFailure && pfd != null && fallbackUri != null && appCtx != null) {
+                val copyStart = System.nanoTime()
+                val copied = runCatching { ReLibraryLoader.copyUriToCache(appCtx, fallbackUri) }.getOrNull()
+                ioMs += ((System.nanoTime() - copyStart) / 1_000_000L).coerceAtLeast(0L)
+                if (copied != null) {
+                    opened = ReSession.open(displayName, copied.absolutePath)
+                }
+            }
+            val parseMs = ((System.nanoTime() - openStartNs) / 1_000_000L).coerceAtLeast(0L)
             val newSession = opened.getOrNull()
             val newSummary = newSession?.getSummary()
+            val totalMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(ioMs + parseMs)
 
             mainHandler.post {
                 if (!isAdded || _binding == null) {
                     worker.execute { newSession?.close() }
                     return@post
                 }
+                stopLoadTimer()
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
+                    lastLoadTimingBadge = String.format(
+                        Locale.US,
+                        "%.2fs (io %dms + open %dms)",
+                        totalMs / 1000.0,
+                        ioMs,
+                        parseMs,
+                    )
                     resetSessionViewState()
                     updateLibInfoHeader(sess.displayName, newSummary)
                     refreshActiveTab()
@@ -387,8 +472,9 @@ class ReStudioFragment : Fragment() {
             return
         }
         val sizeStr = ReTsvParser.formatCompactSize(s.fileSize)
+        val timingSuffix = if (lastLoadTimingBadge.isNotEmpty()) " • $lastLoadTimingBadge" else ""
         binding.tvLibSubtext.text =
-            "ELF${s.bits} • ${s.arch} • ${s.strippedLabel} • $sizeStr • ${s.functionCount} fn / ${s.stringCount} str"
+            "ELF${s.bits} • ${s.arch} • ${s.strippedLabel} • $sizeStr • ${s.functionCount} fn / ${s.stringCount} str$timingSuffix"
     }
 
     private fun resetLibHeaderOnError(msg: String) {

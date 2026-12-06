@@ -7,9 +7,12 @@ use crate::analysis::xrefs::{
     ArmPicState,
 };
 use crate::arch::{decode_instruction_ex, DecodedInsn};
-use crate::binary::elf::{Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind};
+use crate::binary::demangle::DemangleScratch;
+use crate::binary::elf::{
+    demangle_raw_with_scratch, Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind,
+};
 use memmap2::Mmap;
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::fs::File;
 
@@ -19,8 +22,7 @@ pub struct AnalysisSession {
     pub elf: ElfBinary,
     pub strings: Vec<StringEntry>,
     pub functions: Vec<FunctionEntry>,
-    string_index_by_va: HashMap<u64, usize>,
-    symbol_by_va: HashMap<u64, usize>,
+    symbol_va_index: Vec<(u64, u32)>,
 }
 
 impl AnalysisSession {
@@ -31,32 +33,26 @@ impl AnalysisSession {
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
 
         let elf = ElfBinary::parse(&mmap)?;
-        let (strings, functions) = std::thread::scope(|scope| {
+        let (strings, functions, symbol_va_index) = std::thread::scope(|scope| {
             let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
             let f_handle = scope.spawn(|| discover_functions(&mmap, &elf));
-            (s_handle.join().unwrap(), f_handle.join().unwrap())
-        });
-
-        let (string_index_by_va, symbol_by_va) = std::thread::scope(|scope| {
-            let s_ref = &strings;
-            let sym_ref = &elf.symbols;
-            let sh = scope.spawn(move || {
-                let mut map = HashMap::with_capacity(s_ref.len());
-                for (i, s) in s_ref.iter().enumerate() {
-                    map.entry(s.va).or_insert(i);
-                }
-                map
-            });
-            let syh = scope.spawn(move || {
-                let mut map = HashMap::with_capacity(sym_ref.len());
-                for (i, sym) in sym_ref.iter().enumerate() {
+            let syms_ref = &elf.symbols;
+            let sy_handle = scope.spawn(move || {
+                let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(syms_ref.len());
+                for (i, sym) in syms_ref.iter().enumerate() {
                     if sym.va != 0 {
-                        map.entry(sym.va).or_insert(i);
+                        pairs.push((sym.va, i as u32));
                     }
                 }
-                map
+                pairs.sort_unstable();
+                pairs.dedup_by_key(|p| p.0);
+                pairs
             });
-            (sh.join().unwrap(), syh.join().unwrap())
+            (
+                s_handle.join().unwrap(),
+                f_handle.join().unwrap(),
+                sy_handle.join().unwrap(),
+            )
         });
 
         Ok(Self {
@@ -65,8 +61,7 @@ impl AnalysisSession {
             elf,
             strings,
             functions,
-            string_index_by_va,
-            symbol_by_va,
+            symbol_va_index,
         })
     }
 
@@ -169,6 +164,13 @@ impl AnalysisSession {
         let needle = query.trim().to_ascii_lowercase();
         let needle_bytes = needle.as_bytes();
         let check_hex = is_hex_query(needle_bytes);
+        let needs_demangle = query_needs_demangle(needle_bytes);
+        let prefilter = if needs_demangle {
+            longest_ident_token(needle_bytes)
+        } else {
+            &[]
+        };
+        let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&FunctionEntry> = Vec::new();
         let mut total = 0usize;
 
@@ -179,7 +181,18 @@ impl AnalysisSession {
                 _ => {}
             }
             if !needle_bytes.is_empty() {
-                let name_hit = contains_ascii_icase(func.name.as_bytes(), needle_bytes);
+                let name_hit = if let Some(raw) = func.raw_name(&self.elf) {
+                    if !needs_demangle {
+                        contains_ascii_icase(raw.as_bytes(), needle_bytes)
+                    } else if prefilter.is_empty() || contains_ascii_icase(raw.as_bytes(), prefilter) {
+                        let dem = demangle_raw_with_scratch(raw, &mut scratch);
+                        contains_ascii_icase(dem.as_bytes(), needle_bytes)
+                    } else {
+                        false
+                    }
+                } else {
+                    sub_va_contains_lower(func.va, needle_bytes)
+                };
                 if !name_hit && !(check_hex && va_contains_hex_lower(func.va, needle_bytes)) {
                     continue;
                 }
@@ -194,10 +207,11 @@ impl AnalysisSession {
         let _ = writeln!(&mut out, "{total}");
         for f in matched {
             let file_off = self.elf.va_to_offset(f.va).unwrap_or(0);
+            let name = f.display_name(&self.elf, &mut scratch);
             let _ = writeln!(
                 &mut out,
                 "{}\t{} • {} bytes\t0x{:X}\t0x{:X}",
-                sanitize(&f.name),
+                sanitize(&name),
                 f.source.label(),
                 f.size,
                 f.va,
@@ -212,6 +226,13 @@ impl AnalysisSession {
         let needle = query.trim().to_ascii_lowercase();
         let needle_bytes = needle.as_bytes();
         let check_hex = is_hex_query(needle_bytes);
+        let needs_demangle = query_needs_demangle(needle_bytes);
+        let prefilter = if needs_demangle {
+            longest_ident_token(needle_bytes)
+        } else {
+            &[]
+        };
+        let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&SymbolInfo> = Vec::new();
         let mut total = 0usize;
 
@@ -222,8 +243,15 @@ impl AnalysisSession {
                 _ => {}
             }
             if !needle_bytes.is_empty() {
-                let name_hit = contains_ascii_icase(sym.display_name.as_bytes(), needle_bytes)
-                    || contains_ascii_icase(sym.raw_name.as_bytes(), needle_bytes);
+                let raw = sym.raw_name.as_str();
+                let name_hit = if !needs_demangle {
+                    contains_ascii_icase(raw.as_bytes(), needle_bytes)
+                } else if prefilter.is_empty() || contains_ascii_icase(raw.as_bytes(), prefilter) {
+                    let dem = sym.display_name_with_scratch(&mut scratch);
+                    contains_ascii_icase(dem.as_bytes(), needle_bytes)
+                } else {
+                    false
+                };
                 if !name_hit && !(check_hex && va_contains_hex_lower(sym.va, needle_bytes)) {
                     continue;
                 }
@@ -238,10 +266,11 @@ impl AnalysisSession {
         let _ = writeln!(&mut out, "{total}");
         for s in matched {
             let file_off = if s.va > 0 { self.elf.va_to_offset(s.va).unwrap_or(0) } else { 0 };
+            let name = s.display_name_with_scratch(&mut scratch);
             let _ = writeln!(
                 &mut out,
                 "{}\t{}\t0x{:X}\t0x{:X}",
-                sanitize(&s.display_name),
+                sanitize(&name),
                 s.kind.label(),
                 s.va,
                 file_off
@@ -274,7 +303,7 @@ impl AnalysisSession {
             &self.elf,
             &self.functions,
             |va| self.lookup_string(va),
-            |va| self.lookup_symbol(va),
+            |va| self.lookup_symbol_cow(va),
             target_va,
         );
         // Callers are fetched asynchronously by UI via find_xrefs_to_tsv so opening Disasm is instant.
@@ -324,6 +353,7 @@ impl AnalysisSession {
 
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
         let mut arm_pic = ArmPicState::new();
+        let mut scratch = DemangleScratch::default();
         let mut lines = Vec::with_capacity(count);
         let mut pos = 0usize;
         let max_count = count.clamp(1, 250);
@@ -369,14 +399,20 @@ impl AnalysisSession {
             if let Some(bt) = dec.branch_target {
                 let norm_bt = if self.elf.arch == Arch::Arm { bt & !1 } else { bt };
                 if let Some(lbl) = self
-                    .lookup_symbol(bt)
-                    .or_else(|| self.lookup_symbol(norm_bt))
-                    .map(|s| s.to_string())
-                    .or_else(|| self.elf.plt_by_va.get(&bt).or_else(|| self.elf.plt_by_va.get(&norm_bt)).cloned())
+                    .lookup_symbol_with_scratch(bt, &mut scratch)
+                    .or_else(|| self.lookup_symbol_with_scratch(norm_bt, &mut scratch))
+                    .map(|s| s.into_owned())
+                    .or_else(|| {
+                        self.elf
+                            .plt_by_va
+                            .get(&bt)
+                            .or_else(|| self.elf.plt_by_va.get(&norm_bt))
+                            .map(|raw| demangle_raw_with_scratch(raw, &mut scratch).into_owned())
+                    })
                     .or_else(|| {
                         find_containing_function(&self.functions, norm_bt)
                             .filter(|f| f.va == norm_bt)
-                            .map(|f| f.name.clone())
+                            .map(|f| f.display_name(&self.elf, &mut scratch))
                     })
                 {
                     comment = lbl;
@@ -389,7 +425,7 @@ impl AnalysisSession {
                             &self.mmap,
                             &self.elf,
                             |v| self.lookup_string(v),
-                            |v| self.lookup_symbol(v),
+                            |v| self.lookup_symbol_cow(v),
                             va,
                         )
                         .is_some()
@@ -408,7 +444,7 @@ impl AnalysisSession {
                         &self.mmap,
                         &self.elf,
                         |v| self.lookup_string(v),
-                        |v| self.lookup_symbol(v),
+                        |v| self.lookup_symbol_cow(v),
                         dva,
                     ) {
                         target_va = dva;
@@ -422,7 +458,7 @@ impl AnalysisSession {
                 if let Some(fn_start) = find_containing_function(&self.functions, cur_va)
                     .filter(|f| f.va == cur_va)
                 {
-                    comment = format!("; fn {}", fn_start.name);
+                    comment = format!("; fn {}", fn_start.display_name(&self.elf, &mut scratch));
                 }
             }
 
@@ -454,16 +490,92 @@ impl AnalysisSession {
 
     #[inline]
     fn lookup_string(&self, va: u64) -> Option<&StringEntry> {
-        self.string_index_by_va.get(&va).and_then(|&idx| self.strings.get(idx))
+        let idx = self.strings.binary_search_by_key(&va, |s| s.va).ok()?;
+        self.strings.get(idx)
     }
 
     #[inline]
-    fn lookup_symbol(&self, va: u64) -> Option<&str> {
-        self.symbol_by_va
-            .get(&va)
-            .and_then(|&idx| self.elf.symbols.get(idx))
-            .map(|sym| sym.display_name.as_str())
+    fn lookup_symbol_raw(&self, va: u64) -> Option<&str> {
+        let pos = self.symbol_va_index.binary_search_by_key(&va, |p| p.0).ok()?;
+        let (_, idx) = self.symbol_va_index[pos];
+        self.elf.symbols.get(idx as usize).map(|s| s.raw_name.as_str())
     }
+
+    #[inline]
+    fn lookup_symbol_with_scratch<'a>(
+        &'a self,
+        va: u64,
+        scratch: &mut DemangleScratch,
+    ) -> Option<Cow<'a, str>> {
+        let raw = self.lookup_symbol_raw(va)?;
+        Some(demangle_raw_with_scratch(raw, scratch))
+    }
+
+    #[inline]
+    fn lookup_symbol_cow(&self, va: u64) -> Option<Cow<'_, str>> {
+        let raw = self.lookup_symbol_raw(va)?;
+        if !raw.starts_with("_Z") {
+            return Some(Cow::Borrowed(raw));
+        }
+        let mut scratch = DemangleScratch::default();
+        Some(Cow::Owned(demangle_raw_with_scratch(raw, &mut scratch).into_owned()))
+    }
+}
+
+#[inline]
+fn query_needs_demangle(needle: &[u8]) -> bool {
+    needle.iter().any(|&b| {
+        matches!(
+            b,
+            b':' | b'(' | b')' | b'<' | b'>' | b'*' | b'&' | b'~' | b',' | b' ' | b'[' | b']'
+        )
+    })
+}
+
+fn longest_ident_token(needle: &[u8]) -> &[u8] {
+    let mut best: &[u8] = &[];
+    let mut start: Option<usize> = None;
+    for (i, &b) in needle.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            if i - s > best.len() {
+                best = &needle[s..i];
+            }
+        }
+    }
+    if let Some(s) = start {
+        if needle.len() - s > best.len() {
+            best = &needle[s..];
+        }
+    }
+    if best.len() >= 3 { best } else { &[] }
+}
+
+#[inline]
+fn sub_va_contains_lower(va: u64, needle_lower: &[u8]) -> bool {
+    let mut buf = [0u8; 22];
+    buf[..4].copy_from_slice(b"sub_");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut v = va;
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while v != 0 {
+            tmp[len] = HEX[(v & 0xF) as usize];
+            len += 1;
+            v >>= 4;
+        }
+    }
+    for k in 0..len {
+        buf[4 + k] = tmp[len - 1 - k];
+    }
+    contains_ascii_icase(&buf[..4 + len], needle_lower)
 }
 
 #[inline]

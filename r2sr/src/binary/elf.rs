@@ -141,12 +141,36 @@ impl SymbolKind {
 #[derive(Debug, Clone)]
 pub struct SymbolInfo {
     pub raw_name: String,
-    pub display_name: String,
     pub va: u64,
     pub size: u64,
     pub sym_type: u8,
     pub bind: u8,
     pub kind: SymbolKind,
+}
+
+impl SymbolInfo {
+    pub fn display_name(&self) -> Cow<'_, str> {
+        let mut scratch = DemangleScratch::default();
+        Cow::Owned(demangle_raw_with_scratch(&self.raw_name, &mut scratch).into_owned())
+    }
+
+    pub fn display_name_with_scratch(&self, scratch: &mut DemangleScratch) -> Cow<'_, str> {
+        demangle_raw_with_scratch(&self.raw_name, scratch)
+    }
+}
+
+pub fn demangle_raw_with_scratch<'a>(
+    raw: &'a str,
+    scratch: &mut DemangleScratch,
+) -> Cow<'a, str> {
+    if !raw.starts_with("_Z") {
+        return Cow::Borrowed(raw);
+    }
+    if let Some(base) = raw.strip_suffix("@plt") {
+        let d = demangle_symbol_with_scratch(base, scratch);
+        return Cow::Owned(format!("{d}@plt"));
+    }
+    Cow::Owned(demangle_symbol_with_scratch(raw, scratch))
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +443,6 @@ impl ElfBinary {
             };
 
             if n_threads <= 1 {
-                let mut scratch = DemangleScratch::default();
                 let chunk = parse_symbol_chunk(
                     sym_bytes,
                     str_bytes,
@@ -430,7 +453,6 @@ impl ElfBinary {
                     is_le,
                     arch,
                     is_dynsym,
-                    &mut scratch,
                 );
                 symbols.extend(chunk.0);
                 arm_map.extend(chunk.1);
@@ -449,7 +471,6 @@ impl ElfBinary {
                         }
                         let end_idx = ((tid + 1) * per).min(count);
                         handles.push(scope.spawn(move || {
-                            let mut scratch = DemangleScratch::default();
                             parse_symbol_chunk(
                                 sym_bytes,
                                 str_bytes,
@@ -460,7 +481,6 @@ impl ElfBinary {
                                 is_le,
                                 arch,
                                 is_dynsym,
-                                &mut scratch,
                             )
                         }));
                     }
@@ -999,7 +1019,6 @@ impl ElfBinary {
             return (plt_by_va, plt_syms);
         }
 
-        let mut scratch = DemangleScratch::default();
         for sec in &self.sections {
             if sec.sh_type != SHT_RELA && sec.sh_type != SHT_REL {
                 continue;
@@ -1041,14 +1060,9 @@ impl ElfBinary {
                         let sym_name = read_cstr_cow(dynsym_str_bytes, str_off as usize);
                         if !sym_name.is_empty() {
                             let label = format!("{sym_name}@plt");
-                            let disp = format!(
-                                "{}@plt",
-                                demangle_symbol_with_scratch(&sym_name, &mut scratch)
-                            );
                             plt_by_va.insert(stub_va, label.clone());
                             plt_syms.push(SymbolInfo {
                                 raw_name: label,
-                                display_name: disp,
                                 va: stub_va,
                                 size: stub_size,
                                 sym_type: 2,
@@ -1185,7 +1199,6 @@ fn parse_symbol_chunk(
     is_le: bool,
     arch: Arch,
     is_dynsym: bool,
-    scratch: &mut DemangleScratch,
 ) -> (Vec<SymbolInfo>, Vec<ArmMapEntry>, Vec<u32>, Vec<u64>) {
     let chunk_len = end_idx.saturating_sub(start_idx);
     let mut syms = Vec::with_capacity(chunk_len);
@@ -1250,10 +1263,8 @@ fn parse_symbol_chunk(
             value
         };
 
-        let display_name = demangle_symbol_with_scratch(&raw_cow, scratch);
         syms.push(SymbolInfo {
             raw_name: raw_cow.into_owned(),
-            display_name,
             va: norm_va,
             size,
             sym_type,
@@ -1710,7 +1721,7 @@ mod tests {
                     let syms: HashMap<u64, &str> = elf
                         .symbols
                         .iter()
-                        .map(|s| (s.va, s.display_name.as_str()))
+                        .map(|s| (s.va, s.raw_name.as_str()))
                         .collect();
                     let str_map: HashMap<u64, _> = strings.iter().map(|s| (s.va, s)).collect();
                     if let Some(f) = funcs.first() {

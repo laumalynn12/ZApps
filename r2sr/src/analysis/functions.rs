@@ -1,9 +1,13 @@
 //! 3-layer ELF function discovery (symbols/PLT, unwind tables, call targets & prologues).
 
 use crate::arch::{decode_instruction_ex, is_prologue_bytes, scan_raw_insns};
-use crate::binary::elf::{read_u16, read_u32, Arch, ElfBinary, SymbolKind};
+use crate::binary::demangle::DemangleScratch;
+use crate::binary::elf::{demangle_raw_with_scratch, read_u16, read_u32, Arch, ElfBinary, SymbolKind};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const SYNTHETIC_SYM: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionSource {
@@ -40,9 +44,35 @@ impl FunctionSource {
 pub struct FunctionEntry {
     pub va: u64,
     pub size: u64,
-    pub name: String,
+    pub sym_idx: u32,
     pub source: FunctionSource,
     pub is_named: bool,
+}
+
+impl FunctionEntry {
+    pub fn raw_name<'a>(&self, elf: &'a ElfBinary) -> Option<&'a str> {
+        if self.sym_idx == SYNTHETIC_SYM {
+            None
+        } else {
+            elf.symbols.get(self.sym_idx as usize).map(|s| s.raw_name.as_str())
+        }
+    }
+
+    pub fn display_name(&self, elf: &ElfBinary, scratch: &mut DemangleScratch) -> String {
+        if let Some(raw) = self.raw_name(elf) {
+            demangle_raw_with_scratch(raw, scratch).into_owned()
+        } else {
+            format!("sub_{:X}", self.va)
+        }
+    }
+
+    pub fn name_cow<'a>(&self, elf: &'a ElfBinary, scratch: &mut DemangleScratch) -> Cow<'a, str> {
+        if let Some(raw) = self.raw_name(elf) {
+            demangle_raw_with_scratch(raw, scratch)
+        } else {
+            Cow::Owned(format!("sub_{:X}", self.va))
+        }
+    }
 }
 
 pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
@@ -50,7 +80,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         Vec::with_capacity(elf.symbols.len() + elf.unwind_funcs.len());
 
     // Layer 1: Named symbols (STT_FUNC) and PLT stubs.
-    for sym in &elf.symbols {
+    for (idx, sym) in elf.symbols.iter().enumerate() {
         if sym.va == 0 {
             continue;
         }
@@ -67,7 +97,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         entries.push(FunctionEntry {
             va: norm_va,
             size: sym.size,
-            name: sym.display_name.clone(),
+            sym_idx: idx as u32,
             source,
             is_named: true,
         });
@@ -81,7 +111,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         entries.push(FunctionEntry {
             va: unw.va,
             size: unw.size,
-            name: format!("sub_{:X}", unw.va),
+            sym_idx: SYNTHETIC_SYM,
             source: FunctionSource::Unwind,
             is_named: false,
         });
@@ -197,7 +227,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
                         list.push(FunctionEntry {
                             va,
                             size: 0,
-                            name: format!("sub_{va:X}"),
+                            sym_idx: SYNTHETIC_SYM,
                             source: FunctionSource::CallTarget,
                             is_named: false,
                         });
@@ -214,7 +244,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
                     list.push(FunctionEntry {
                         va,
                         size: 0,
-                        name: format!("sub_{va:X}"),
+                        sym_idx: SYNTHETIC_SYM,
                         source: FunctionSource::Prologue,
                         is_named: false,
                     });
@@ -439,7 +469,7 @@ fn insert_l3(extra: &mut HashMap<u64, FunctionEntry>, va: u64, source: FunctionS
                 FunctionEntry {
                     va,
                     size: 0,
-                    name: format!("sub_{va:X}"),
+                    sym_idx: SYNTHETIC_SYM,
                     source,
                     is_named: false,
                 },
@@ -612,7 +642,6 @@ mod tests {
             }],
             symbols: vec![crate::binary::elf::SymbolInfo {
                 raw_name: "real_fn".to_string(),
-                display_name: "real_fn".to_string(),
                 va: 0x1000,
                 size: 0x14,
                 sym_type: 2,
@@ -627,6 +656,6 @@ mod tests {
         };
         let funcs = discover_functions(&bytes, &elf);
         assert_eq!(funcs.len(), 1);
-        assert_eq!(funcs[0].name, "real_fn");
+        assert_eq!(funcs[0].raw_name(&elf), Some("real_fn"));
     }
 }

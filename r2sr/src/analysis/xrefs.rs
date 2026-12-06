@@ -6,7 +6,9 @@ use crate::arch::{
     decode_instruction_ex, fast_a64_adr, fast_a64_adrp, fast_a64_branch_target, scan_instructions,
     DecodedInsn,
 };
+use crate::binary::demangle::DemangleScratch;
 use crate::binary::elf::{read_u32, Arch, ArmMode, ElfBinary};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -162,7 +164,7 @@ pub fn find_xrefs_to(
             for slot_va in elf.relocs_by_target.slots(key) {
                 total += 1;
                 if out.len() < MAX_XREF_HITS {
-                    out.push(make_caller_record(funcs, slot_va, target_va, "RELOC", "DATA"));
+                    out.push(make_caller_record(elf, funcs, slot_va, target_va, "RELOC", "DATA"));
                 }
             }
         }
@@ -260,6 +262,7 @@ pub fn find_xrefs_to(
                     total += 1;
                     if out.len() < MAX_XREF_HITS {
                         out.push(make_caller_record(
+                            elf,
                             funcs,
                             va,
                             target_va,
@@ -274,7 +277,7 @@ pub fn find_xrefs_to(
                 if dva == target_va {
                     total += 1;
                     if out.len() < MAX_XREF_HITS {
-                        out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
+                        out.push(make_caller_record(elf, funcs, va, target_va, tag, "DATA"));
                     }
                 }
             }
@@ -285,7 +288,7 @@ pub fn find_xrefs_to(
                     if dva == target_va || norm_dva == norm_target {
                         total += 1;
                         if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
+                            out.push(make_caller_record(elf, funcs, va, target_va, tag, "DATA"));
                         }
                     }
                 }
@@ -293,7 +296,7 @@ pub fn find_xrefs_to(
                     if lit == target_va || (lit & !1) == norm_target {
                         total += 1;
                         if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(funcs, va, target_va, "ADR", "DATA"));
+                            out.push(make_caller_record(elf, funcs, va, target_va, "ADR", "DATA"));
                         }
                     }
                 }
@@ -306,7 +309,7 @@ pub fn find_xrefs_to(
                     };
                     total += 1;
                     if out.len() < MAX_XREF_HITS {
-                        out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
+                        out.push(make_caller_record(elf, funcs, va, target_va, tag, "DATA"));
                     }
                 }
             }
@@ -332,7 +335,7 @@ pub fn inspect_function_flow(
         elf,
         funcs,
         |va| strings_by_va.get(&va).copied(),
-        |va| syms_by_va.get(&va).copied(),
+        |va| syms_by_va.get(&va).map(|&s| Cow::Borrowed(s)),
         target_va,
     )
 }
@@ -347,11 +350,12 @@ pub fn inspect_function_flow_with<'a, FStr, FSym>(
 ) -> FunctionFlow
 where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
-    FSym: Fn(u64) -> Option<&'a str>,
+    FSym: Fn(u64) -> Option<Cow<'a, str>>,
 {
+    let mut scratch = DemangleScratch::default();
     let active = find_containing_function(funcs, target_va);
     let (func_name, start_va, size) = match active {
-        Some(f) => (f.name.clone(), f.va, f.size.clamp(4, 0x4000)),
+        Some(f) => (f.display_name(elf, &mut scratch), f.va, f.size.clamp(4, 0x4000)),
         None => (format!("loc_{target_va:X}"), target_va, 0x200),
     };
     let end_va = start_va.saturating_add(size);
@@ -396,9 +400,9 @@ where
             if dec.is_call || bt < start_va || bt >= end_va {
                 if seen_callees.insert(bt) {
                     let callee_name = get_sym(bt)
-                        .map(|s| s.to_string())
+                        .map(|s| s.into_owned())
                         .or_else(|| elf.plt_by_va.get(&bt).cloned())
-                        .or_else(|| find_containing_function(funcs, bt).map(|f| f.name.clone()))
+                        .or_else(|| find_containing_function(funcs, bt).map(|f| f.display_name(elf, &mut scratch)))
                         .unwrap_or_else(|| format!("sub_{bt:X}"));
                     callees.push(XrefRecord {
                         site_va: va,
@@ -461,7 +465,7 @@ pub fn describe_data_target(
         data,
         elf,
         |v| strings_by_va.get(&v).copied(),
-        |v| syms_by_va.get(&v).copied(),
+        |v| syms_by_va.get(&v).map(|&s| Cow::Borrowed(s)),
         va,
     )
 }
@@ -475,13 +479,13 @@ pub fn describe_data_target_with<'a, FStr, FSym>(
 ) -> Option<String>
 where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
-    FSym: Fn(u64) -> Option<&'a str>,
+    FSym: Fn(u64) -> Option<Cow<'a, str>>,
 {
     if let Some(se) = get_str(va) {
         return Some(format!("\"{}\"", se.read_preview(data, 48)));
     }
     if let Some(sym) = get_sym(va) {
-        return Some(sym.to_string());
+        return Some(sym.into_owned());
     }
     if let Some(plt) = elf.plt_by_va.get(&va) {
         return Some(plt.clone());
@@ -549,6 +553,7 @@ fn scan_a64_xref_chunk(
                         total += 1;
                         if out.len() < max_hits {
                             out.push(make_caller_record(
+                                elf,
                                 funcs,
                                 va,
                                 target_va,
@@ -561,7 +566,7 @@ fn scan_a64_xref_chunk(
                 if dec.literal_va == Some(target_va) {
                     total += 1;
                     if out.len() < max_hits {
-                        out.push(make_caller_record(funcs, va, target_va, "ADR", "DATA"));
+                        out.push(make_caller_record(elf, funcs, va, target_va, "ADR", "DATA"));
                     }
                 }
             }
@@ -569,7 +574,7 @@ fn scan_a64_xref_chunk(
                 if record && dva == target_va {
                     total += 1;
                     if out.len() < max_hits {
-                        out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
+                        out.push(make_caller_record(elf, funcs, va, target_va, tag, "DATA"));
                     }
                 }
             }
@@ -593,19 +598,22 @@ fn scan_a64_xref_chunk(
 }
 
 fn make_caller_record(
+    elf: &ElfBinary,
     funcs: &[FunctionEntry],
     site_va: u64,
     target_va: u64,
     op: &str,
     kind: &'static str,
 ) -> XrefRecord {
+    let mut scratch = DemangleScratch::default();
     let label = match find_containing_function(funcs, site_va) {
         Some(f) => {
+            let name = f.display_name(elf, &mut scratch);
             let delta = site_va.saturating_sub(f.va);
             if delta == 0 {
-                f.name.clone()
+                name
             } else {
-                format!("{}+0x{delta:X}", f.name)
+                format!("{name}+0x{delta:X}")
             }
         }
         None => format!("loc_{site_va:X}"),
@@ -660,7 +668,24 @@ mod tests {
                 entsize: 0,
                 link: 0,
             }],
-            symbols: vec![],
+            symbols: vec![
+                crate::binary::elf::SymbolInfo {
+                    raw_name: "caller_fn".to_string(),
+                    va: 0x1000,
+                    size: 0x14,
+                    sym_type: 2,
+                    bind: 1,
+                    kind: SymbolKind::Export,
+                },
+                crate::binary::elf::SymbolInfo {
+                    raw_name: "helper_fn".to_string(),
+                    va: 0x1014,
+                    size: 0x4,
+                    sym_type: 2,
+                    bind: 1,
+                    kind: SymbolKind::Export,
+                },
+            ],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
             arm_map: vec![],
@@ -668,8 +693,8 @@ mod tests {
             relocs_by_target: Default::default(),
         };
         let funcs = vec![
-            FunctionEntry { va: 0x1000, size: 0x14, name: "caller_fn".to_string(), source: FunctionSource::Symbol, is_named: true },
-            FunctionEntry { va: 0x1014, size: 0x4, name: "helper_fn".to_string(), source: FunctionSource::Symbol, is_named: true },
+            FunctionEntry { va: 0x1000, size: 0x14, sym_idx: 0, source: FunctionSource::Symbol, is_named: true },
+            FunctionEntry { va: 0x1014, size: 0x4, sym_idx: 1, source: FunctionSource::Symbol, is_named: true },
         ];
 
         let (str_hits, str_total) = find_xrefs_to(&bytes, &elf, &funcs, 0x3020);
@@ -727,7 +752,7 @@ mod tests {
         let funcs = vec![FunctionEntry {
             va: 0x1000,
             size: 8,
-            name: "arm_fn".to_string(),
+            sym_idx: crate::analysis::functions::SYNTHETIC_SYM,
             source: FunctionSource::Symbol,
             is_named: true,
         }];
@@ -782,7 +807,7 @@ mod tests {
         let funcs = vec![FunctionEntry {
             va: 0x1000,
             size: bytes.len() as u64,
-            name: "test_fn".to_string(),
+            sym_idx: crate::analysis::functions::SYNTHETIC_SYM,
             source: FunctionSource::Symbol,
             is_named: true,
         }];
@@ -836,7 +861,7 @@ mod tests {
         let funcs = vec![FunctionEntry {
             va: 0x1000,
             size: 12,
-            name: "pic_fn".to_string(),
+            sym_idx: crate::analysis::functions::SYNTHETIC_SYM,
             source: FunctionSource::Symbol,
             is_named: true,
         }];

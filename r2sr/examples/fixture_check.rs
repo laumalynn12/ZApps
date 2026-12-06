@@ -74,7 +74,7 @@ fn main() {
                     let funcs = r2sr::analysis::functions::discover_functions(&mutated, &elf);
                     let str_map: HashMap<u64, _> = strs.iter().map(|s| (s.va, s)).collect();
                     let sym_map: HashMap<u64, &str> =
-                        elf.symbols.iter().map(|s| (s.va, s.display_name.as_str())).collect();
+                        elf.symbols.iter().map(|s| (s.va, s.raw_name.as_str())).collect();
                     if let Some(f) = funcs.first() {
                         let _ = inspect_function_flow(&mutated, &elf, &funcs, &str_map, &sym_map, f.va);
                         let _ = find_xrefs_to(&mutated, &elf, &funcs, f.va);

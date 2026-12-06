@@ -132,7 +132,7 @@ fn main() {
         let mut sym_map: HashMap<u64, &str> = HashMap::with_capacity(session.elf.symbols.len());
         for s in &session.elf.symbols {
             if s.va != 0 {
-                sym_map.insert(s.va, s.display_name.as_str());
+                sym_map.insert(s.va, s.raw_name.as_str());
             }
         }
 
