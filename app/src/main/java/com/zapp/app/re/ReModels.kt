@@ -308,7 +308,7 @@ object ReTsvParser {
         for (i in 1 until lines.size) {
             val p = lines[i].split('\t')
             when (p[0]) {
-                "BLK" if p.size >= 7 -> {
+                "BLK" -> if (p.size >= 7) {
                     blocks.add(
                         CfgBlockInfo(
                             id = p[1].toIntOrNull() ?: blocks.size,
@@ -322,7 +322,7 @@ object ReTsvParser {
                         )
                     )
                 }
-                "EDG" if p.size >= 6 -> {
+                "EDG" -> if (p.size >= 6) {
                     edges.add(
                         CfgEdgeInfo(
                             fromBlock = p[1].toIntOrNull() ?: 0,
@@ -361,7 +361,7 @@ object ReTsvParser {
         for (i in 1 until lines.size) {
             val p = lines[i].split('\t')
             when (p[0]) {
-                "CALL" if p.size >= 9 -> {
+                "CALL" -> if (p.size >= 9) {
                     calls.add(
                         CallSiteInfo(
                             siteVa = parseHexAddress(p[1]) ?: 0L,
@@ -377,7 +377,7 @@ object ReTsvParser {
                         )
                     )
                 }
-                "ACC" if p.size >= 6 -> {
+                "ACC" -> if (p.size >= 6) {
                     accesses.add(
                         StructAccessInfo(
                             siteVa = parseHexAddress(p[1]) ?: 0L,
