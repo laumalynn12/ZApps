@@ -68,9 +68,6 @@
     <string name="re_flow_hide">Hide</string>
     <string name="re_disasm_mode_func">Func</string>
     <string name="re_disasm_mode_linear">Linear</string>
-    <string name="re_disasm_bytes">Bytes</string>
-    <string name="re_disasm_expand">Full</string>
-    <string name="re_disasm_collapse">Normal</string>
 
     <string name="re_prev_page">Prev</string>
     <string name="re_next_page">Next</string>

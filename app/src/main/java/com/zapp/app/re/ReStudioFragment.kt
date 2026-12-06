@@ -118,12 +118,6 @@ class ReStudioFragment : Fragment() {
     private var isDisasmPseudoMode: Boolean
         get() = ReStudioStore.isDisasmPseudoMode
         set(value) { ReStudioStore.isDisasmPseudoMode = value }
-    private var showDisasmBytes: Boolean
-        get() = ReStudioStore.showDisasmBytes
-        set(value) { ReStudioStore.showDisasmBytes = value }
-    private var isReaderExpanded: Boolean
-        get() = ReStudioStore.isReaderExpanded
-        set(value) { ReStudioStore.isReaderExpanded = value }
     private var currentFlow: FunctionFlowInfo?
         get() = ReStudioStore.currentFlow
         set(value) { ReStudioStore.currentFlow = value }
@@ -185,7 +179,6 @@ class ReStudioFragment : Fragment() {
     private val disasmAdapter = ReDisasmAdapter(
         onClick = { row -> handleDisasmRowClick(row) },
         onLongClick = { row -> showDisasmContextActions(row) },
-        onTableMetricsChanged = { m -> applyDisasmTableHeaderMetrics(m) },
     )
 
     private val searchRunnable = Runnable {
@@ -246,14 +239,10 @@ class ReStudioFragment : Fragment() {
 
         val contentLm = LinearLayoutManager(requireContext())
         binding.rvContent.layoutManager = contentLm
-        val disasmLm = LinearLayoutManager(requireContext())
-        binding.rvDisasm.layoutManager = disasmLm
-        binding.rvDisasm.adapter = disasmAdapter
         binding.rvFlowItems.layoutManager = LinearLayoutManager(requireContext())
         binding.rvFlowItems.adapter = flowAdapter
 
-        setupInfiniteScroll(binding.rvContent, contentLm)
-        setupInfiniteScroll(binding.rvDisasm, disasmLm)
+        setupInfiniteScroll(contentLm)
         setupTopControls()
         setupTabs()
         setupSearchAndFilters()
@@ -383,8 +372,8 @@ class ReStudioFragment : Fragment() {
         pseudoController.shutdown()
     }
 
-    private fun setupInfiniteScroll(rv: RecyclerView, lm: LinearLayoutManager) {
-        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+    private fun setupInfiniteScroll(lm: LinearLayoutManager) {
+        binding.rvContent.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (dy <= 0 || isFetchingMore) return
                 val totalVisible = lm.itemCount
@@ -528,22 +517,12 @@ class ReStudioFragment : Fragment() {
                 restoreOrLoadDisasm(disasmStartVa, disasmHighlightVa, queryGeneration, restoreCachedScroll = false)
             }
         }
-        binding.btnDisasmExpand.setOnClickListener {
-            isReaderExpanded = !isReaderExpanded
-            applyReaderExpansionUi()
-        }
 
         binding.btnFlowCallers.setOnClickListener { toggleFlowDrawer(FlowKind.CALLERS) }
         binding.btnFlowCallees.setOnClickListener { toggleFlowDrawer(FlowKind.CALLEES) }
         binding.btnFlowData.setOnClickListener { toggleFlowDrawer(FlowKind.DATA_REFS) }
         binding.btnFlowCfg.setOnClickListener { toggleFlowDrawer(FlowKind.CFG_BLOCKS) }
         binding.btnFlowDeep.setOnClickListener { toggleFlowDrawer(FlowKind.DEEP_CALLS) }
-        binding.btnFlowBytes.setOnClickListener {
-            showDisasmBytes = !showDisasmBytes
-            disasmAdapter.setShowBytes(showDisasmBytes)
-            context?.let { applyDisasmTableHeaderMetrics(disasmAdapter.currentMetrics(it)) }
-            updateDisasmBytesChipUi()
-        }
         binding.btnFlowPseudo.setOnClickListener {
             if (session == null) return@setOnClickListener
             saveActiveTabScrollState()
@@ -877,14 +856,8 @@ class ReStudioFragment : Fragment() {
         tabListCache.remove(tab)
     }
 
-    private fun activeContentRecyclerView(): RecyclerView? {
-        val b = _binding ?: return null
-        return if (currentTab == Tab.DISASM && !isDisasmPseudoMode) b.rvDisasm else b.rvContent
-    }
-
     private fun captureContentScroll(): Pair<Int, Int> {
-        val rv = activeContentRecyclerView() ?: return 0 to 0
-        val lm = rv.layoutManager as? LinearLayoutManager ?: return 0 to 0
+        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return 0 to 0
         val pos = lm.findFirstVisibleItemPosition()
         if (pos == RecyclerView.NO_POSITION) return 0 to 0
         val top = lm.findViewByPosition(pos)?.top ?: 0
@@ -892,10 +865,9 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun restoreContentScroll(pos: Int, topOffset: Int) {
-        val rv = activeContentRecyclerView() ?: return
-        val lm = rv.layoutManager as? LinearLayoutManager ?: return
+        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return
         val clamped = pos.coerceAtLeast(0)
-        rv.post {
+        binding.rvContent.post {
             if (_binding == null) return@post
             lm.scrollToPositionWithOffset(clamped, topOffset)
         }
@@ -1005,93 +977,15 @@ class ReStudioFragment : Fragment() {
 
         updateFilterButtons()
         updateDisasmScopeUi()
-        updateDisasmBytesChipUi()
-        applyReaderExpansionUi()
-        disasmAdapter.setShowBytes(showDisasmBytes)
 
-        val showDisasmTable = currentTab == Tab.DISASM && !isDisasmPseudoMode
-        binding.hsvDisasm.visibility = if (showDisasmTable) View.VISIBLE else View.GONE
-        binding.rvContent.visibility = if (showDisasmTable) View.GONE else View.VISIBLE
-
-        val listOrPseudoAdapter = if (currentTab == Tab.DISASM) pseudoController.adapter else listAdapter
-        if (binding.rvContent.adapter !== listOrPseudoAdapter) {
-            binding.rvContent.adapter = listOrPseudoAdapter
+        val targetAdapter = if (currentTab == Tab.DISASM) {
+            if (isDisasmPseudoMode) pseudoController.adapter else disasmAdapter
+        } else {
+            listAdapter
         }
-        if (showDisasmTable) {
-            applyDisasmTableHeaderMetrics(disasmAdapter.currentMetrics(ctx))
+        if (binding.rvContent.adapter !== targetAdapter) {
+            binding.rvContent.adapter = targetAdapter
         }
-    }
-
-    private fun applyDisasmTableHeaderMetrics(m: DisasmTableMetrics) {
-        val b = _binding ?: return
-        fun setW(v: View, w: Int) {
-            val lp = v.layoutParams
-            if (lp != null && lp.width != w) {
-                lp.width = w
-                v.layoutParams = lp
-            }
-        }
-        val hasRows = disasmAdapter.itemCount > 0
-        b.llDisasmTableHeader.visibility = if (hasRows) View.VISIBLE else View.GONE
-        setW(b.hdrAsmVa, m.vaWidthPx)
-        setW(b.hdrAsmMnem, m.mnemWidthPx)
-        setW(b.hdrAsmOps, m.opsWidthPx)
-
-        val bytesVis = if (m.showBytesCol) View.VISIBLE else View.GONE
-        b.hdrAsmBytes.visibility = bytesVis
-        b.hdrDivBytes.visibility = bytesVis
-        if (m.showBytesCol) setW(b.hdrAsmBytes, m.bytesWidthPx)
-
-        val flowVis = if (m.hasFlowCol) View.VISIBLE else View.GONE
-        b.hdrAsmFlow.visibility = flowVis
-        b.hdrDivFlow.visibility = flowVis
-        if (m.hasFlowCol) setW(b.hdrAsmFlow, m.flowWidthPx)
-
-        val cmtVis = if (m.hasCommentCol) View.VISIBLE else View.GONE
-        b.hdrAsmComment.visibility = cmtVis
-        b.hdrDivComment.visibility = cmtVis
-        if (m.hasCommentCol) setW(b.hdrAsmComment, m.commentWidthPx)
-    }
-
-    private fun updateDisasmBytesChipUi() {
-        val ctx = context ?: return
-        val teal = ContextCompat.getColor(ctx, R.color.teal)
-        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
-        binding.btnFlowBytes.visibility = if (isDisasmPseudoMode) View.GONE else View.VISIBLE
-        binding.btnFlowBytes.setBackgroundResource(
-            if (showDisasmBytes) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
-        )
-        binding.btnFlowBytes.setTextColor(if (showDisasmBytes) teal else muted)
-    }
-
-    private fun applyReaderExpansionUi() {
-        val ctx = context ?: return
-        val teal = ContextCompat.getColor(ctx, R.color.teal)
-        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
-        val expanded = currentTab == Tab.DISASM && isReaderExpanded
-
-        binding.panelLibInfo.visibility = if (expanded) View.GONE else View.VISIBLE
-        binding.tabBar.visibility = if (expanded) View.GONE else View.VISIBLE
-
-        val lp = binding.lowerViewport.layoutParams as? ViewGroup.MarginLayoutParams
-        val desiredTop = if (expanded) (70f * resources.displayMetrics.density).toInt() else 0
-        if (lp != null && lp.topMargin != desiredTop) {
-            lp.topMargin = desiredTop
-            binding.lowerViewport.layoutParams = lp
-        }
-
-        binding.guideBoxLeft.setGuidelinePercent(if (expanded) 0.015f else 0.05f)
-        binding.guideBoxRight.setGuidelinePercent(if (expanded) 0.985f else 0.95f)
-        binding.guideBoxTop.setGuidelinePercent(if (expanded) 0.0f else 0.02f)
-        binding.guideBoxBottom.setGuidelinePercent(if (expanded) 0.99f else 0.95f)
-
-        binding.btnDisasmExpand.setText(
-            if (expanded) R.string.re_disasm_collapse else R.string.re_disasm_expand
-        )
-        binding.btnDisasmExpand.setBackgroundResource(
-            if (expanded) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
-        )
-        binding.btnDisasmExpand.setTextColor(if (expanded) teal else muted)
     }
 
     private fun updateFilterButtons() {
@@ -1513,17 +1407,15 @@ class ReStudioFragment : Fragment() {
         cached.callersLoaded = callersReady
 
         disasmAdapter.submitWindow(cached.rows, highlightVa)
-        applyDisasmTableHeaderMetrics(disasmAdapter.currentMetrics(requireContext()))
         if (!isDisasmPseudoMode) {
             if (restoreCachedScroll && (highlightVa == cached.highlightVa || cached.scrollPos > 0)) {
                 restoreContentScroll(cached.scrollPos, cached.scrollOffset)
             } else {
-                binding.hsvDisasm.scrollTo(0, 0)
                 val hlIdx = cached.rows.indexOfFirst { it.va == highlightVa }
                 if (hlIdx > 0) {
                     restoreContentScroll(hlIdx, 0)
                 } else {
-                    binding.rvDisasm.scrollToPosition(0)
+                    binding.rvContent.scrollToPosition(0)
                 }
             }
         }
@@ -1667,15 +1559,8 @@ class ReStudioFragment : Fragment() {
                 currentCallers = initialCallers
                 hasMoreDisasm = moreAvailable
                 disasmAdapter.submitWindow(rows, highlightVa)
-                context?.let { applyDisasmTableHeaderMetrics(disasmAdapter.currentMetrics(it)) }
                 if (!isDisasmPseudoMode) {
-                    binding.hsvDisasm.scrollTo(0, 0)
-                    val hlIdx = rows.indexOfFirst { it.va == highlightVa }
-                    if (hlIdx > 0) {
-                        restoreContentScroll(hlIdx, 0)
-                    } else {
-                        binding.rvDisasm.scrollToPosition(0)
-                    }
+                    binding.rvContent.scrollToPosition(0)
                 }
 
                 val funcTitle = flow?.let {
@@ -1780,7 +1665,6 @@ class ReStudioFragment : Fragment() {
                 }
                 if (moreRows.isNotEmpty()) {
                     disasmAdapter.appendWindow(moreRows)
-                    context?.let { applyDisasmTableHeaderMetrics(disasmAdapter.currentMetrics(it)) }
                 }
                 disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.let { cached ->
                     cached.rows.addAll(moreRows)
@@ -2496,7 +2380,6 @@ class ReStudioFragment : Fragment() {
     private fun renderEmptyState() {
         listAdapter.submitList(emptyList())
         disasmAdapter.submitWindow(emptyList())
-        binding.llDisasmTableHeader.visibility = View.GONE
         binding.tvResultStatus.text = ""
         binding.tvEmptyState.setText(R.string.re_no_library_sub)
         binding.tvEmptyState.visibility = View.VISIBLE
