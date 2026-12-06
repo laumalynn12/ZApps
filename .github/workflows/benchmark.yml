@@ -1,0 +1,220 @@
+name: r2sr Test & Benchmark (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_mode:
+        description: "Source of binary to benchmark"
+        type: choice
+        default: "release-asset"
+        options:
+          - release-asset
+          - custom-url
+          - fixtures-only
+      release_tag:
+        description: "GitHub Release tag (used when target_mode = release-asset)"
+        type: string
+        default: "bench-assets"
+      asset_name:
+        description: "Release asset filename (.so or .zip)"
+        type: string
+        default: "asset_1e8c57674981.zip"
+      custom_url:
+        description: "Direct URL to .so or .zip (used when target_mode = custom-url)"
+        type: string
+        default: ""
+      archive_password:
+        description: "Optional zip password (empty = use secrets.BENCH_ARCHIVE_PASS)"
+        type: string
+        default: ""
+      run_unit_tests:
+        description: "Run cargo test --lib on r2sr & il2cpp"
+        type: boolean
+        default: true
+      run_cross_fixtures:
+        description: "Also compile & verify multi-arch cross-gcc fixtures vs NDK llvm-objdump"
+        type: boolean
+        default: false
+      run_fuzz:
+        description: "Run byte-mutation crash check on benchmark binary"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust host toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Unit tests (r2sr & il2cpp)
+        if: ${{ inputs.run_unit_tests }}
+        run: |
+          (cd r2sr && cargo test --lib -- --nocapture)
+          (cd il2cpp && cargo test --workspace --lib)
+
+      - name: Download & extract target binary
+        if: ${{ inputs.target_mode != 'fixtures-only' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_SECRET_PASS: ${{ secrets.BENCH_ARCHIVE_PASS }}
+          INPUT_PASS: ${{ inputs.archive_password }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/bench_target
+          mkdir -p /tmp/bench_target/dl /tmp/bench_target/out
+
+          if [ "${{ inputs.target_mode }}" = "release-asset" ]; then
+            tag="${{ inputs.release_tag }}"
+            asset="${{ inputs.asset_name }}"
+            test -n "$tag" && test -n "$asset"
+            gh release download "$tag" -R "${{ github.repository }}" -p "$asset" -D /tmp/bench_target/dl
+            dl="/tmp/bench_target/dl/$asset"
+          else
+            url="${{ inputs.custom_url }}"
+            test -n "$url" || { echo "custom_url is empty"; exit 1; }
+            dl="/tmp/bench_target/dl/target.bin"
+            curl -fsSL "$url" -o "$dl"
+          fi
+
+          pw="${INPUT_PASS:-$BENCH_SECRET_PASS}"
+          is_zip=0
+          if [[ "$dl" == *.zip ]] || python3 -c "import sys; sys.exit(0 if open(sys.argv[1],'rb').read(4)==b'PK\x03\x04' else 1)" "$dl"; then
+            is_zip=1
+          fi
+          if [ "$is_zip" = "1" ]; then
+            if [ -n "$pw" ]; then
+              unzip -q -o -P "$pw" "$dl" -d /tmp/bench_target/out
+            else
+              unzip -q -o "$dl" -d /tmp/bench_target/out
+            fi
+            so=$(find /tmp/bench_target/out -type f -name '*.so' -printf '%s\t%p\n' | sort -nr | head -n1 | cut -f2-)
+            if [ -z "$so" ]; then
+              so=$(find /tmp/bench_target/out -type f -printf '%s\t%p\n' | sort -nr | head -n1 | cut -f2-)
+            fi
+          else
+            so="$dl"
+          fi
+
+          test -f "$so" || { echo "No extracted binary found"; exit 1; }
+          ls -lh "$so"
+          echo "BENCH_SO=$so" >> "$GITHUB_ENV"
+
+      - name: Run r2sr benchmark on target binary
+        if: ${{ inputs.target_mode != 'fixtures-only' }}
+        run: |
+          (cd r2sr && cargo build --release --example bench_so)
+          extra=()
+          if [ "${{ inputs.run_fuzz }}" = "true" ]; then
+            extra+=(--fuzz 16)
+          fi
+          (cd r2sr && cargo run --release --quiet --example bench_so -- "$BENCH_SO" "${extra[@]}")
+
+      - name: Cleanup extracted target binary
+        if: always()
+        run: rm -rf /tmp/bench_target
+
+      - name: Cross-gcc multi-arch fixture verification
+        if: ${{ inputs.run_cross_fixtures || inputs.target_mode == 'fixtures-only' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+          for pkg in gcc-riscv64-linux-gnu gcc-powerpc64le-linux-gnu gcc-mips-linux-gnu; do
+            sudo apt-get install -y --no-install-recommends "$pkg" || echo "Optional compiler $pkg unavailable"
+          done
+
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          objdump="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          test -x "$objdump" || { echo "Missing llvm-objdump at $objdump"; exit 1; }
+
+          mkdir -p /tmp/fixtures
+          cat <<'EOF' > /tmp/fixtures/t.c
+          #include <stddef.h>
+          static const char *kBanner = "ZAppsFixtureBanner_Long_Enough";
+          static const char *kSecondary = "SecondTargetString_XrefCheck";
+          __attribute__((noinline))
+          int helper_calc(int a, int b) {
+              if (a > b) return a * 3 + 7;
+              return b - a + 1;
+          }
+          __attribute__((visibility("default")))
+          const char *entry_func(int x) {
+              int v = helper_calc(x, 12);
+              return (v & 1) ? kBanner : kSecondary;
+          }
+          EOF
+
+          declare -A COMPILERS=(
+            ["x86_64"]="gcc"
+            ["aarch64"]="aarch64-linux-gnu-gcc"
+            ["armhf"]="arm-linux-gnueabihf-gcc"
+            ["riscv64"]="riscv64-linux-gnu-gcc"
+            ["ppc64le"]="powerpc64le-linux-gnu-gcc"
+            ["mips"]="mips-linux-gnu-gcc"
+          )
+
+          (cd r2sr && cargo build --release --example fixture_check)
+
+          for name in x86_64 aarch64 armhf riscv64 ppc64le mips; do
+            cc="${COMPILERS[$name]}"
+            if ! command -v "$cc" >/dev/null 2>&1; then
+              echo "Skipping $name ($cc not installed)"
+              continue
+            fi
+            so="/tmp/fixtures/lib_${name}.so"
+            "$cc" -O2 -nostdlib -shared -fPIC -o "$so" /tmp/fixtures/t.c
+            echo "=== Fixture [$name] ==="
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --summary)
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --fuzz)
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --dump-text) > "/tmp/fixtures/r2sr_${name}.txt"
+            objdump_flags=(-d --no-show-raw-insn -j .text)
+            if [ "$name" = "x86_64" ]; then
+              objdump_flags+=(-M intel)
+            fi
+            "$objdump" "${objdump_flags[@]}" "$so" > "/tmp/fixtures/objdump_${name}.txt" || true
+
+            python3 - "/tmp/fixtures/r2sr_${name}.txt" "/tmp/fixtures/objdump_${name}.txt" <<'PY'
+          import re, sys
+          r2sr_path, obj_path = sys.argv[1], sys.argv[2]
+          r2 = {}
+          total = 0
+          inst_cnt = 0
+          with open(r2sr_path) as f:
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) == 2:
+                      va = int(parts[0], 16)
+                      mn = parts[1].strip().lower()
+                      r2[va] = mn
+                      total += 1
+                      if mn in (".inst", ".hword", ".byte"):
+                          inst_cnt += 1
+          obj = {}
+          pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z0-9_.]+)")
+          with open(obj_path) as f:
+              for line in f:
+                  m = pat.match(line)
+                  if m:
+                      obj[int(m.group(1), 16)] = m.group(2).lower()
+          inst_pct = (100.0 * inst_cnt / total) if total else 0.0
+          compared = 0
+          mismatches = []
+          for va, om in obj.items():
+              if va in r2:
+                  compared += 1
+                  rm = r2[va]
+                  if rm != om:
+                      mismatches.append((hex(va), rm, om))
+          print(f"total={total} fallback={inst_cnt} ({inst_pct:.2f}%) compared={compared} exact_diff={len(mismatches)}")
+          for va, rm, om in mismatches[:12]:
+              print(f"  diff {va}: r2sr={rm} vs objdump={om}")
+          PY
+          done
