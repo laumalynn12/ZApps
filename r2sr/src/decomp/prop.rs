@@ -695,7 +695,34 @@ fn simplify_and_recover_idioms(
     expr: Expr,
     defs: &HashMap<u32, (usize, Expr, ValType)>,
 ) -> Expr {
-    let folded = fold_constants(expr);
+    let rewritten = match expr {
+        Expr::Field { base, off, width, signed } => Expr::Field {
+            base: Box::new(simplify_and_recover_idioms(*base, defs)),
+            off,
+            width,
+            signed,
+        },
+        Expr::Load { addr, width, signed } => Expr::Load {
+            addr: Box::new(simplify_and_recover_idioms(*addr, defs)),
+            width,
+            signed,
+        },
+        Expr::Unary(op, inner) => {
+            Expr::Unary(op, Box::new(simplify_and_recover_idioms(*inner, defs)))
+        }
+        Expr::Binary(op, a, b) => Expr::Binary(
+            op,
+            Box::new(simplify_and_recover_idioms(*a, defs)),
+            Box::new(simplify_and_recover_idioms(*b, defs)),
+        ),
+        Expr::Ternary { cond, t, f } => Expr::Ternary {
+            cond: Box::new(simplify_and_recover_idioms(*cond, defs)),
+            t: Box::new(simplify_and_recover_idioms(*t, defs)),
+            f: Box::new(simplify_and_recover_idioms(*f, defs)),
+        },
+        other => other,
+    };
+    let folded = fold_constants(rewritten);
     if let Some(div_or_mod) = try_recover_div_mod(&folded, defs) {
         return fold_constants(div_or_mod);
     }
@@ -740,8 +767,10 @@ fn fold_constants(expr: Expr) -> Expr {
                     BinOp::Or => Some(lc | rc),
                     BinOp::Xor => Some(lc ^ rc),
                     BinOp::Shl => Some(lc.wrapping_shl((rc & 63) as u32)),
-                    BinOp::Shr => Some(lc.wrapping_shr((rc & 63) as u32)),
-                    BinOp::AShr => Some(((lc as i64).wrapping_shr((rc & 63) as u32)) as u64),
+                    BinOp::UShr32 => Some(((lc as u32).wrapping_shr((rc & 31) as u32)) as u64),
+                    BinOp::UShr64 => Some(lc.wrapping_shr((rc & 63) as u32)),
+                    BinOp::AShr32 => Some((((lc as i32).wrapping_shr((rc & 31) as u32)) as i64) as u64),
+                    BinOp::AShr64 => Some(((lc as i64).wrapping_shr((rc & 63) as u32)) as u64),
                     _ => None,
                 };
                 if let Some(v) = res {
@@ -838,6 +867,45 @@ fn expr_same_var(a: &Expr, b: &Expr) -> bool {
     }
 }
 
+fn unwrap_width_cast<'a>(mut e: &'a Expr) -> &'a Expr {
+    while let Expr::Unary(UnaryOp::Sxt32 | UnaryOp::Zxt32, inner) = e {
+        e = inner.as_ref();
+    }
+    e
+}
+
+fn expr_equiv(
+    a: &Expr,
+    b: &Expr,
+    defs: &HashMap<u32, (usize, Expr, ValType)>,
+    depth: usize,
+) -> bool {
+    if depth >= 6 {
+        return false;
+    }
+    let ua = unwrap_width_cast(a);
+    let ub = unwrap_width_cast(b);
+    if expr_same_var(ua, ub) {
+        return true;
+    }
+    match (ua, ub) {
+        (Expr::Imm(x), Expr::Imm(y)) => x == y,
+        (Expr::SImm(x), Expr::SImm(y)) => x == y,
+        (Expr::Var { .. }, _) => {
+            let ra = resolve_through_defs(ua, defs, 0);
+            !expr_same_var(ra, ua) && expr_equiv(ra, ub, defs, depth + 1)
+        }
+        (_, Expr::Var { .. }) => {
+            let rb = resolve_through_defs(ub, defs, 0);
+            !expr_same_var(rb, ub) && expr_equiv(ua, rb, defs, depth + 1)
+        }
+        (Expr::Binary(op1, l1, r1), Expr::Binary(op2, l2, r2)) if op1 == op2 => {
+            expr_equiv(l1, l2, defs, depth + 1) && expr_equiv(r1, r2, defs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 /// Verifies `ceil(2^s / N) == M` where `N = round(2^s / M)`. Returns `Some(N)` if exact.
 fn verify_magic_divisor(m: u64, shift: u64, signed: bool) -> Option<u64> {
     if !(32..=63).contains(&shift) {
@@ -864,60 +932,87 @@ fn verify_magic_divisor(m: u64, shift: u64, signed: bool) -> Option<u64> {
     }
 }
 
+fn extract_mul_wide_x_and_m<'a>(
+    mul_def: &'a Expr,
+    defs: &'a HashMap<u32, (usize, Expr, ValType)>,
+    want_signed: bool,
+) -> Option<(Expr, u64)> {
+    let (op, a, b) = as_bin(unwrap_width_cast(mul_def))?;
+    let expected = if want_signed {
+        BinOp::MulWideS
+    } else {
+        BinOp::MulWideU
+    };
+    if op != expected {
+        return None;
+    }
+    if let Some(m_val) = as_const_u64(resolve_through_defs(b, defs, 0)) {
+        return Some((a.clone(), m_val));
+    }
+    if let Some(m_val) = as_const_u64(resolve_through_defs(a, defs, 0)) {
+        return Some((b.clone(), m_val));
+    }
+    None
+}
+
 /// Checks if `expr` represents `(MulWideS/U(x, M) >> shift)` or the sign-adjusted pair.
 fn match_magic_div_expr(
     expr: &Expr,
     defs: &HashMap<u32, (usize, Expr, ValType)>,
 ) -> Option<(Expr, u64, bool)> {
-    let e = resolve_through_defs(expr, defs, 0);
+    let e = resolve_through_defs(unwrap_width_cast(expr), defs, 0);
     let (op, a, b) = as_bin(e)?;
     match op {
         // Signed pattern: (smull(x, M) >> s) + (smull(x, M) >> 63)
         BinOp::Add => {
-            let ra = resolve_through_defs(a, defs, 0);
-            let rb = resolve_through_defs(b, defs, 0);
+            let ra = resolve_through_defs(unwrap_width_cast(a), defs, 0);
+            let rb = resolve_through_defs(unwrap_width_cast(b), defs, 0);
             let try_pair = |sh_part: &Expr, sign_part: &Expr| -> Option<(Expr, u64, bool)> {
-                let (BinOp::AShr | BinOp::Shr, mul_a, s_expr) = as_bin(sh_part)? else {
+                let (
+                    BinOp::AShr64 | BinOp::UShr64 | BinOp::AShr32 | BinOp::UShr32,
+                    mul_a,
+                    s_expr,
+                ) = as_bin(unwrap_width_cast(sh_part))?
+                else {
                     return None;
                 };
                 let Expr::Imm(s) = *s_expr else {
                     return None;
                 };
-                let (BinOp::Shr | BinOp::AShr, mul_b, p63_expr) = as_bin(sign_part)? else {
+                let (BinOp::UShr64 | BinOp::AShr64 | BinOp::UShr32 | BinOp::AShr32, mul_b, p_expr) =
+                    as_bin(unwrap_width_cast(sign_part))?
+                else {
                     return None;
                 };
-                if !matches!(*p63_expr, Expr::Imm(63)) || !expr_same_var(mul_a, mul_b) {
+                if !matches!(*p_expr, Expr::Imm(63) | Expr::Imm(31)) {
+                    return None;
+                }
+                let same_wide = expr_equiv(mul_a, mul_b, defs, 0)
+                    || matches!(as_bin(resolve_through_defs(mul_b, defs, 0)), Some((_, inner, _)) if expr_equiv(mul_a, inner, defs, 0));
+                if !same_wide {
                     return None;
                 }
                 let mul_def = resolve_through_defs(mul_a, defs, 0);
-                if let Some((BinOp::MulWideS, x_expr, rhs_m)) = as_bin(mul_def) {
-                    let m_resolved = resolve_through_defs(rhs_m, defs, 0);
-                    let m_val = as_const_u64(m_resolved)?;
-                    let n = verify_magic_divisor(m_val, s, true)?;
-                    return Some((x_expr.clone(), n, true));
-                }
-                None
+                let (x_expr, m_val) = extract_mul_wide_x_and_m(mul_def, defs, true)?;
+                let n = verify_magic_divisor(m_val, s, true)?;
+                Some((x_expr, n, true))
             };
             try_pair(ra, rb).or_else(|| try_pair(rb, ra))
         }
         // Unsigned or direct shift pattern: umull(x, M) >> s  or  smull(x, M) >> s
-        BinOp::Shr | BinOp::AShr => {
+        BinOp::UShr64 | BinOp::AShr64 | BinOp::UShr32 | BinOp::AShr32 => {
             let Expr::Imm(s) = *b else {
                 return None;
             };
             let mul_def = resolve_through_defs(a, defs, 0);
-            match as_bin(mul_def) {
-                Some((BinOp::MulWideU, x_expr, rhs_m)) => {
-                    let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
-                    let n = verify_magic_divisor(m_val, s, false)?;
-                    Some((x_expr.clone(), n, false))
-                }
-                Some((BinOp::MulWideS, x_expr, rhs_m)) => {
-                    let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
-                    let n = verify_magic_divisor(m_val, s, true)?;
-                    Some((x_expr.clone(), n, true))
-                }
-                _ => None,
+            if let Some((x_expr, m_val)) = extract_mul_wide_x_and_m(mul_def, defs, false) {
+                let n = verify_magic_divisor(m_val, s, false)?;
+                Some((x_expr, n, false))
+            } else if let Some((x_expr, m_val)) = extract_mul_wide_x_and_m(mul_def, defs, true) {
+                let n = verify_magic_divisor(m_val, s, true)?;
+                Some((x_expr, n, true))
+            } else {
+                None
             }
         }
         _ => None,
@@ -928,12 +1023,14 @@ fn match_mul_const(
     expr: &Expr,
     defs: &HashMap<u32, (usize, Expr, ValType)>,
 ) -> Option<(Expr, u64)> {
-    let e = resolve_through_defs(expr, defs, 0);
+    let e = resolve_through_defs(unwrap_width_cast(expr), defs, 0);
     let (op, a, b) = as_bin(e)?;
     match op {
         BinOp::Mul => {
             if let Expr::Imm(n) = *b {
                 Some((a.clone(), n))
+            } else if let Expr::Imm(n) = *a {
+                Some((b.clone(), n))
             } else {
                 None
             }
@@ -941,13 +1038,23 @@ fn match_mul_const(
         BinOp::Add => {
             if let Some((BinOp::Shl, inner, shift_e)) = as_bin(b) {
                 if let Expr::Imm(k) = *shift_e {
-                    if expr_same_var(a, inner) && k < 8 {
+                    if expr_equiv(a, inner, defs, 0) && k < 8 {
                         return Some((a.clone(), 1 + (1u64 << k)));
                     }
                 }
             }
-            if expr_same_var(a, b) {
+            if expr_equiv(a, b, defs, 0) {
                 return Some((a.clone(), 2));
+            }
+            None
+        }
+        BinOp::Sub => {
+            if let Some((BinOp::Shl, inner, shift_e)) = as_bin(a) {
+                if let Expr::Imm(k) = *shift_e {
+                    if expr_equiv(b, inner, defs, 0) && k >= 1 && k < 8 {
+                        return Some((b.clone(), (1u64 << k) - 1));
+                    }
+                }
             }
             None
         }
@@ -976,7 +1083,7 @@ fn try_recover_div_mod(
         if let Some((q_expr, mult_n)) = match_mul_const(rhs_mul, defs) {
             let q_resolved = resolve_through_defs(&q_expr, defs, 0);
             if let Some((div_x, div_n, signed)) = match_magic_div_expr(q_resolved, defs) {
-                if div_n == mult_n && expr_same_var(lhs_x, &div_x) {
+                if div_n == mult_n && expr_equiv(lhs_x, &div_x, defs, 0) {
                     let mod_op = if signed { BinOp::SMod } else { BinOp::UMod };
                     return Some(Expr::Binary(
                         mod_op,
@@ -988,7 +1095,7 @@ fn try_recover_div_mod(
                 as_bin(q_resolved)
             {
                 if let Expr::Imm(div_n) = *div_n_expr {
-                    if div_n == mult_n && expr_same_var(lhs_x, div_x) {
+                    if div_n == mult_n && expr_equiv(lhs_x, div_x, defs, 0) {
                         let mod_op = if op == BinOp::SDiv {
                             BinOp::SMod
                         } else {

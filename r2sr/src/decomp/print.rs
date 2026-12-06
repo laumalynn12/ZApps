@@ -120,7 +120,16 @@ pub fn render_function(
         referenced_labels: &structured.referenced_labels,
         addr_comments,
     };
-    pctx.print_items(&structured.body, 1, &mut out);
+    // Trim redundant final empty `return;` on void functions
+    let trimmed_len = if !prop.returns_value {
+        match structured.body.last() {
+            Some(StructuredItem::Return { value: None, .. }) => structured.body.len() - 1,
+            _ => structured.body.len(),
+        }
+    } else {
+        structured.body.len()
+    };
+    pctx.print_items(&structured.body[..trimmed_len], 1, &mut out);
 
     out.push_str("}\n");
     out
@@ -476,18 +485,35 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
         Expr::Binary(op, a, b) => {
             let child_style_rhs = match op {
                 BinOp::Shl
-                | BinOp::Shr
-                | BinOp::AShr
+                | BinOp::UShr32
+                | BinOp::UShr64
+                | BinOp::AShr32
+                | BinOp::AShr64
                 | BinOp::SDiv
                 | BinOp::UDiv
                 | BinOp::SMod
                 | BinOp::UMod
                 | BinOp::Mul => NumStyle::Decimal,
-                BinOp::And | BinOp::Or => NumStyle::HexMaskOrAddr,
+                BinOp::MulWideS | BinOp::MulWideU | BinOp::And | BinOp::Or => NumStyle::HexMaskOrAddr,
                 BinOp::Add | BinOp::Sub if ptr_arith => NumStyle::HexMaskOrAddr,
                 _ => NumStyle::Auto,
             };
-            let lparen = needs_child_paren(a, *op, true);
+            let wid_cast = match op {
+                BinOp::MulWideS => Some("(int64_t)"),
+                BinOp::MulWideU => Some("(uint64_t)"),
+                BinOp::UShr32 => Some("(uint32_t)"),
+                BinOp::UShr64 => Some("(uint64_t)"),
+                BinOp::AShr32 => Some("(int32_t)"),
+                BinOp::AShr64 => Some("(int64_t)"),
+                _ => None,
+            };
+            if let Some(cast_str) = wid_cast {
+                if !matches!(a.as_ref(), Expr::Imm(_) | Expr::SImm(_)) {
+                    out.push_str(cast_str);
+                }
+            }
+            let lparen = needs_child_paren(a, *op, true)
+                || (wid_cast.is_some() && !a.is_trivial_atom());
             if lparen {
                 out.push('(');
             }
@@ -497,7 +523,18 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 out.push(')');
             }
             let _ = write!(out, " {} ", op.symbol());
-            let rparen = needs_child_paren(b, *op, false);
+            if matches!(op, BinOp::MulWideS | BinOp::MulWideU)
+                && !matches!(b.as_ref(), Expr::Imm(_) | Expr::SImm(_))
+            {
+                out.push_str(if *op == BinOp::MulWideS {
+                    "(int64_t)"
+                } else {
+                    "(uint64_t)"
+                });
+            }
+            let rparen = needs_child_paren(b, *op, false)
+                || (matches!(op, BinOp::MulWideS | BinOp::MulWideU)
+                    && !b.is_trivial_atom());
             if rparen {
                 out.push('(');
             }
@@ -529,12 +566,35 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
     }
 }
 
+fn is_bitwise(op: BinOp) -> bool {
+    matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+}
+
+fn is_arith_or_shift(op: BinOp) -> bool {
+    !op.is_cmp() && !is_bitwise(op)
+}
+
 fn op_precedence(op: BinOp) -> u8 {
     match op {
-        BinOp::Mul | BinOp::MulWideS | BinOp::MulWideU | BinOp::SDiv | BinOp::UDiv | BinOp::SMod | BinOp::UMod => 6,
+        BinOp::Mul
+        | BinOp::MulWideS
+        | BinOp::MulWideU
+        | BinOp::SDiv
+        | BinOp::UDiv
+        | BinOp::SMod
+        | BinOp::UMod => 6,
         BinOp::Add | BinOp::Sub => 5,
-        BinOp::Shl | BinOp::Shr | BinOp::AShr => 4,
-        BinOp::Eq | BinOp::Ne | BinOp::SLt | BinOp::SLe | BinOp::SGt | BinOp::SGe | BinOp::ULt | BinOp::ULe | BinOp::UGt | BinOp::UGe => 3,
+        BinOp::Shl | BinOp::UShr32 | BinOp::UShr64 | BinOp::AShr32 | BinOp::AShr64 => 4,
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::SLt
+        | BinOp::SLe
+        | BinOp::SGt
+        | BinOp::SGe
+        | BinOp::ULt
+        | BinOp::ULe
+        | BinOp::UGt
+        | BinOp::UGe => 3,
         BinOp::And => 2,
         BinOp::Xor => 1,
         BinOp::Or => 0,
@@ -544,19 +604,24 @@ fn op_precedence(op: BinOp) -> u8 {
 fn needs_child_paren(child: &Expr, parent_op: BinOp, is_left: bool) -> bool {
     match child {
         Expr::Binary(cop, _, _) => {
+            if (is_bitwise(parent_op) && is_arith_or_shift(*cop))
+                || (is_arith_or_shift(parent_op) && is_bitwise(*cop))
+            {
+                return true;
+            }
+            if is_bitwise(parent_op) && is_bitwise(*cop) && parent_op != *cop {
+                return true;
+            }
             let p_prec = op_precedence(parent_op);
             let c_prec = op_precedence(*cop);
             if c_prec < p_prec {
                 return true;
             }
-            if c_prec == p_prec {
-                if !is_left && !matches!(parent_op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor) {
-                    return true;
-                }
-                // Show explicit clarity when mixing bitwise ops with add inside XOR, or div/mod with mul
-                if matches!(parent_op, BinOp::Xor | BinOp::And | BinOp::Or) && *cop != parent_op {
-                    return true;
-                }
+            if c_prec == p_prec
+                && !is_left
+                && !matches!(parent_op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor)
+            {
+                return true;
             }
             false
         }

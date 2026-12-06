@@ -41,7 +41,7 @@ import java.util.concurrent.Executors
  */
 class ReStudioFragment : Fragment() {
 
-    private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM, PSEUDO }
+    private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM }
     private enum class FlowKind { CALLERS, CALLEES, DATA_REFS, CFG_BLOCKS, DEEP_CALLS }
 
     private data class NavSpot(val va: Long, val highlightVa: Long, val label: String)
@@ -117,6 +117,7 @@ class ReStudioFragment : Fragment() {
     private var disasmStartVa = 0L
     private var disasmHighlightVa = 0L
     private var disasmScopeFunc = true
+    private var isDisasmPseudoMode = false
     private var currentFlow: FunctionFlowInfo? = null
     private var currentCallers: List<XrefItem> = emptyList()
     private var activeFlowDrawer: FlowKind? = null
@@ -332,7 +333,6 @@ class ReStudioFragment : Fragment() {
             binding.btnTabSymbols to Tab.SYMBOLS,
             binding.btnTabXrefs to Tab.XREFS,
             binding.btnTabDisasm to Tab.DISASM,
-            binding.btnTabPseudo to Tab.PSEUDO,
         )
         for ((btn, tab) in tabPairs) {
             btn.setOnClickListener { switchTab(tab) }
@@ -409,8 +409,13 @@ class ReStudioFragment : Fragment() {
         binding.btnGotoVa.setOnClickListener { showGotoDialog() }
         binding.btnDisasmScope.setOnClickListener {
             saveActiveTabScrollState()
-            disasmScopeFunc = !disasmScopeFunc
-            updateDisasmScopeUi()
+            if (isDisasmPseudoMode) {
+                isDisasmPseudoMode = false
+                applyTabChrome()
+            } else {
+                disasmScopeFunc = !disasmScopeFunc
+                updateDisasmScopeUi()
+            }
             if (currentTab == Tab.DISASM && disasmStartVa != 0L) {
                 queryGeneration++
                 restoreOrLoadDisasm(disasmStartVa, disasmHighlightVa, queryGeneration, restoreCachedScroll = false)
@@ -422,6 +427,22 @@ class ReStudioFragment : Fragment() {
         binding.btnFlowData.setOnClickListener { toggleFlowDrawer(FlowKind.DATA_REFS) }
         binding.btnFlowCfg.setOnClickListener { toggleFlowDrawer(FlowKind.CFG_BLOCKS) }
         binding.btnFlowDeep.setOnClickListener { toggleFlowDrawer(FlowKind.DEEP_CALLS) }
+        binding.btnFlowPseudo.setOnClickListener {
+            if (session == null) return@setOnClickListener
+            saveActiveTabScrollState()
+            isDisasmPseudoMode = !isDisasmPseudoMode
+            applyTabChrome()
+            if (isDisasmPseudoMode) {
+                val target = currentFlow?.startVa?.takeIf { it != 0L }
+                    ?: disasmStartVa.takeIf { it != 0L }
+                    ?: (summary?.entryVa ?: 0L)
+                val title = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
+                pseudoController.loadOrRestore(target, title)
+            } else {
+                val target = disasmStartVa.takeIf { it != 0L } ?: (summary?.entryVa ?: 0L)
+                restoreOrLoadDisasm(target, disasmHighlightVa, queryGeneration, restoreCachedScroll = true)
+            }
+        }
         binding.btnFlowAllXrefs.setOnClickListener {
             val target = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
             val name = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
@@ -664,6 +685,7 @@ class ReStudioFragment : Fragment() {
         currentFlow = null
         currentCallers = emptyList()
         disasmScopeFunc = true
+        isDisasmPseudoMode = false
         activeFlowDrawer = null
         navHistory.clear()
         navIndex = -1
@@ -680,6 +702,10 @@ class ReStudioFragment : Fragment() {
         val timingSuffix = if (lastLoadTimingBadge.isNotEmpty()) " • $lastLoadTimingBadge" else ""
         binding.tvLibSubtext.text =
             "ELF${s.bits} • ${s.arch} • ${s.strippedLabel} • $sizeStr • ${s.functionCount} fn / ${s.stringCount} str$timingSuffix"
+        binding.panelLibInfo.post {
+            _binding?.root?.requestLayout()
+            _binding?.tabBar?.invalidate()
+        }
     }
 
     private fun resetLibHeaderOnError(msg: String) {
@@ -775,11 +801,6 @@ class ReStudioFragment : Fragment() {
             return
         }
 
-        if (currentTab == Tab.PSEUDO) {
-            pseudoController.loadOrRestore()
-            return
-        }
-
         val cached = if (currentTab == Tab.XREFS) {
             xrefHistoryCache[xrefTargetVa]?.also { tabListCache[Tab.XREFS] = it }
         } else {
@@ -823,7 +844,6 @@ class ReStudioFragment : Fragment() {
             binding.btnTabSymbols to Tab.SYMBOLS,
             binding.btnTabXrefs to Tab.XREFS,
             binding.btnTabDisasm to Tab.DISASM,
-            binding.btnTabPseudo to Tab.PSEUDO,
         )
         for ((btn, t) in tabs) {
             val active = t == currentTab
@@ -837,7 +857,14 @@ class ReStudioFragment : Fragment() {
             if (currentTab == Tab.FUNCTIONS || currentTab == Tab.SYMBOLS) View.VISIBLE else View.GONE
         binding.rowXrefHeader.visibility = if (currentTab == Tab.XREFS) View.VISIBLE else View.GONE
         binding.panelDisasmHeader.visibility = if (currentTab == Tab.DISASM) View.VISIBLE else View.GONE
-        binding.panelPseudoHeader.visibility = if (currentTab == Tab.PSEUDO) View.VISIBLE else View.GONE
+        binding.panelPseudoHeader.visibility =
+            if (currentTab == Tab.DISASM && isDisasmPseudoMode) View.VISIBLE else View.GONE
+
+        val magenta = ContextCompat.getColor(ctx, R.color.magenta)
+        binding.btnFlowPseudo.setBackgroundResource(
+            if (isDisasmPseudoMode) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
+        )
+        binding.btnFlowPseudo.setTextColor(if (isDisasmPseudoMode) teal else magenta)
 
         binding.etSearch.hint = when (currentTab) {
             Tab.STRINGS -> getString(R.string.re_search_strings)
@@ -849,10 +876,10 @@ class ReStudioFragment : Fragment() {
         updateFilterButtons()
         updateDisasmScopeUi()
 
-        val targetAdapter = when (currentTab) {
-            Tab.DISASM -> disasmAdapter
-            Tab.PSEUDO -> pseudoController.adapter
-            else -> listAdapter
+        val targetAdapter = if (currentTab == Tab.DISASM) {
+            if (isDisasmPseudoMode) pseudoController.adapter else disasmAdapter
+        } else {
+            listAdapter
         }
         if (binding.rvContent.adapter !== targetAdapter) {
             binding.rvContent.adapter = targetAdapter
@@ -898,11 +925,6 @@ class ReStudioFragment : Fragment() {
         if (currentTab == Tab.DISASM) {
             val target = if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L)
             loadDisasmInitial(target, disasmHighlightVa, genSnapshot)
-            return
-        }
-
-        if (currentTab == Tab.PSEUDO) {
-            pseudoController.loadOrRestore()
             return
         }
 
@@ -1089,7 +1111,7 @@ class ReStudioFragment : Fragment() {
             }
             res.totalCount to rows
         }
-        Tab.DISASM, Tab.PSEUDO -> 0 to emptyList()
+        Tab.DISASM -> 0 to emptyList()
     }
 
     private fun updateStatusLabel(tab: Tab, total: Int) {
@@ -1104,7 +1126,6 @@ class ReStudioFragment : Fragment() {
             } else {
                 "Linear disasm • tap call / branch / data refs to follow"
             }
-            Tab.PSEUDO -> "Pseudo-code • tap function name to jump"
         }
     }
 
@@ -1195,13 +1216,8 @@ class ReStudioFragment : Fragment() {
 
     private fun openPseudoFor(va: Long, label: String) {
         if (va == 0L) return
-        mainHandler.removeCallbacks(searchRunnable)
-        saveActiveTabScrollState()
-        disasmStartVa = va
-        disasmHighlightVa = va
-        currentTab = Tab.PSEUDO
-        applyTabChrome()
-        pseudoController.loadOrRestore(va, label)
+        isDisasmPseudoMode = true
+        navigateToDisasm(va, va, label, pushHistory = true)
     }
 
     private fun openXrefsForTarget(targetVa: Long, label: String) {
@@ -1253,6 +1269,9 @@ class ReStudioFragment : Fragment() {
         genSnapshot: Int,
         restoreCachedScroll: Boolean,
     ) {
+        if (isDisasmPseudoMode && startVa != 0L) {
+            pseudoController.loadOrRestore(startVa, currentFlow?.funcName)
+        }
         val key = DisasmCacheKey(startVa, disasmScopeFunc)
         val cached = disasmCache[key]
         if (cached != null) {
@@ -1283,14 +1302,16 @@ class ReStudioFragment : Fragment() {
         cached.callersLoaded = callersReady
 
         disasmAdapter.submitWindow(cached.rows, highlightVa)
-        if (restoreCachedScroll && (highlightVa == cached.highlightVa || cached.scrollPos > 0)) {
-            restoreContentScroll(cached.scrollPos, cached.scrollOffset)
-        } else {
-            val hlIdx = cached.rows.indexOfFirst { it.va == highlightVa }
-            if (hlIdx > 0) {
-                restoreContentScroll(hlIdx, 0)
+        if (!isDisasmPseudoMode) {
+            if (restoreCachedScroll && (highlightVa == cached.highlightVa || cached.scrollPos > 0)) {
+                restoreContentScroll(cached.scrollPos, cached.scrollOffset)
             } else {
-                binding.rvContent.scrollToPosition(0)
+                val hlIdx = cached.rows.indexOfFirst { it.va == highlightVa }
+                if (hlIdx > 0) {
+                    restoreContentScroll(hlIdx, 0)
+                } else {
+                    binding.rvContent.scrollToPosition(0)
+                }
             }
         }
         cached.highlightVa = highlightVa
@@ -1316,10 +1337,16 @@ class ReStudioFragment : Fragment() {
             populateFlowDrawer(activeFlowDrawer!!)
         }
 
-        updateStatusLabel(Tab.DISASM, cached.rows.size)
-        binding.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
-        if (cached.rows.isEmpty()) {
-            binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
+        if (isDisasmPseudoMode) {
+            val pVa = cached.flow?.startVa?.takeIf { it != 0L } ?: cached.startVa
+            val pName = cached.flow?.funcName ?: ReTsvParser.formatHex(pVa)
+            pseudoController.loadOrRestore(pVa, pName)
+        } else {
+            updateStatusLabel(Tab.DISASM, cached.rows.size)
+            binding.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
+            if (cached.rows.isEmpty()) {
+                binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
+            }
         }
         updateNavButtonsUi()
 
@@ -1427,7 +1454,9 @@ class ReStudioFragment : Fragment() {
                 currentCallers = initialCallers
                 hasMoreDisasm = moreAvailable
                 disasmAdapter.submitWindow(rows, highlightVa)
-                binding.rvContent.scrollToPosition(0)
+                if (!isDisasmPseudoMode) {
+                    binding.rvContent.scrollToPosition(0)
+                }
 
                 val funcTitle = flow?.let {
                     "${it.funcName}  (${it.startVaHex}..${it.endVaHex})"
@@ -1450,10 +1479,16 @@ class ReStudioFragment : Fragment() {
                     populateFlowDrawer(activeFlowDrawer!!)
                 }
 
-                updateStatusLabel(Tab.DISASM, rows.size)
-                binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-                if (rows.isEmpty()) {
-                    binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
+                if (isDisasmPseudoMode) {
+                    val pVa = flow?.startVa?.takeIf { it != 0L } ?: startVa
+                    val pName = flow?.funcName ?: ReTsvParser.formatHex(pVa)
+                    pseudoController.loadOrRestore(pVa, pName)
+                } else {
+                    updateStatusLabel(Tab.DISASM, rows.size)
+                    binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                    if (rows.isEmpty()) {
+                        binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
+                    }
                 }
                 updateNavButtonsUi()
             }

@@ -16,7 +16,8 @@
     <string name="re_tab_symbols">Symbols</string>
     <string name="re_tab_xrefs">Xrefs</string>
     <string name="re_tab_disasm">Disassembly</string>
-    <string name="re_tab_pseudo">Pseudo</string>
+
+    <string name="re_flow_pseudo">Pseudo-C</string>
 
     <string name="re_pseudo_empty_hint">Select a Function or open Disassembly, then switch to Pseudo to decompile</string>
     <string name="re_pseudo_addr_comments">Addr</string>

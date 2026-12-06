@@ -94,7 +94,7 @@
             app:tint="@color/teal" />
     </LinearLayout>
 
-    <!-- All 6 Tabs fitting screen width without horizontal scrolling -->
+    <!-- All 6 Tabs fitting screen width cleanly without clipping active stroke borders -->
     <LinearLayout
         android:id="@+id/tabBar"
         android:layout_width="0dp"
@@ -103,8 +103,10 @@
         android:clipChildren="false"
         android:clipToPadding="false"
         android:orientation="horizontal"
-        android:paddingTop="2dp"
-        android:paddingBottom="2dp"
+        android:paddingStart="2dp"
+        android:paddingTop="3dp"
+        android:paddingEnd="2dp"
+        android:paddingBottom="3dp"
         app:layout_constraintEnd_toEndOf="@id/guideOuterRight"
         app:layout_constraintStart_toStartOf="@id/guideOuterLeft"
         app:layout_constraintTop_toBottomOf="@id/panelLibInfo">
@@ -208,8 +210,7 @@
             android:id="@+id/btnTabDisasm"
             android:layout_width="0dp"
             android:layout_height="34dp"
-            android:layout_marginEnd="4dp"
-            android:layout_weight="8.8"
+            android:layout_weight="11.2"
             android:background="@drawable/bg_re_tab_inactive"
             android:gravity="center"
             android:maxLines="1"
@@ -219,25 +220,7 @@
             android:textColor="@color/text_secondary"
             android:textStyle="bold"
             app:autoSizeMaxTextSize="11.5sp"
-            app:autoSizeMinTextSize="6.5sp"
-            app:autoSizeStepGranularity="0.5sp"
-            app:autoSizeTextType="uniform" />
-
-        <androidx.appcompat.widget.AppCompatTextView
-            android:id="@+id/btnTabPseudo"
-            android:layout_width="0dp"
-            android:layout_height="34dp"
-            android:layout_weight="7.6"
-            android:background="@drawable/bg_re_tab_inactive"
-            android:gravity="center"
-            android:maxLines="1"
-            android:paddingStart="3dp"
-            android:paddingEnd="3dp"
-            android:text="@string/re_tab_pseudo"
-            android:textColor="@color/text_secondary"
-            android:textStyle="bold"
-            app:autoSizeMaxTextSize="11.5sp"
-            app:autoSizeMinTextSize="6.5sp"
+            app:autoSizeMinTextSize="7sp"
             app:autoSizeStepGranularity="0.5sp"
             app:autoSizeTextType="uniform" />
     </LinearLayout>
@@ -271,7 +254,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            app:layout_constraintGuide_percent="0.015" />
+            app:layout_constraintGuide_percent="0.02" />
 
         <androidx.constraintlayout.widget.Guideline
             android:id="@+id/guideBoxBottom"
@@ -581,6 +564,20 @@
                             android:paddingEnd="9dp"
                             android:text="@string/re_flow_deep"
                             android:textColor="@color/text_ascii"
+                            android:textSize="10.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnFlowPseudo"
+                            android:layout_width="wrap_content"
+                            android:layout_height="26dp"
+                            android:layout_marginEnd="5dp"
+                            android:background="@drawable/bg_re_tab_inactive"
+                            android:gravity="center"
+                            android:paddingStart="9dp"
+                            android:paddingEnd="9dp"
+                            android:text="@string/re_flow_pseudo"
+                            android:textColor="@color/magenta"
                             android:textSize="10.5sp"
                             android:textStyle="bold" />
 

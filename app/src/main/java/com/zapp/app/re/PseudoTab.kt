@@ -47,6 +47,8 @@ class PseudoTabController(
     private var currentCode: String = ""
     private var currentFlags: Int = 0
     private var cachedVa: Long = 0L
+    private var cachedFuncStart: Long = 0L
+    private var cachedFuncEnd: Long = 0L
     private var cachedFlags: Int = -1
     private var addrCommentsEnabled: Boolean = false
 
@@ -81,6 +83,8 @@ class PseudoTabController(
         currentName = ""
         currentCode = ""
         cachedVa = 0L
+        cachedFuncStart = 0L
+        cachedFuncEnd = 0L
         cachedFlags = -1
         adapter.submitCode("")
     }
@@ -91,8 +95,8 @@ class PseudoTabController(
         if (activeSession == null || !activeSession.isOpen) return
 
         val va = targetVa?.takeIf { it != 0L }
-            ?: currentVa.takeIf { it != 0L }
-            ?: getFallbackVa()
+            ?: getFallbackVa().takeIf { it != 0L }
+            ?: currentVa
 
         if (va == 0L) {
             binding.tvPseudoFuncTitle.text = ""
@@ -103,21 +107,26 @@ class PseudoTabController(
             return
         }
 
-        if (va == cachedVa && currentFlags == cachedFlags && currentCode.isNotEmpty()) {
+        val sameCachedFunc = va == cachedVa ||
+            (cachedFuncStart != 0L && cachedFuncEnd > cachedFuncStart && va in cachedFuncStart until cachedFuncEnd)
+
+        if (sameCachedFunc && currentFlags == cachedFlags && currentCode.isNotEmpty()) {
             binding.tvEmptyState.visibility = View.GONE
             binding.tvPseudoFuncTitle.text = currentName.ifBlank { ReTsvParser.formatHex(va) }
             updateStatusText(va)
             return
         }
 
-        loadPseudo(va, label ?: currentName, force = false)
+        loadPseudo(va, label ?: "", force = false)
     }
 
     private fun loadPseudo(va: Long, displayNameHint: String, force: Boolean) {
         val activeSession = getSession() ?: return
         val binding = getBinding() ?: return
         val flags = if (addrCommentsEnabled) 1 else 0
-        if (!force && va == cachedVa && flags == cachedFlags && currentCode.isNotEmpty()) {
+        val sameCachedFunc = va == cachedVa ||
+            (cachedFuncStart != 0L && cachedFuncEnd > cachedFuncStart && va in cachedFuncStart until cachedFuncEnd)
+        if (!force && sameCachedFunc && flags == cachedFlags && currentCode.isNotEmpty()) {
             return
         }
 
@@ -125,21 +134,23 @@ class PseudoTabController(
         val genSnapshot = activeGen
         currentVa = va
         currentFlags = flags
-        if (displayNameHint.isNotBlank()) {
-            currentName = displayNameHint
-        }
+        currentName = displayNameHint.ifBlank { ReTsvParser.formatHex(va) }
 
         binding.tvEmptyState.visibility = View.GONE
         binding.progressLoading.visibility = View.VISIBLE
-        binding.tvPseudoFuncTitle.text = currentName.ifBlank { ReTsvParser.formatHex(va) }
+        binding.tvPseudoFuncTitle.text = currentName
         binding.tvResultStatus.text = "Decompiling ${ReTsvParser.formatHex(va)}…"
 
         worker.execute {
             val res = activeSession.decompileFunction(va, flags)
             val targets = HashMap<String, Long>()
+            var resolvedStart = 0L
+            var resolvedEnd = 0L
             if (res.isSuccess) {
                 val flow = activeSession.inspectFunction(va)
                 if (flow != null) {
+                    resolvedStart = flow.startVa
+                    resolvedEnd = flow.endVa
                     if (flow.funcName.isNotBlank()) {
                         targets[sanitizeIdent(flow.funcName)] = flow.startVa
                     }
@@ -159,6 +170,8 @@ class PseudoTabController(
                 res.onSuccess { code ->
                     currentCode = code
                     cachedVa = va
+                    cachedFuncStart = resolvedStart
+                    cachedFuncEnd = resolvedEnd
                     cachedFlags = flags
                     val firstHeaderName = extractHeaderName(code)
                     if (firstHeaderName.isNotBlank()) {
@@ -168,9 +181,12 @@ class PseudoTabController(
                     adapter.submitCode(code, targets)
                     b.rvContent.scrollToPosition(0)
                     b.tvEmptyState.visibility = View.GONE
-                    updateStatusText(va)
+                    updateStatusText(if (resolvedStart != 0L) resolvedStart else va)
                 }.onFailure { err ->
                     currentCode = ""
+                    cachedVa = 0L
+                    cachedFuncStart = 0L
+                    cachedFuncEnd = 0L
                     adapter.submitCode("")
                     b.tvResultStatus.text = err.message ?: "Decompile failed"
                     b.tvEmptyState.text = err.message ?: fragment.getString(R.string.re_pseudo_empty_hint)

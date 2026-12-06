@@ -761,7 +761,7 @@ where
                 }
             }
             "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "lsl" | "lsr"
-            | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull"
+            | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull" | "smnegl"
                 if ops.len() >= 3 =>
             {
                 if let (Some((rd, rd_bits)), Some(lhs), Some(rhs)) = (
@@ -776,21 +776,34 @@ where
                         "orr" => (BinOp::Or, false, rd_bits),
                         "eor" => (BinOp::Xor, false, rd_bits),
                         "lsl" => (BinOp::Shl, false, rd_bits),
-                        "lsr" => (BinOp::Shr, false, rd_bits),
-                        "asr" => (BinOp::AShr, true, rd_bits),
-                        "smull" => (BinOp::MulWideS, true, 64),
+                        "lsr" => (
+                            if rd_bits == 32 { BinOp::UShr32 } else { BinOp::UShr64 },
+                            false,
+                            rd_bits,
+                        ),
+                        "asr" => (
+                            if rd_bits == 32 { BinOp::AShr32 } else { BinOp::AShr64 },
+                            true,
+                            rd_bits,
+                        ),
+                        "smull" | "smnegl" => (BinOp::MulWideS, true, 64),
                         "umull" => (BinOp::MulWideU, false, 64),
                         "mul" => (BinOp::Mul, true, rd_bits),
                         "sdiv" => (BinOp::SDiv, true, rd_bits),
                         _ => (BinOp::UDiv, false, rd_bits),
                     };
                     let rhs_with_shift = if ops.len() >= 4 {
-                        apply_optional_shift(rhs, ops[3])
+                        apply_optional_shift(rhs, ops[3], rd_bits)
                     } else {
                         rhs
                     };
                     let expr = if mn == "orr" && matches!(lhs, Expr::Imm(0)) {
                         rhs_with_shift
+                    } else if mn == "smnegl" {
+                        Expr::Unary(
+                            UnaryOp::Neg,
+                            Box::new(Expr::Binary(bin_op, Box::new(lhs), Box::new(rhs_with_shift))),
+                        )
                     } else {
                         Expr::Binary(bin_op, Box::new(lhs), Box::new(rhs_with_shift))
                     };
@@ -817,7 +830,7 @@ where
                     return;
                 }
             }
-            "madd" | "msub" if ops.len() >= 4 => {
+            "madd" | "msub" | "smaddl" | "umaddl" | "smsubl" | "umsubl" if ops.len() >= 4 => {
                 if let (Some((rd, rd_bits)), Some(rn), Some(rm), Some(ra)) = (
                     parse_a64_reg_bits(ops[0]),
                     operand_to_expr(ops[1]),
@@ -825,19 +838,58 @@ where
                     operand_to_expr(ops[3]),
                 ) {
                     if rd < 31 {
-                        let prod = Expr::Binary(BinOp::Mul, Box::new(rn), Box::new(rm));
-                        let expr = if matches!(ra, Expr::Imm(0)) && mn == "madd" {
-                            prod
-                        } else if mn == "madd" {
+                        let (mul_op, signed, out_bits) = match mn.as_str() {
+                            "smaddl" | "smsubl" => (BinOp::MulWideS, true, 64),
+                            "umaddl" | "umsubl" => (BinOp::MulWideU, false, 64),
+                            _ => (BinOp::Mul, true, rd_bits),
+                        };
+                        let prod = Expr::Binary(mul_op, Box::new(rn), Box::new(rm));
+                        let is_add = matches!(mn.as_str(), "madd" | "smaddl" | "umaddl");
+                        let expr = if matches!(ra, Expr::Imm(0)) {
+                            if is_add {
+                                prod
+                            } else {
+                                Expr::Unary(UnaryOp::Neg, Box::new(prod))
+                            }
+                        } else if is_add {
                             Expr::Binary(BinOp::Add, Box::new(ra), Box::new(prod))
                         } else {
                             Expr::Binary(BinOp::Sub, Box::new(ra), Box::new(prod))
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg { reg: rd, bits: rd_bits },
+                            dst: LVal::Reg { reg: rd, bits: out_bits },
                             src: expr,
-                            ty: ValType::from_bits(rd_bits, true),
+                            ty: ValType::from_bits(out_bits, signed),
+                        });
+                        return;
+                    }
+                }
+            }
+            "ubfiz" if ops.len() >= 4 => {
+                if let (Some((rd, rd_bits)), Some(rn), Some(lsb), Some(width)) = (
+                    parse_a64_reg_bits(ops[0]),
+                    operand_to_expr(ops[1]),
+                    parse_imm_u64(ops[2]),
+                    parse_imm_u64(ops[3]),
+                ) {
+                    if rd < 31 && width > 0 && width <= 64 {
+                        let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                        let masked = if mask == u64::MAX {
+                            rn
+                        } else {
+                            Expr::Binary(BinOp::And, Box::new(rn), Box::new(Expr::Imm(mask)))
+                        };
+                        let shifted = if lsb > 0 {
+                            Expr::Binary(BinOp::Shl, Box::new(masked), Box::new(Expr::Imm(lsb)))
+                        } else {
+                            masked
+                        };
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
+                            src: shifted,
+                            ty: ValType::from_bits(rd_bits, false),
                         });
                         return;
                     }
@@ -851,26 +903,42 @@ where
                     parse_imm_u64(ops[3]),
                 ) {
                     if rd < 31 && width > 0 && width <= 64 {
+                        let is_signed = mn.starts_with('s');
+                        let shift_op = match (is_signed, rd_bits == 32) {
+                            (true, true) => BinOp::AShr32,
+                            (true, false) => BinOp::AShr64,
+                            (false, true) => BinOp::UShr32,
+                            (false, false) => BinOp::UShr64,
+                        };
                         let shifted = if lsb > 0 {
-                            Expr::Binary(BinOp::Shr, Box::new(rn), Box::new(Expr::Imm(lsb)))
+                            Expr::Binary(shift_op, Box::new(rn), Box::new(Expr::Imm(lsb)))
                         } else {
                             rn
                         };
-                        let mask = if width >= 64 {
-                            u64::MAX
+                        let result_expr = if is_signed {
+                            match width {
+                                8 => Expr::Unary(UnaryOp::Sxt8, Box::new(shifted)),
+                                16 => Expr::Unary(UnaryOp::Sxt16, Box::new(shifted)),
+                                32 => Expr::Unary(UnaryOp::Sxt32, Box::new(shifted)),
+                                _ => shifted,
+                            }
                         } else {
-                            (1u64 << width) - 1
-                        };
-                        let masked = if mask == u64::MAX {
-                            shifted
-                        } else {
-                            Expr::Binary(BinOp::And, Box::new(shifted), Box::new(Expr::Imm(mask)))
+                            let mask = if width >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << width) - 1
+                            };
+                            if mask == u64::MAX {
+                                shifted
+                            } else {
+                                Expr::Binary(BinOp::And, Box::new(shifted), Box::new(Expr::Imm(mask)))
+                            }
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
                             dst: LVal::Reg { reg: rd, bits: rd_bits },
-                            src: masked,
-                            ty: ValType::from_bits(rd_bits, mn.starts_with('s')),
+                            src: result_expr,
+                            ty: ValType::from_bits(rd_bits, is_signed),
                         });
                         return;
                     }
@@ -1269,7 +1337,7 @@ fn operand_to_expr(tok: &str) -> Option<Expr> {
     None
 }
 
-fn apply_optional_shift(expr: Expr, shift_tok: &str) -> Expr {
+fn apply_optional_shift(expr: Expr, shift_tok: &str, bits: u8) -> Expr {
     let lower = shift_tok.trim().to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("lsl").map(str::trim) {
         if let Some(n) = parse_imm_u64(rest) {
@@ -1280,13 +1348,15 @@ fn apply_optional_shift(expr: Expr, shift_tok: &str) -> Expr {
     } else if let Some(rest) = lower.strip_prefix("lsr").map(str::trim) {
         if let Some(n) = parse_imm_u64(rest) {
             if n > 0 {
-                return Expr::Binary(BinOp::Shr, Box::new(expr), Box::new(Expr::Imm(n)));
+                let op = if bits == 32 { BinOp::UShr32 } else { BinOp::UShr64 };
+                return Expr::Binary(op, Box::new(expr), Box::new(Expr::Imm(n)));
             }
         }
     } else if let Some(rest) = lower.strip_prefix("asr").map(str::trim) {
         if let Some(n) = parse_imm_u64(rest) {
             if n > 0 {
-                return Expr::Binary(BinOp::AShr, Box::new(expr), Box::new(Expr::Imm(n)));
+                let op = if bits == 32 { BinOp::AShr32 } else { BinOp::AShr64 };
+                return Expr::Binary(op, Box::new(expr), Box::new(Expr::Imm(n)));
             }
         }
     } else if let Some(rest) = lower.strip_prefix("sxtw").map(str::trim) {
