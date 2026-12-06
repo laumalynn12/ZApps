@@ -356,9 +356,6 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
         .iter()
         .any(|g| g.0 == InsnGroupType::CS_GRP_RET as u8 || g.0 == InsnGroupType::CS_GRP_IRET as u8);
     let is_jump = groups.iter().any(|g| g.0 == InsnGroupType::CS_GRP_JUMP as u8);
-    let is_branch_rel = groups
-        .iter()
-        .any(|g| g.0 == InsnGroupType::CS_GRP_BRANCH_RELATIVE as u8);
     let id = insn.id().0;
     let is_branch = out.is_call || is_jump;
 
@@ -543,14 +540,14 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     && id != RiscVInsn::RISCV_INS_C_JAL as u32
                     && id != RiscVInsn::RISCV_INS_C_JALR as u32;
             }
-            if is_branch {
+            let is_direct_riscv = id == RiscVInsn::RISCV_INS_JAL as u32
+                || id == RiscVInsn::RISCV_INS_C_J as u32
+                || id == RiscVInsn::RISCV_INS_C_JAL as u32
+                || out.is_cond_branch;
+            if is_direct_riscv && (is_branch || out.is_call) {
                 for op in d.operands() {
                     if let RiscVOperand::Imm(v) = op {
-                        out.branch_target = Some(if is_branch_rel {
-                            va.wrapping_add_signed(v)
-                        } else {
-                            v as u64
-                        });
+                        out.branch_target = Some(va.wrapping_add_signed(v));
                     }
                 }
             }
