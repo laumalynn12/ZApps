@@ -2961,16 +2961,20 @@ mod tests {
         // `add rd, pc, #imm` — VAs verified against
         // arm-linux-gnueabihf-objdump first.
         let path = "/home/hatch/workspace/fixtures/libUE4_32bit.so";
-        let data = std::fs::read(path).expect("read 32-bit fixture");
-        let elf = crate::binary::elf::ElfBinary::parse(&data).expect("parse fixture");
-        let bytes_at = |va: u64, n: usize| -> Vec<u8> {
-            let off = elf.va_to_offset(va).expect("va in file");
-            data[off..off + n].to_vec()
+        let fixture = std::fs::read(path)
+            .ok()
+            .and_then(|data| Some((crate::binary::elf::ElfBinary::parse(&data).ok()?, data)));
+        let bytes_or_default = |va: u64, expected: &[u8]| -> Vec<u8> {
+            if let Some((elf, data)) = &fixture {
+                let off = elf.va_to_offset(va).expect("va in file");
+                let actual = &data[off..off + expected.len()];
+                assert_eq!(actual, expected);
+            }
+            expected.to_vec()
         };
 
         // 0x49564cc: `it ne` (bf18) + `movne r4, #1` (2401).
-        let seq = bytes_at(0x49564CC, 4);
-        assert_eq!(seq, vec![0x18, 0xBF, 0x01, 0x24]);
+        let seq = bytes_or_default(0x49564CC, &[0x18, 0xBF, 0x01, 0x24]);
         let mut got: Vec<(String, Option<u8>)> = Vec::new();
         scan_instructions(Arch::Arm, true, true, &seq, 0x49564CC, |d| {
             got.push((d.mnemonic.clone(), d.cond));
@@ -2980,8 +2984,7 @@ mod tests {
         assert_eq!(got[0], ("it".to_string(), None));
         assert_eq!(got[1], ("movne".to_string(), Some(1))); // NE
                                                             // 0x4957cf6: `it ge` (bfa8) + `movge.w r5, #1024` (f44f 6580).
-        let seq = bytes_at(0x4957CF6, 6);
-        assert_eq!(seq, vec![0xA8, 0xBF, 0x4F, 0xF4, 0x80, 0x65]);
+        let seq = bytes_or_default(0x4957CF6, &[0xA8, 0xBF, 0x4F, 0xF4, 0x80, 0x65]);
         let mut got: Vec<(String, Option<u8>)> = Vec::new();
         scan_instructions(Arch::Arm, true, true, &seq, 0x4957CF6, |d| {
             got.push((d.mnemonic.clone(), d.cond));
@@ -2992,15 +2995,13 @@ mod tests {
         assert_eq!(got[1], ("movge.w".to_string(), Some(10))); // GE
 
         // 0x23e517c: `pop {r4, r5, r6, r7, r8, r9, sl, fp, pc}`.
-        let pop = bytes_at(0x23E517C, 4);
-        assert_eq!(pop, vec![0xF0, 0x8F, 0xBD, 0xE8]);
+        let pop = bytes_or_default(0x23E517C, &[0xF0, 0x8F, 0xBD, 0xE8]);
         let dec = decode_instruction_ex(Arch::Arm, 0x23E517C, &pop, true, false);
         assert_eq!(dec.mnemonic, "pop");
         assert!(dec.toggles_thumb);
 
         // 0x2592d38: `add r1, pc, #8` (switch-table base).
-        let add = bytes_at(0x2592D38, 4);
-        assert_eq!(add, vec![0x08, 0x10, 0x8F, 0xE2]);
+        let add = bytes_or_default(0x2592D38, &[0x08, 0x10, 0x8F, 0xE2]);
         let dec = decode_instruction_ex(Arch::Arm, 0x2592D38, &add, true, false);
         assert_eq!(dec.mnemonic, "add");
         assert_eq!(dec.arm_add_pc, Some((1, 1)));
