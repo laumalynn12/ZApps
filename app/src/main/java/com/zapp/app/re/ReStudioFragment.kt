@@ -16,10 +16,12 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -312,6 +314,7 @@ class ReStudioFragment : Fragment() {
         if (_binding == null) return
         if (hidden) {
             saveActiveTabScrollState()
+            hideSearchKeyboard()
         } else {
             updateMcpChipUi(ReMcpController.server.status())
             val liveSession = session
@@ -427,17 +430,36 @@ class ReStudioFragment : Fragment() {
                 mainHandler.postDelayed(searchRunnable, 220L)
             }
         })
-        binding.etSearch.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                mainHandler.removeCallbacks(searchRunnable)
-                val q = binding.etSearch.text?.toString().orEmpty()
-                if (q != currentSearchQuery()) {
-                    tabQueries[currentTab] = q
+        binding.etSearch.setOnEditorActionListener { _, actionId, event ->
+            val isSubmitAction = actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_GO ||
+                actionId == EditorInfo.IME_ACTION_SEND ||
+                (actionId == EditorInfo.IME_NULL && event?.keyCode == KeyEvent.KEYCODE_ENTER)
+            if (isSubmitAction || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                    mainHandler.removeCallbacks(searchRunnable)
+                    val q = binding.etSearch.text?.toString().orEmpty()
+                    val needsRefresh = q != currentSearchQuery() || tabListCache[currentTab]?.query != q
+                    if (needsRefresh) {
+                        tabQueries[currentTab] = q
+                        invalidateTabCache(currentTab)
+                        refreshActiveTab()
+                    }
+                    hideSearchKeyboard()
                 }
-                invalidateTabCache(currentTab)
-                refreshActiveTab()
                 true
-            } else false
+            } else {
+                false
+            }
+        }
+        binding.etSearch.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_UP) {
+                hideSearchKeyboard()
+                true
+            } else {
+                false
+            }
         }
         binding.btnClearSearch.setOnClickListener {
             binding.etSearch.setText("")
@@ -798,6 +820,7 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun switchTab(tab: Tab) {
+        hideSearchKeyboard()
         if (currentTab == tab) return
         mainHandler.removeCallbacks(searchRunnable)
         saveActiveTabScrollState()
@@ -1222,6 +1245,7 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun handleListRowClick(row: ReRowUi) {
+        hideSearchKeyboard()
         when (row.tag) {
             TAG_EXEC_SECTION -> if (row.va != 0L) {
                 disasmScopeFunc = false
@@ -1300,6 +1324,7 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun openXrefsForTarget(targetVa: Long, label: String) {
+        hideSearchKeyboard()
         mainHandler.removeCallbacks(searchRunnable)
         saveActiveTabScrollState()
         val sameTarget = xrefTargetVa == targetVa && tabListCache[Tab.XREFS]?.xrefTargetVa == targetVa
@@ -1320,6 +1345,7 @@ class ReStudioFragment : Fragment() {
 
     private fun navigateToDisasm(startVa: Long, highlightVa: Long, label: String, pushHistory: Boolean) {
         if (startVa == 0L) return
+        hideSearchKeyboard()
         mainHandler.removeCallbacks(searchRunnable)
         saveActiveTabScrollState()
         val isBackForward = !pushHistory
@@ -2332,6 +2358,16 @@ class ReStudioFragment : Fragment() {
         }
 
         dialog.show()
+    }
+
+    private fun hideSearchKeyboard() {
+        val b = _binding ?: return
+        b.etSearch.clearFocus()
+        b.root.requestFocus()
+        val ctx = context ?: return
+        val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        val token = b.etSearch.windowToken ?: view?.windowToken ?: return
+        imm.hideSoftInputFromWindow(token, 0)
     }
 
     private fun copyToClipboard(text: String, label: String) {

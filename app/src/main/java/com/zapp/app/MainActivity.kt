@@ -1,10 +1,12 @@
 package com.zapp.app
 
 import android.Manifest
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -137,6 +139,8 @@ class MainActivity : AppCompatActivity() {
 
     // Shows/hides cached drawer fragments so switching sections never destroys RE Studio / active sessions.
     fun openSection(menuId: Int) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        currentFocus?.windowToken?.let { imm?.hideSoftInputFromWindow(it, 0) }
         setMenuButtonVisible(true)
         val tag = "sec_$menuId"
         val existing = supportFragmentManager.findFragmentByTag(tag)
