@@ -1474,4 +1474,73 @@ mod tests {
         assert_eq!(elf.va_to_offset(u64::MAX), None);
         assert!(read_u64(&buf, usize::MAX, true).is_err());
     }
+
+    #[test]
+    fn fuzz_byte_mutations_zero_panic() {
+        use crate::analysis::functions::discover_functions;
+        use crate::analysis::strings::scan_strings;
+        use crate::analysis::xrefs::{find_xrefs_to, inspect_function_flow};
+        use crate::arch::decode_instruction_ex;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // Base valid minimal ELF64 AArch64 fixture with .text and .rodata
+        let mut base = vec![0u8; 512];
+        base[0..4].copy_from_slice(b"\x7FELF");
+        base[4] = 2;
+        base[5] = 1;
+        base[16..18].copy_from_slice(&3u16.to_le_bytes());
+        base[18..20].copy_from_slice(&0xB7u16.to_le_bytes());
+        base[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        base[32..40].copy_from_slice(&64u64.to_le_bytes());
+        base[54..56].copy_from_slice(&56u16.to_le_bytes());
+        base[56..58].copy_from_slice(&1u16.to_le_bytes());
+        base[64..68].copy_from_slice(&1u32.to_le_bytes());
+        base[68..72].copy_from_slice(&5u32.to_le_bytes());
+        base[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        base[96..104].copy_from_slice(&512u64.to_le_bytes());
+        base[104..112].copy_from_slice(&512u64.to_le_bytes());
+        base[256..260].copy_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
+        base[260..264].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        base[300..312].copy_from_slice(b"hello_world\0");
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let next_rand = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+
+        for iter in 0..200 {
+            let mut mutated = base.clone();
+            if iter % 5 == 0 {
+                let trunc = (next_rand(&mut seed) as usize) % (base.len() + 1);
+                mutated.truncate(trunc);
+            }
+            if !mutated.is_empty() {
+                for _ in 0..6 {
+                    let pos = (next_rand(&mut seed) as usize) % mutated.len();
+                    mutated[pos] = (next_rand(&mut seed) & 0xFF) as u8;
+                }
+            }
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                if let Ok(elf) = ElfBinary::parse(&mutated) {
+                    let strings = scan_strings(&mutated, &elf);
+                    let funcs = discover_functions(&mutated, &elf);
+                    let syms: HashMap<u64, &str> = elf
+                        .symbols
+                        .iter()
+                        .map(|s| (s.va, s.display_name.as_str()))
+                        .collect();
+                    let str_map: HashMap<u64, _> = strings.iter().map(|s| (s.va, s)).collect();
+                    if let Some(f) = funcs.first() {
+                        let _ = inspect_function_flow(&mutated, &elf, &funcs, &str_map, &syms, f.va);
+                        let _ = find_xrefs_to(&mutated, &elf, &funcs, f.va);
+                    }
+                    let _ = decode_instruction_ex(elf.arch, 0x1000, &mutated[..mutated.len().min(16)], elf.is_le, false);
+                }
+            }));
+            assert!(res.is_ok(), "panic on mutation iter {iter}");
+        }
+    }
 }

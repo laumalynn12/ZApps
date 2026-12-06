@@ -27,6 +27,109 @@ jobs:
           (cd r2sr && cargo test --lib -- --nocapture)
           (cd il2cpp && cargo test --workspace --lib)
 
+  fixture-check:
+    needs: rust-test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust host toolchain & cross compilers
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+          for pkg in gcc-riscv64-linux-gnu gcc-powerpc64le-linux-gnu gcc-mips-linux-gnu; do
+            sudo apt-get install -y --no-install-recommends "$pkg" || echo "Optional compiler $pkg unavailable"
+          done
+
+      - name: Build fixture .so files & verify vs NDK llvm-objdump + open() timing + fuzz
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          objdump="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          test -x "$objdump" || { echo "Missing llvm-objdump at $objdump"; exit 1; }
+
+          mkdir -p /tmp/fixtures
+          cat <<'EOF' > /tmp/fixtures/t.c
+          #include <stddef.h>
+          static const char *kBanner = "ZAppsFixtureBanner_Long_Enough";
+          static const char *kSecondary = "SecondTargetString_XrefCheck";
+          __attribute__((noinline))
+          int helper_calc(int a, int b) {
+              if (a > b) return a * 3 + 7;
+              return b - a + 1;
+          }
+          __attribute__((visibility("default")))
+          const char *entry_func(int x) {
+              int v = helper_calc(x, 12);
+              return (v & 1) ? kBanner : kSecondary;
+          }
+          EOF
+
+          declare -A COMPILERS=(
+            ["x86_64"]="gcc"
+            ["aarch64"]="aarch64-linux-gnu-gcc"
+            ["armhf"]="arm-linux-gnueabihf-gcc"
+            ["riscv64"]="riscv64-linux-gnu-gcc"
+            ["ppc64le"]="powerpc64le-linux-gnu-gcc"
+            ["mips"]="mips-linux-gnu-gcc"
+          )
+
+          (cd r2sr && cargo build --release --example fixture_check)
+
+          for name in x86_64 aarch64 armhf riscv64 ppc64le mips; do
+            cc="${COMPILERS[$name]}"
+            if ! command -v "$cc" >/dev/null 2>&1; then
+              echo "Skipping $name ($cc not installed)"
+              continue
+            fi
+            so="/tmp/fixtures/lib_${name}.so"
+            "$cc" -O2 -shared -fPIC -o "$so" /tmp/fixtures/t.c
+            echo "=== Fixture [$name] ==="
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --summary)
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --fuzz)
+            (cd r2sr && cargo run --release --quiet --example fixture_check -- "$so" --dump-text) > "/tmp/fixtures/r2sr_${name}.txt"
+            "$objdump" -d --no-show-raw-insn -j .text "$so" > "/tmp/fixtures/objdump_${name}.txt" || true
+
+            python3 - "/tmp/fixtures/r2sr_${name}.txt" "/tmp/fixtures/objdump_${name}.txt" <<'PY'
+          import re, sys
+          r2sr_path, obj_path = sys.argv[1], sys.argv[2]
+          r2 = {}
+          total = 0
+          inst_cnt = 0
+          with open(r2sr_path) as f:
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) == 2:
+                      va = int(parts[0], 16)
+                      mn = parts[1].strip().lower()
+                      r2[va] = mn
+                      total += 1
+                      if mn in (".inst", ".hword", ".byte"):
+                          inst_cnt += 1
+          obj = {}
+          pat = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z0-9_.]+)")
+          with open(obj_path) as f:
+              for line in f:
+                  m = pat.match(line)
+                  if m:
+                      obj[int(m.group(1), 16)] = m.group(2).lower()
+          inst_pct = (100.0 * inst_cnt / total) if total else 0.0
+          compared = 0
+          mismatches = []
+          for va, om in obj.items():
+              if va in r2:
+                  compared += 1
+                  rm = r2[va]
+                  if rm != om:
+                      mismatches.append((hex(va), rm, om))
+          print(f"total={total} fallback={inst_cnt} ({inst_pct:.2f}%) compared={compared} exact_diff={len(mismatches)}")
+          for va, rm, om in mismatches[:12]:
+              print(f"  diff {va}: r2sr={rm} vs objdump={om}")
+          PY
+          done
+
   build-native:
     needs: rust-test
     runs-on: ubuntu-24.04

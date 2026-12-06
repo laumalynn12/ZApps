@@ -1113,6 +1113,63 @@ mod tests {
         let rv_jal = 0x0100_00EFu32.to_le_bytes();
         let rv = decode_instruction_ex(Arch::RiscV64, 0x2000, &rv_jal, true, false);
         assert_eq!(rv.mnemonic, "jal");
+        assert!(rv.is_call);
         assert_eq!(rv.branch_target, Some(0x2010));
+
+        // RISC-V64 LE conditional branch: beq a0, zero, +8 -> 0x00050463
+        let rv_beq = 0x0005_0463u32.to_le_bytes();
+        let rvb = decode_instruction_ex(Arch::RiscV64, 0x2000, &rv_beq, true, false);
+        assert_eq!(rvb.mnemonic, "beq");
+        assert!(rvb.is_cond_branch);
+        assert_eq!(rvb.branch_target, Some(0x2008));
+    }
+
+    #[test]
+    fn capstone_decodes_arm_x86_and_ppc_handwritten_sequences() {
+        // ARM32 A32: push {r4, lr}; bl +0x10 (from 0x1004 -> 0x1004 + 8 + 4 = 0x1010); bx lr
+        let a32_push = decode_instruction_ex(Arch::Arm, 0x1000, &0xE92D_4010u32.to_le_bytes(), true, false);
+        assert_eq!(a32_push.mnemonic, "push");
+        assert_eq!(a32_push.len, 4);
+
+        let a32_bl = decode_instruction_ex(Arch::Arm, 0x1004, &0xEB00_0001u32.to_le_bytes(), true, false);
+        assert_eq!(a32_bl.mnemonic, "bl");
+        assert!(a32_bl.is_call);
+        assert_eq!(a32_bl.branch_target, Some(0x1010));
+
+        let a32_bx = decode_instruction_ex(Arch::Arm, 0x1008, &0xE12F_FF1Eu32.to_le_bytes(), true, false);
+        assert_eq!(a32_bx.mnemonic, "bx");
+
+        // Thumb-2: push {r4, lr} (0xB510) + b.w +0x10
+        let t_push = decode_instruction_ex(Arch::Arm, 0x1000, &0xB510u16.to_le_bytes(), true, true);
+        assert_eq!(t_push.mnemonic, "push");
+        assert_eq!(t_push.len, 2);
+
+        // x86 (32-bit): push ebp (55); call +5 from 0x1000 (e8 05 00 00 00 -> 0x100A); ret (c3)
+        let x86_push = decode_instruction_ex(Arch::X86, 0x1000, &[0x55], true, false);
+        assert_eq!(x86_push.mnemonic, "push");
+        assert_eq!(x86_push.len, 1);
+
+        let x86_call = decode_instruction_ex(Arch::X86, 0x1000, &[0xE8, 0x05, 0x00, 0x00, 0x00], true, false);
+        assert_eq!(x86_call.mnemonic, "call");
+        assert!(x86_call.is_call);
+        assert_eq!(x86_call.len, 5);
+        assert_eq!(x86_call.branch_target, Some(0x100A));
+
+        let x86_ret = decode_instruction_ex(Arch::X86, 0x1005, &[0xC3], true, false);
+        assert_eq!(x86_ret.mnemonic, "ret");
+        assert!(x86_ret.is_ret);
+
+        // PowerPC64 BE: mflr r0 (0x7C0802A6); bl 0x1010 (0x48000011 at 0x1000); blr (0x4E800020)
+        let ppc_mflr = decode_instruction_ex(Arch::Ppc64, 0x1000, &0x7C08_02A6u32.to_be_bytes(), false, false);
+        assert_eq!(ppc_mflr.mnemonic, "mflr");
+
+        let ppc_bl = decode_instruction_ex(Arch::Ppc64, 0x1000, &0x4800_0011u32.to_be_bytes(), false, false);
+        assert_eq!(ppc_bl.mnemonic, "bl");
+        assert!(ppc_bl.is_call);
+        assert_eq!(ppc_bl.branch_target, Some(0x1010));
+
+        let ppc_blr = decode_instruction_ex(Arch::Ppc64, 0x1004, &0x4E80_0020u32.to_be_bytes(), false, false);
+        assert_eq!(ppc_blr.mnemonic, "blr");
+        assert!(ppc_blr.is_ret);
     }
 }
