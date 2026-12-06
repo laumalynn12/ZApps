@@ -17,6 +17,7 @@ use capstone::{Arch as CsArch, Endian, ExtraMode, InsnGroupType, Mode as CsMode,
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct DecodedInsn {
@@ -193,7 +194,7 @@ struct EngineKey {
 }
 
 thread_local! {
-    static ENGINE_CACHE: RefCell<HashMap<EngineKey, Option<Capstone>>> =
+    static ENGINE_CACHE: RefCell<HashMap<EngineKey, Option<Rc<Capstone>>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -260,13 +261,14 @@ fn with_engine_opt<R>(
         thumb: thumb && arch == Arch::Arm,
         detail,
     };
-    ENGINE_CACHE.with(|cell| {
+    let cs = ENGINE_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
         if !map.contains_key(&key) {
-            map.insert(key, build_capstone(key));
+            map.insert(key, build_capstone(key).map(Rc::new));
         }
-        f(map.get(&key).and_then(|opt| opt.as_ref()))
-    })
+        map.get(&key).and_then(|opt| opt.as_ref().cloned())
+    });
+    f(cs.as_deref())
 }
 
 fn with_engine<R>(
