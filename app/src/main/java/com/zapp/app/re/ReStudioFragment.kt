@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -33,7 +34,14 @@ import com.zapp.app.R
 import com.zapp.app.databinding.FragmentReStudioBinding
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.Executors
+
+private typealias Tab = ReStudioStore.Tab
+private typealias FlowKind = ReStudioStore.FlowKind
+private typealias NavSpot = ReStudioStore.NavSpot
+private typealias TabListCache = ReStudioStore.TabListCache
+private typealias DisasmCacheKey = ReStudioStore.DisasmCacheKey
+private typealias CachedFlowBundle = ReStudioStore.CachedFlowBundle
+private typealias DisasmSpotCache = ReStudioStore.DisasmSpotCache
 
 /**
  * RE Studio: fast mmap-backed mini radare2 / Ghidra browser & disassembler.
@@ -41,86 +49,82 @@ import java.util.concurrent.Executors
  */
 class ReStudioFragment : Fragment() {
 
-    private enum class Tab { SECTIONS, STRINGS, FUNCTIONS, SYMBOLS, XREFS, DISASM }
-    private enum class FlowKind { CALLERS, CALLEES, DATA_REFS, CFG_BLOCKS, DEEP_CALLS }
-
-    private data class NavSpot(val va: Long, val highlightVa: Long, val label: String)
-
-    private data class TabListCache(
-        val rows: ArrayList<ReRowUi>,
-        val totalCount: Int,
-        var loadedCount: Int,
-        val query: String,
-        val filter: Int,
-        val xrefTargetVa: Long = 0L,
-        val xrefTargetLabel: String = "",
-        val emptyText: String = "",
-        var scrollPos: Int = 0,
-        var scrollOffset: Int = 0,
-    )
-
-    private data class DisasmCacheKey(val startVa: Long, val scopeFunc: Boolean)
-
-    private data class CachedFlowBundle(
-        val flow: FunctionFlowInfo,
-        var callers: List<XrefItem>?,
-    )
-
-    private data class DisasmSpotCache(
-        val startVa: Long,
-        val scopeFunc: Boolean,
-        val rows: ArrayList<DisasmRow>,
-        var hasMoreDisasm: Boolean,
-        val flow: FunctionFlowInfo?,
-        var callers: List<XrefItem>,
-        var callersLoaded: Boolean,
-        var highlightVa: Long = 0L,
-        var scrollPos: Int = 0,
-        var scrollOffset: Int = 0,
-    )
-
     private var _binding: FragmentReStudioBinding? = null
     private val binding get() = _binding!!
 
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker get() = ReStudioStore.worker
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var session: ReSession? = null
-    private var summary: LibrarySummary? = null
+    private var session: ReSession?
+        get() = ReStudioStore.session
+        set(value) { ReStudioStore.session = value }
+    private var summary: LibrarySummary?
+        get() = ReStudioStore.summary
+        set(value) { ReStudioStore.summary = value }
 
-    private var currentTab = Tab.SECTIONS
-    private var functionFilter = 0
-    private var symbolFilter = 0
-    private val tabQueries = HashMap<Tab, String>()
+    private var currentTab: Tab
+        get() = ReStudioStore.currentTab
+        set(value) { ReStudioStore.currentTab = value }
+    private var functionFilter: Int
+        get() = ReStudioStore.functionFilter
+        set(value) { ReStudioStore.functionFilter = value }
+    private var symbolFilter: Int
+        get() = ReStudioStore.symbolFilter
+        set(value) { ReStudioStore.symbolFilter = value }
+    private val tabQueries get() = ReStudioStore.tabQueries
     private var isUpdatingSearchText = false
 
-    // Per-tab & per-VA in-memory caches so tab switches and Back/Forward revisits don't reload
-    private val tabListCache = HashMap<Tab, TabListCache>()
-    private val xrefHistoryCache = lruCache<Long, TabListCache>(16)
-    private val flowCache = lruCache<Long, CachedFlowBundle>(48)
-    private val disasmCache = lruCache<DisasmCacheKey, DisasmSpotCache>(24)
-    private val cfgInfoCache = lruCache<Long, FunctionCfgInfo>(24)
-    private val dataflowInfoCache = lruCache<Long, FunctionDataflowInfo>(24)
+    // Per-tab & per-VA in-memory caches stored in ReStudioStore so drawer switches / view recreation never reload
+    private val tabListCache get() = ReStudioStore.tabListCache
+    private val xrefHistoryCache get() = ReStudioStore.xrefHistoryCache
+    private val flowCache get() = ReStudioStore.flowCache
+    private val disasmCache get() = ReStudioStore.disasmCache
+    private val cfgInfoCache get() = ReStudioStore.cfgInfoCache
+    private val dataflowInfoCache get() = ReStudioStore.dataflowInfoCache
 
     // Seamless infinite-scroll state (no manual page 1/2/3 buttons)
     private var queryGeneration = 0
-    private var loadedCount = 0
-    private var totalCount = 0
+    private var loadedCount: Int
+        get() = ReStudioStore.loadedCount
+        set(value) { ReStudioStore.loadedCount = value }
+    private var totalCount: Int
+        get() = ReStudioStore.totalCount
+        set(value) { ReStudioStore.totalCount = value }
     private var isFetchingMore = false
-    private var hasMoreDisasm = false
+    private var hasMoreDisasm: Boolean
+        get() = ReStudioStore.hasMoreDisasm
+        set(value) { ReStudioStore.hasMoreDisasm = value }
 
     // Xref state
-    private var xrefTargetVa = 0L
-    private var xrefTargetLabel = ""
+    private var xrefTargetVa: Long
+        get() = ReStudioStore.xrefTargetVa
+        set(value) { ReStudioStore.xrefTargetVa = value }
+    private var xrefTargetLabel: String
+        get() = ReStudioStore.xrefTargetLabel
+        set(value) { ReStudioStore.xrefTargetLabel = value }
 
     // Disassembly & full flow state
-    private var disasmStartVa = 0L
-    private var disasmHighlightVa = 0L
-    private var disasmScopeFunc = true
-    private var isDisasmPseudoMode = false
-    private var currentFlow: FunctionFlowInfo? = null
-    private var currentCallers: List<XrefItem> = emptyList()
-    private var activeFlowDrawer: FlowKind? = null
+    private var disasmStartVa: Long
+        get() = ReStudioStore.disasmStartVa
+        set(value) { ReStudioStore.disasmStartVa = value }
+    private var disasmHighlightVa: Long
+        get() = ReStudioStore.disasmHighlightVa
+        set(value) { ReStudioStore.disasmHighlightVa = value }
+    private var disasmScopeFunc: Boolean
+        get() = ReStudioStore.disasmScopeFunc
+        set(value) { ReStudioStore.disasmScopeFunc = value }
+    private var isDisasmPseudoMode: Boolean
+        get() = ReStudioStore.isDisasmPseudoMode
+        set(value) { ReStudioStore.isDisasmPseudoMode = value }
+    private var currentFlow: FunctionFlowInfo?
+        get() = ReStudioStore.currentFlow
+        set(value) { ReStudioStore.currentFlow = value }
+    private var currentCallers: List<XrefItem>
+        get() = ReStudioStore.currentCallers
+        set(value) { ReStudioStore.currentCallers = value }
+    private var activeFlowDrawer: FlowKind?
+        get() = ReStudioStore.activeFlowDrawer
+        set(value) { ReStudioStore.activeFlowDrawer = value }
     private val mcpStatusListener: (ReMcpServer.McpServerStatus) -> Unit = { st ->
         mainHandler.post {
             if (_binding != null && isAdded) {
@@ -129,13 +133,19 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private var mcpLanExposed = false
-    private var mcpAuthToken = ""
+    private var mcpLanExposed: Boolean
+        get() = ReStudioStore.mcpLanExposed
+        set(value) { ReStudioStore.mcpLanExposed = value }
+    private var mcpAuthToken: String
+        get() = ReStudioStore.mcpAuthToken
+        set(value) { ReStudioStore.mcpAuthToken = value }
 
     // Library load timing indicator state
     private var loadStartNs = 0L
     private var isLoadingLibrary = false
-    private var lastLoadTimingBadge = ""
+    private var lastLoadTimingBadge: String
+        get() = ReStudioStore.lastLoadTimingBadge
+        set(value) { ReStudioStore.lastLoadTimingBadge = value }
     private val loadTimerRunnable = object : Runnable {
         override fun run() {
             if (!isAdded || _binding == null || !isLoadingLibrary) return
@@ -151,8 +161,10 @@ class ReStudioFragment : Fragment() {
     }
 
     // Back / Forward VA navigation stack
-    private val navHistory = ArrayList<NavSpot>()
-    private var navIndex = -1
+    private val navHistory get() = ReStudioStore.navHistory
+    private var navIndex: Int
+        get() = ReStudioStore.navIndex
+        set(value) { ReStudioStore.navIndex = value }
 
     private val listAdapter = ReRowListAdapter(
         onClick = { row -> handleListRowClick(row) },
@@ -204,8 +216,12 @@ class ReStudioFragment : Fragment() {
         )
     }
 
-    private var lastOpenedCachedPath: String = ""
-    private var lastOpenedDisplayName: String = ""
+    private var lastOpenedCachedPath: String
+        get() = ReStudioStore.lastOpenedCachedPath
+        set(value) { ReStudioStore.lastOpenedCachedPath = value }
+    private var lastOpenedDisplayName: String
+        get() = ReStudioStore.lastOpenedDisplayName
+        set(value) { ReStudioStore.lastOpenedDisplayName = value }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -233,21 +249,49 @@ class ReStudioFragment : Fragment() {
         ReMcpController.addListener(mcpStatusListener)
         updateMcpChipUi(ReMcpController.server.status())
 
-        if (savedInstanceState != null && session == null) {
+        val liveSession = session
+        if (liveSession != null && liveSession.isOpen) {
+            ReMcpController.attachSession(liveSession)
+            syncSearchInputForTab(currentTab)
+            updateLibInfoHeader(liveSession.displayName, summary)
+            applyTabChrome()
+            updateNavButtonsUi()
+            restoreOrRefreshActiveTab()
+            return
+        }
+
+        if (savedInstanceState != null) {
             val savedPath = savedInstanceState.getString(STATE_CACHED_PATH).orEmpty()
             val savedName = savedInstanceState.getString(STATE_DISPLAY_NAME).orEmpty()
+            val savedUri = savedInstanceState.getString(STATE_SOURCE_URI).orEmpty()
+            val savedApkPath = savedInstanceState.getString(STATE_APK_ENTRY_PATH).orEmpty()
+            val savedApkLabel = savedInstanceState.getString(STATE_APK_ENTRY_LABEL).orEmpty()
+            val savedApkSize = savedInstanceState.getLong(STATE_APK_ENTRY_SIZE, 0L)
+            val savedApkMethod = savedInstanceState.getInt(STATE_APK_ENTRY_METHOD, -1)
             val savedTabName = savedInstanceState.getString(STATE_TAB)
             val savedDisasmVa = savedInstanceState.getLong(STATE_DISASM_START, 0L)
             val savedDisasmHl = savedInstanceState.getLong(STATE_DISASM_HIGHLIGHT, 0L)
             val savedScope = savedInstanceState.getBoolean(STATE_DISASM_SCOPE, true)
             val savedXrefVa = savedInstanceState.getLong(STATE_XREF_VA, 0L)
             val savedXrefLabel = savedInstanceState.getString(STATE_XREF_LABEL).orEmpty()
-            if (savedPath.isNotEmpty() && !savedPath.startsWith("apk://") && File(savedPath).exists()) {
+            val canOpenPath = ReStudioStore.isDurableFilePath(savedPath)
+            val canOpenUri = savedUri.isNotEmpty()
+            if (canOpenPath || canOpenUri) {
                 val restoredTab = runCatching { Tab.valueOf(savedTabName ?: "SECTIONS") }
                     .getOrDefault(Tab.SECTIONS)
+                val apkEntry = if (savedApkPath.isNotEmpty()) {
+                    ReLibraryLoader.ApkSoEntry(
+                        zipEntryPath = savedApkPath,
+                        displayLabel = savedApkLabel.ifBlank { savedName },
+                        sizeBytes = savedApkSize,
+                        zipMethod = savedApkMethod,
+                    )
+                } else null
                 reopenFromSavedState(
-                    cachedPath = savedPath,
-                    displayName = savedName.ifBlank { File(savedPath).name },
+                    cachedPath = if (canOpenPath) savedPath else "",
+                    sourceUri = savedUri,
+                    apkEntry = apkEntry,
+                    displayName = savedName.ifBlank { File(savedPath).name.ifBlank { "binary.so" } },
                     restoredTab = restoredTab,
                     savedDisasmVa = savedDisasmVa,
                     savedDisasmHl = savedDisasmHl,
@@ -263,13 +307,42 @@ class ReStudioFragment : Fragment() {
         renderEmptyState()
     }
 
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (_binding == null) return
+        if (hidden) {
+            saveActiveTabScrollState()
+        } else {
+            updateMcpChipUi(ReMcpController.server.status())
+            val liveSession = session
+            if (liveSession != null && liveSession.isOpen) {
+                binding.tvEmptyState.visibility = View.GONE
+            }
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        val curPath = session?.filePath.orEmpty().ifBlank { lastOpenedCachedPath }
+        if (_binding != null) {
+            saveActiveTabScrollState()
+        }
+        val rawPath = session?.filePath.orEmpty().ifBlank { lastOpenedCachedPath }
+        val curPath = if (ReStudioStore.isDurableFilePath(rawPath)) rawPath else ""
         val curName = session?.displayName.orEmpty().ifBlank { lastOpenedDisplayName }
         if (curPath.isNotEmpty()) {
             outState.putString(STATE_CACHED_PATH, curPath)
+        }
+        if (curName.isNotEmpty()) {
             outState.putString(STATE_DISPLAY_NAME, curName)
+        }
+        if (ReStudioStore.lastSourceUri.isNotEmpty()) {
+            outState.putString(STATE_SOURCE_URI, ReStudioStore.lastSourceUri)
+        }
+        if (ReStudioStore.lastApkEntryPath.isNotEmpty()) {
+            outState.putString(STATE_APK_ENTRY_PATH, ReStudioStore.lastApkEntryPath)
+            outState.putString(STATE_APK_ENTRY_LABEL, ReStudioStore.lastApkEntryLabel)
+            outState.putLong(STATE_APK_ENTRY_SIZE, ReStudioStore.lastApkEntrySize)
+            outState.putInt(STATE_APK_ENTRY_METHOD, ReStudioStore.lastApkEntryZipMethod)
         }
         outState.putString(STATE_TAB, currentTab.name)
         outState.putLong(STATE_DISASM_START, disasmStartVa)
@@ -280,6 +353,9 @@ class ReStudioFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        if (_binding != null) {
+            saveActiveTabScrollState()
+        }
         mainHandler.removeCallbacks(searchRunnable)
         ReMcpController.removeListener(mcpStatusListener)
         stopLoadTimer()
@@ -289,10 +365,8 @@ class ReStudioFragment : Fragment() {
 
     override fun onDestroy() {
         super.onDestroy()
-        ReMcpController.attachSession(null)
+        // Keep ReStudioStore.session and ReMcpController alive across Fragment/Activity recreation.
         pseudoController.shutdown()
-        worker.execute { session?.close(); session = null }
-        worker.shutdown()
     }
 
     private fun setupInfiniteScroll(lm: LinearLayoutManager) {
@@ -470,35 +544,46 @@ class ReStudioFragment : Fragment() {
 
     private fun onBinaryUriPicked(uri: Uri) {
         val ctx = context ?: return
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         setLoading(true)
         val pickedName = ReLibraryLoader.resolveFileName(ctx, uri)
         startLoadTimer(pickedName)
         val inspectStartNs = System.nanoTime()
 
+        val appCtx = ctx.applicationContext
         worker.execute {
-            val inspected = ReLibraryLoader.inspectPickedUri(ctx.applicationContext, uri)
+            val inspected = ReLibraryLoader.inspectPickedUri(appCtx, uri)
             val ioMs = ((System.nanoTime() - inspectStartNs) / 1_000_000L).coerceAtLeast(0L)
             mainHandler.post {
-                if (!isAdded || _binding == null) {
-                    (inspected.getOrNull() as? ReLibraryLoader.PickInspection.ReadyElf)?.pfd?.close()
+                val ready = inspected.getOrNull() as? ReLibraryLoader.PickInspection.ReadyElf
+                if (ready != null) {
+                    openCachedElf(
+                        displayName = ready.displayName,
+                        cachedPath = ready.cachedPath,
+                        pfd = ready.pfd,
+                        fallbackUri = uri,
+                        initialIoMs = ioMs,
+                        mmapOffset = ready.mmapOffset,
+                        mmapLen = ready.mmapLen,
+                        sourceUri = uri,
+                        appContext = appCtx,
+                    )
                     return@post
                 }
+                if (!isAdded || _binding == null) return@post
                 inspected.onSuccess { result ->
-                    when (result) {
-                        is ReLibraryLoader.PickInspection.ReadyElf -> {
-                            openCachedElf(result.displayName, result.cachedPath, result.pfd, uri, ioMs)
+                    if (result is ReLibraryLoader.PickInspection.ApkWithLibs) {
+                        stopLoadTimer()
+                        setLoading(false)
+                        if (summary == null) {
+                            binding.tvLibName.setText(R.string.re_no_library)
+                            binding.tvLibSubtext.setText(R.string.re_no_library_sub)
+                        } else {
+                            updateLibInfoHeader(session?.displayName ?: "", summary)
                         }
-                        is ReLibraryLoader.PickInspection.ApkWithLibs -> {
-                            stopLoadTimer()
-                            setLoading(false)
-                            if (summary == null) {
-                                binding.tvLibName.setText(R.string.re_no_library)
-                                binding.tvLibSubtext.setText(R.string.re_no_library_sub)
-                            } else {
-                                updateLibInfoHeader(session?.displayName ?: "", summary)
-                            }
-                            showApkSoPickerDialog(uri, result.apkName, result.entries)
-                        }
+                        showApkSoPickerDialog(uri, result.apkName, result.entries)
                     }
                 }.onFailure { err ->
                     stopLoadTimer()
@@ -542,15 +627,13 @@ class ReStudioFragment : Fragment() {
             setLoading(true)
             startLoadTimer(chosen.displayLabel)
             val extractStartNs = System.nanoTime()
+            val appCtx = ctx.applicationContext
             worker.execute {
-                val extracted = ReLibraryLoader.extractApkEntry(ctx.applicationContext, apkUri, chosen)
+                val extracted = ReLibraryLoader.extractApkEntry(appCtx, apkUri, chosen)
                 val ioMs = ((System.nanoTime() - extractStartNs) / 1_000_000L).coerceAtLeast(0L)
                 mainHandler.post {
-                    if (!isAdded || _binding == null) {
-                        extracted.getOrNull()?.pfd?.close()
-                        return@post
-                    }
-                    extracted.onSuccess { ready ->
+                    val ready = extracted.getOrNull()
+                    if (ready != null) {
                         openCachedElf(
                             displayName = ready.displayName,
                             cachedPath = ready.cachedPath,
@@ -560,8 +643,13 @@ class ReStudioFragment : Fragment() {
                             fallbackUri = null,
                             fallbackApkEntry = apkUri to chosen,
                             initialIoMs = ioMs,
+                            sourceUri = apkUri,
+                            appContext = appCtx,
                         )
-                    }.onFailure { err ->
+                        return@post
+                    }
+                    if (!isAdded || _binding == null) return@post
+                    extracted.onFailure { err ->
                         stopLoadTimer()
                         setLoading(false)
                         resetLibHeaderOnError(err.message ?: "Error")
@@ -580,9 +668,13 @@ class ReStudioFragment : Fragment() {
         mmapOffset: Long = 0L,
         mmapLen: Long = -1L,
         fallbackApkEntry: Pair<Uri, ReLibraryLoader.ApkSoEntry>? = null,
+        sourceUri: Uri? = fallbackUri ?: fallbackApkEntry?.first,
+        appContext: Context? = null,
     ) {
-        val appCtx = context?.applicationContext
-        setLoading(true)
+        val appCtx = appContext ?: context?.applicationContext
+        if (_binding != null) {
+            setLoading(true)
+        }
         worker.execute {
             session?.close()
             session = null
@@ -631,16 +723,17 @@ class ReStudioFragment : Fragment() {
             val totalMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(ioMs + parseMs)
 
             mainHandler.post {
-                if (!isAdded || _binding == null) {
-                    worker.execute { newSession?.close() }
-                    return@post
-                }
-                stopLoadTimer()
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
-                    lastOpenedCachedPath = sess.filePath
+                    lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
                     lastOpenedDisplayName = sess.displayName
+                    ReStudioStore.lastSourceUri = sourceUri?.toString().orEmpty()
+                    val apkEntry = fallbackApkEntry?.second
+                    ReStudioStore.lastApkEntryPath = apkEntry?.zipEntryPath.orEmpty()
+                    ReStudioStore.lastApkEntryLabel = apkEntry?.displayLabel.orEmpty()
+                    ReStudioStore.lastApkEntrySize = apkEntry?.sizeBytes ?: 0L
+                    ReStudioStore.lastApkEntryZipMethod = apkEntry?.zipMethod ?: -1
                     ReMcpController.attachSession(sess)
                     lastLoadTimingBadge = String.format(
                         Locale.US,
@@ -651,11 +744,17 @@ class ReStudioFragment : Fragment() {
                     )
                     resetSessionViewState()
                     pseudoController.onSessionChanged()
-                    updateLibInfoHeader(sess.displayName, newSummary)
-                    refreshActiveTab()
+                    if (isAdded && _binding != null) {
+                        stopLoadTimer()
+                        updateLibInfoHeader(sess.displayName, newSummary)
+                        refreshActiveTab()
+                    }
                 }.onFailure { err ->
-                    setLoading(false)
-                    resetLibHeaderOnError(err.message ?: "Unsupported ELF")
+                    if (isAdded && _binding != null) {
+                        stopLoadTimer()
+                        setLoading(false)
+                        resetLibHeaderOnError(err.message ?: "Unsupported ELF")
+                    }
                 }
             }
         }
@@ -664,32 +763,12 @@ class ReStudioFragment : Fragment() {
     private fun resetSessionViewState() {
         mainHandler.removeCallbacks(searchRunnable)
         queryGeneration++
-        loadedCount = 0
-        totalCount = 0
         isFetchingMore = false
-        hasMoreDisasm = false
-        functionFilter = 0
-        symbolFilter = 0
-        tabQueries.clear()
-        tabListCache.clear()
-        xrefHistoryCache.clear()
-        flowCache.clear()
-        disasmCache.clear()
-        cfgInfoCache.clear()
-        dataflowInfoCache.clear()
-        syncSearchInputForTab(currentTab)
-        xrefTargetVa = 0L
-        xrefTargetLabel = ""
-        disasmStartVa = summary?.entryVa ?: 0L
-        disasmHighlightVa = disasmStartVa
-        currentFlow = null
-        currentCallers = emptyList()
-        disasmScopeFunc = true
-        isDisasmPseudoMode = false
-        activeFlowDrawer = null
-        navHistory.clear()
-        navIndex = -1
-        binding.flowDrawer.visibility = View.GONE
+        ReStudioStore.resetViewStateForSession(summary?.entryVa ?: 0L)
+        if (_binding != null) {
+            syncSearchInputForTab(currentTab)
+            binding.flowDrawer.visibility = View.GONE
+        }
     }
 
     private fun updateLibInfoHeader(displayName: String, s: LibrarySummary?) {
@@ -1965,6 +2044,8 @@ class ReStudioFragment : Fragment() {
 
     private fun reopenFromSavedState(
         cachedPath: String,
+        sourceUri: String,
+        apkEntry: ReLibraryLoader.ApkSoEntry?,
         displayName: String,
         restoredTab: Tab,
         savedDisasmVa: Long,
@@ -1973,26 +2054,65 @@ class ReStudioFragment : Fragment() {
         savedXrefVa: Long,
         savedXrefLabel: String,
     ) {
+        val appCtx = context?.applicationContext
         startLoadTimer(displayName)
         setLoading(true)
         val t0 = System.nanoTime()
         worker.execute {
-            val opened = ReSession.open(displayName, cachedPath)
+            var opened: Result<ReSession> = if (cachedPath.isNotEmpty() && ReStudioStore.isDurableFilePath(cachedPath)) {
+                ReSession.open(displayName, cachedPath)
+            } else {
+                Result.failure(IllegalStateException("No cached path"))
+            }
+            if (opened.isFailure && sourceUri.isNotEmpty() && appCtx != null) {
+                val parsedUri = Uri.parse(sourceUri)
+                if (apkEntry != null) {
+                    val extracted = ReLibraryLoader.extractApkEntry(appCtx, parsedUri, apkEntry)
+                    val ready = extracted.getOrNull()
+                    if (ready != null) {
+                        opened = try {
+                            if (ready.pfd != null) {
+                                if (ready.mmapLen > 0L) {
+                                    ReSession.openFdRange(displayName, ready.cachedPath, ready.pfd.fd, ready.mmapOffset, ready.mmapLen)
+                                } else {
+                                    ReSession.openFd(displayName, ready.cachedPath, ready.pfd.fd)
+                                }
+                            } else {
+                                ReSession.open(displayName, ready.cachedPath)
+                            }
+                        } finally {
+                            runCatching { ready.pfd?.close() }
+                        }
+                    }
+                } else {
+                    val inspected = ReLibraryLoader.inspectPickedUri(appCtx, parsedUri).getOrNull()
+                    if (inspected is ReLibraryLoader.PickInspection.ReadyElf) {
+                        opened = try {
+                            if (inspected.pfd != null) {
+                                ReSession.openFd(displayName, inspected.cachedPath, inspected.pfd.fd)
+                            } else {
+                                ReSession.open(displayName, inspected.cachedPath)
+                            }
+                        } finally {
+                            runCatching { inspected.pfd?.close() }
+                        }
+                    }
+                }
+            }
             val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
             val newSession = opened.getOrNull()
             val newSummary = newSession?.getSummary()
             mainHandler.post {
-                if (!isAdded || _binding == null) {
-                    worker.execute { newSession?.close() }
-                    return@post
-                }
-                stopLoadTimer()
-                setLoading(false)
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
-                    lastOpenedCachedPath = sess.filePath
+                    lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
                     lastOpenedDisplayName = sess.displayName
+                    ReStudioStore.lastSourceUri = sourceUri
+                    ReStudioStore.lastApkEntryPath = apkEntry?.zipEntryPath.orEmpty()
+                    ReStudioStore.lastApkEntryLabel = apkEntry?.displayLabel.orEmpty()
+                    ReStudioStore.lastApkEntrySize = apkEntry?.sizeBytes ?: 0L
+                    ReStudioStore.lastApkEntryZipMethod = apkEntry?.zipMethod ?: -1
                     ReMcpController.attachSession(sess)
                     lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
                     resetSessionViewState()
@@ -2004,12 +2124,20 @@ class ReStudioFragment : Fragment() {
                     xrefTargetVa = savedXrefVa
                     xrefTargetLabel = savedXrefLabel
                     currentTab = restoredTab
-                    updateLibInfoHeader(sess.displayName, newSummary)
-                    applyTabChrome()
-                    restoreOrRefreshActiveTab()
+                    if (isAdded && _binding != null) {
+                        stopLoadTimer()
+                        setLoading(false)
+                        updateLibInfoHeader(sess.displayName, newSummary)
+                        applyTabChrome()
+                        restoreOrRefreshActiveTab()
+                    }
                 }.onFailure {
-                    applyTabChrome()
-                    renderEmptyState()
+                    if (isAdded && _binding != null) {
+                        stopLoadTimer()
+                        setLoading(false)
+                        applyTabChrome()
+                        renderEmptyState()
+                    }
                 }
             }
         }
@@ -2233,12 +2361,6 @@ class ReStudioFragment : Fragment() {
         private const val DISASM_CHUNK_INSNS = 160
         private const val SCROLL_PREFETCH_THRESHOLD = 30
 
-        private fun <K, V> lruCache(maxEntries: Int): MutableMap<K, V> =
-            object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
-                    size > maxEntries
-            }
-
         private const val TAG_EXEC_SECTION = 1
         private const val TAG_DATA_SECTION = 2
         private const val TAG_STRING = 3
@@ -2256,6 +2378,11 @@ class ReStudioFragment : Fragment() {
 
         private const val STATE_CACHED_PATH = "re_cached_path"
         private const val STATE_DISPLAY_NAME = "re_display_name"
+        private const val STATE_SOURCE_URI = "re_source_uri"
+        private const val STATE_APK_ENTRY_PATH = "re_apk_entry_path"
+        private const val STATE_APK_ENTRY_LABEL = "re_apk_entry_label"
+        private const val STATE_APK_ENTRY_SIZE = "re_apk_entry_size"
+        private const val STATE_APK_ENTRY_METHOD = "re_apk_entry_method"
         private const val STATE_TAB = "re_tab"
         private const val STATE_DISASM_START = "re_disasm_start"
         private const val STATE_DISASM_HIGHLIGHT = "re_disasm_hl"

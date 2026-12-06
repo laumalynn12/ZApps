@@ -41,16 +41,41 @@ class PseudoTabController(
 
     private val exportExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
-    private var activeGen = 0
-    private var currentVa: Long = 0L
-    private var currentName: String = ""
-    private var currentCode: String = ""
-    private var currentFlags: Int = 0
-    private var cachedVa: Long = 0L
-    private var cachedFuncStart: Long = 0L
-    private var cachedFuncEnd: Long = 0L
-    private var cachedFlags: Int = -1
-    private var addrCommentsEnabled: Boolean = false
+    private val state = ReStudioStore.pseudoState
+
+    private var activeGen: Int
+        get() = state.activeGen
+        set(v) { state.activeGen = v }
+    private var currentVa: Long
+        get() = state.currentVa
+        set(v) { state.currentVa = v }
+    private var currentName: String
+        get() = state.currentName
+        set(v) { state.currentName = v }
+    private var currentCode: String
+        get() = state.currentCode
+        set(v) { state.currentCode = v }
+    private var currentFlags: Int
+        get() = state.currentFlags
+        set(v) { state.currentFlags = v }
+    private var cachedVa: Long
+        get() = state.cachedVa
+        set(v) { state.cachedVa = v }
+    private var cachedFuncStart: Long
+        get() = state.cachedFuncStart
+        set(v) { state.cachedFuncStart = v }
+    private var cachedFuncEnd: Long
+        get() = state.cachedFuncEnd
+        set(v) { state.cachedFuncEnd = v }
+    private var cachedFlags: Int
+        get() = state.cachedFlags
+        set(v) { state.cachedFlags = v }
+    private var cachedTargets: Map<String, Long>
+        get() = state.cachedTargets
+        set(v) { state.cachedTargets = v }
+    private var addrCommentsEnabled: Boolean
+        get() = state.addrCommentsEnabled
+        set(v) { state.addrCommentsEnabled = v }
 
     // Pending export configuration captured when choosing SAF output URI
     private var pendingExportFilterKind = 0
@@ -78,14 +103,7 @@ class PseudoTabController(
     }
 
     fun onSessionChanged() {
-        activeGen++
-        currentVa = 0L
-        currentName = ""
-        currentCode = ""
-        cachedVa = 0L
-        cachedFuncStart = 0L
-        cachedFuncEnd = 0L
-        cachedFlags = -1
+        state.reset()
         adapter.submitCode("")
     }
 
@@ -107,10 +125,13 @@ class PseudoTabController(
             return
         }
 
+        val expectedFlags = if (addrCommentsEnabled) 1 else 0
         val sameCachedFunc = va == cachedVa ||
             (cachedFuncStart != 0L && cachedFuncEnd > cachedFuncStart && va in cachedFuncStart until cachedFuncEnd)
 
-        if (sameCachedFunc && currentFlags == cachedFlags && currentCode.isNotEmpty()) {
+        if (sameCachedFunc && expectedFlags == cachedFlags && currentCode.isNotEmpty()) {
+            currentFlags = expectedFlags
+            adapter.submitCode(currentCode, cachedTargets)
             binding.tvEmptyState.visibility = View.GONE
             binding.tvPseudoFuncTitle.text = currentName.ifBlank { ReTsvParser.formatHex(va) }
             updateStatusText(va)
@@ -173,6 +194,7 @@ class PseudoTabController(
                     cachedFuncStart = resolvedStart
                     cachedFuncEnd = resolvedEnd
                     cachedFlags = flags
+                    cachedTargets = targets
                     val firstHeaderName = extractHeaderName(code)
                     if (firstHeaderName.isNotBlank()) {
                         currentName = firstHeaderName

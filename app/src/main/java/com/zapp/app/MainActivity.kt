@@ -81,10 +81,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } else {
-            // A restored fragment is already on screen; match the visible one so state stays intact.
+            // A restored fragment is already on screen; match and enforce single visible section.
+            val savedSection = savedInstanceState.getInt(STATE_SECTION_ID, 0)
             val visible = supportFragmentManager.fragments.firstOrNull { !it.isHidden }
                 ?: supportFragmentManager.findFragmentById(R.id.fragment_container)
-            currentSectionId = when (visible) {
+            currentSectionId = if (savedSection != 0) {
+                savedSection
+            } else when (visible) {
                 is Il2CppDumperFragment -> R.id.nav_dumper
                 is AntiSplitFragment -> R.id.nav_antisplit
                 is InjectLibFragment -> R.id.nav_inject
@@ -93,7 +96,27 @@ class MainActivity : AppCompatActivity() {
                 is SettingsFragment -> R.id.nav_settings
                 else -> R.id.nav_dashboard
             }
+            val activeTag = "sec_$currentSectionId"
+            val tx = supportFragmentManager.beginTransaction()
+            var changed = false
+            for (frag in supportFragmentManager.fragments) {
+                if (frag.tag == activeTag && frag.isHidden) {
+                    tx.show(frag)
+                    changed = true
+                } else if (frag.tag != activeTag && !frag.isHidden) {
+                    tx.hide(frag)
+                    changed = true
+                }
+            }
+            if (changed) tx.commit()
             binding.navView.setCheckedItem(currentSectionId)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (currentSectionId != 0) {
+            outState.putInt(STATE_SECTION_ID, currentSectionId)
         }
     }
 
@@ -144,5 +167,9 @@ class MainActivity : AppCompatActivity() {
         }
         tx.commit()
         binding.navView.setCheckedItem(menuId)
+    }
+
+    companion object {
+        private const val STATE_SECTION_ID = "zapp_current_section_id"
     }
 }
