@@ -8,8 +8,8 @@ use crate::arch::DecodedInsn;
 use crate::binary::demangle::DemangleScratch;
 use crate::binary::elf::{read_u32, read_u64, Arch, ElfBinary};
 use crate::decomp::ir::{
-    format_func_ident, parse_a64_reg, parse_imm_u64, BinOp, BlockTerm, CmpFlags, CondCode, Expr,
-    LVal, LiftedBlock, Stmt, UnaryOp, REG_FP, REG_SP, REG_ZERO,
+    format_func_ident, parse_a64_reg_bits, parse_imm_u64, BinOp, BlockTerm, CmpFlags, CondCode,
+    Expr, LVal, LiftedBlock, Stmt, UnaryOp, ValType, REG_FP, REG_SP, REG_ZERO,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -27,6 +27,15 @@ where
     pub access_by_va: HashMap<u64, &'a StructAccess>,
     pub get_str: FStr,
     pub get_sym: FSym,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedMem {
+    base_reg: u8,
+    index: Option<(u8, u8)>,
+    disp: i64,
+    scale: u64,
+    extend: Option<UnaryOp>,
 }
 
 impl<'a, FStr, FSym> LiftCtx<'a, FStr, FSym>
@@ -82,11 +91,15 @@ where
             let is_tail_insn = idx == last_idx
                 && !matches!(blk.tail, BlockTailKind::Fallthrough | BlockTailKind::Truncated);
 
-            // Detect common switch index compare right before switch indirect branch
             if idx + 4 >= blk.insns.len() {
                 if let Some((rn, _)) = insn.cmp_imm {
                     if rn < 31 {
-                        switch_index_expr = Some(Expr::Reg(rn));
+                        let bits = split_operands(&insn.operands)
+                            .first()
+                            .and_then(|t| parse_a64_reg_bits(t))
+                            .map(|(_, b)| b)
+                            .unwrap_or(64);
+                        switch_index_expr = Some(Expr::Reg { reg: rn, bits });
                     }
                 }
             }
@@ -95,7 +108,6 @@ where
                 break;
             }
 
-            // Stack prologue / epilogue frame setup noise elimination
             if is_frame_noise(insn) {
                 continue;
             }
@@ -191,14 +203,26 @@ where
             }
             stmts.push(Stmt::Assign {
                 va: insn.va,
-                dst: LVal::Reg(rd),
+                dst: LVal::Reg { reg: rd, bits: 64 },
                 src: self.resolve_va_expr(page),
+                ty: ValType::Ptr,
             });
             return;
         }
 
-        // ADD immediate pair (especially collapsing ADRP + ADD -> literal string / symbol)
+        // ADD immediate pair (preserving exact w/x width + folding ADRP+ADD)
         if let Some((rd, rn, imm)) = insn.add_imm_pair {
+            let rd_bits = ops
+                .first()
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(64);
+            let rn_bits = ops
+                .get(1)
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(rd_bits);
+
             let resolved_va = if (rn as usize) < adrp_pages.len() {
                 adrp_pages[rn as usize].map(|page| (page as i64).wrapping_add(imm) as u64)
             } else {
@@ -209,64 +233,91 @@ where
                 return;
             }
             if let Some(va) = resolved_va {
+                let expr = self.resolve_va_expr(va);
+                let ty = if matches!(expr, Expr::StrLit(_) | Expr::Sym { .. }) {
+                    ValType::Ptr
+                } else {
+                    ValType::U64
+                };
                 stmts.push(Stmt::Assign {
                     va: insn.va,
-                    dst: LVal::Reg(rd),
-                    src: self.resolve_va_expr(va),
+                    dst: LVal::Reg { reg: rd, bits: rd_bits },
+                    src: expr,
+                    ty,
                 });
                 return;
             }
+            let src_reg = Expr::Reg { reg: rn, bits: rn_bits };
             let src = if imm == 0 {
-                Expr::Reg(rn)
+                src_reg
             } else if imm < 0 {
                 Expr::Binary(
                     BinOp::Sub,
-                    Box::new(Expr::Reg(rn)),
+                    Box::new(src_reg),
                     Box::new(Expr::Imm((-imm) as u64)),
                 )
             } else {
                 Expr::Binary(
                     BinOp::Add,
-                    Box::new(Expr::Reg(rn)),
+                    Box::new(src_reg),
                     Box::new(Expr::Imm(imm as u64)),
                 )
             };
+            let ty = ValType::from_bits(rd_bits, true);
             stmts.push(Stmt::Assign {
                 va: insn.va,
-                dst: LVal::Reg(rd),
+                dst: LVal::Reg { reg: rd, bits: rd_bits },
                 src,
+                ty,
             });
             return;
         }
 
         // SUB immediate pair
         if let Some((rd, rn, imm)) = insn.sub_imm_pair {
+            let rd_bits = ops
+                .first()
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(64);
+            let rn_bits = ops
+                .get(1)
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(rd_bits);
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
             if rd == REG_SP || rd == REG_ZERO {
                 return;
             }
+            let src_reg = Expr::Reg { reg: rn, bits: rn_bits };
             let src = if imm == 0 {
-                Expr::Reg(rn)
+                src_reg
             } else {
                 Expr::Binary(
                     BinOp::Sub,
-                    Box::new(Expr::Reg(rn)),
+                    Box::new(src_reg),
                     Box::new(Expr::Imm(imm as u64)),
                 )
             };
             stmts.push(Stmt::Assign {
                 va: insn.va,
-                dst: LVal::Reg(rd),
+                dst: LVal::Reg { reg: rd, bits: rd_bits },
                 src,
+                ty: ValType::from_bits(rd_bits, true),
             });
             return;
         }
 
         // Explicit CMP immediate
         if let Some((rn, imm)) = insn.cmp_imm {
+            let rn_bits = ops
+                .first()
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(64);
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
             *last_cmp = Some(CmpFlags {
-                lhs: Expr::Reg(rn),
+                lhs: Expr::Reg { reg: rn, bits: rn_bits },
                 rhs: Expr::Imm(imm),
                 is_tst: false,
             });
@@ -275,6 +326,16 @@ where
 
         // Move register pair
         if let Some((rd, rn)) = insn.mov_pair {
+            let rd_bits = ops
+                .first()
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(64);
+            let rn_bits = ops
+                .get(1)
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(rd_bits);
             if rd < 31 && rn < 31 {
                 if let Some(p) = adrp_pages[rn as usize] {
                     clear_adrp_mask(adrp_pages, insn.a64_regs_written);
@@ -288,8 +349,9 @@ where
             if rd != REG_SP && rd != REG_ZERO {
                 stmts.push(Stmt::Assign {
                     va: insn.va,
-                    dst: LVal::Reg(rd),
-                    src: Expr::Reg(rn),
+                    dst: LVal::Reg { reg: rd, bits: rd_bits },
+                    src: Expr::Reg { reg: rn, bits: rn_bits },
+                    ty: ValType::from_bits(rd_bits, false),
                 });
             }
             return;
@@ -297,6 +359,11 @@ where
 
         // Move immediate / ADR literal
         if let Some((rd, val)) = insn.mov_imm {
+            let rd_bits = ops
+                .first()
+                .and_then(|t| parse_a64_reg_bits(t))
+                .map(|(_, b)| b)
+                .unwrap_or(64);
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
             if rd != REG_SP && rd != REG_ZERO {
                 let src = if insn.literal_va.is_some() {
@@ -306,99 +373,125 @@ where
                 };
                 stmts.push(Stmt::Assign {
                     va: insn.va,
-                    dst: LVal::Reg(rd),
+                    dst: LVal::Reg { reg: rd, bits: rd_bits },
                     src,
+                    ty: ValType::from_bits(rd_bits, false),
                 });
             }
             return;
         }
 
-        // Memory loads & stores using DecodedInsn.mem_op (+ StructAccess & ADRP GOT/page resolution)
+        // Memory loads & stores (parsing full bracket scale/extend `[base, idx, sxtw/lsl #n]`)
         if let Some(mem) = insn.mem_op {
-            let adrp_resolved_va = if mem.index.is_none() && (mem.base as usize) < adrp_pages.len() {
-                adrp_pages[mem.base as usize].map(|page| (page as i64).wrapping_add(mem.disp) as u64)
-            } else {
-                None
-            };
+            let parsed_mem = parse_a64_mem_brackets(&insn.operands).unwrap_or(ParsedMem {
+                base_reg: mem.base,
+                index: mem.index.map(|i| (i, 64)),
+                disp: mem.disp,
+                scale: 1,
+                extend: None,
+            });
+            let adrp_resolved_va =
+                if parsed_mem.index.is_none() && (parsed_mem.base_reg as usize) < adrp_pages.len() {
+                    adrp_pages[parsed_mem.base_reg as usize]
+                        .map(|page| (page as i64).wrapping_add(parsed_mem.disp) as u64)
+                } else {
+                    None
+                };
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
 
             // Handle ldp / stp pair instructions cleanly
             if mn == "ldp" && ops.len() >= 3 {
-                if let (Some(r1), Some(r2)) = (parse_a64_reg(ops[0]), parse_a64_reg(ops[1])) {
+                if let (Some((r1, b1)), Some((r2, b2))) =
+                    (parse_a64_reg_bits(ops[0]), parse_a64_reg_bits(ops[1]))
+                {
                     if r1 < 31 {
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(r1),
-                            src: self.make_load_expr(insn.va, mem.base, mem.index, mem.disp, mem.width_bytes, false),
+                            dst: LVal::Reg { reg: r1, bits: b1 },
+                            src: self.make_load_expr(insn.va, parsed_mem, mem.width_bytes, false),
+                            ty: ValType::from_load(mem.width_bytes, false),
                         });
                     }
                     if r2 < 31 {
+                        let mut p2 = parsed_mem;
+                        p2.disp = p2.disp.wrapping_add(mem.width_bytes as i64);
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(r2),
-                            src: self.make_load_expr(
-                                insn.va,
-                                mem.base,
-                                mem.index,
-                                mem.disp.wrapping_add(mem.width_bytes as i64),
-                                mem.width_bytes,
-                                false,
-                            ),
+                            dst: LVal::Reg { reg: r2, bits: b2 },
+                            src: self.make_load_expr(insn.va, p2, mem.width_bytes, false),
+                            ty: ValType::from_load(mem.width_bytes, false),
                         });
                     }
                     return;
                 }
             }
             if mn == "stp" && ops.len() >= 3 {
-                if let (Some(r1), Some(r2)) = (parse_a64_reg(ops[0]), parse_a64_reg(ops[1])) {
-                    let v1 = if r1 == REG_ZERO { Expr::Imm(0) } else { Expr::Reg(r1) };
-                    let v2 = if r2 == REG_ZERO { Expr::Imm(0) } else { Expr::Reg(r2) };
+                if let (Some((r1, b1)), Some((r2, b2))) =
+                    (parse_a64_reg_bits(ops[0]), parse_a64_reg_bits(ops[1]))
+                {
+                    let v1 = if r1 == REG_ZERO {
+                        Expr::Imm(0)
+                    } else {
+                        Expr::Reg { reg: r1, bits: b1 }
+                    };
+                    let v2 = if r2 == REG_ZERO {
+                        Expr::Imm(0)
+                    } else {
+                        Expr::Reg { reg: r2, bits: b2 }
+                    };
                     stmts.push(Stmt::Assign {
                         va: insn.va,
-                        dst: self.make_store_lval(insn.va, mem.base, mem.index, mem.disp, mem.width_bytes),
+                        dst: self.make_store_lval(insn.va, parsed_mem, mem.width_bytes),
                         src: v1,
+                        ty: ValType::from_load(mem.width_bytes, false),
                     });
+                    let mut p2 = parsed_mem;
+                    p2.disp = p2.disp.wrapping_add(mem.width_bytes as i64);
                     stmts.push(Stmt::Assign {
                         va: insn.va,
-                        dst: self.make_store_lval(
-                            insn.va,
-                            mem.base,
-                            mem.index,
-                            mem.disp.wrapping_add(mem.width_bytes as i64),
-                            mem.width_bytes,
-                        ),
+                        dst: self.make_store_lval(insn.va, p2, mem.width_bytes),
                         src: v2,
+                        ty: ValType::from_load(mem.width_bytes, false),
                     });
                     return;
                 }
             }
 
             if mem.is_write {
-                let src_reg = ops.first().and_then(|s| parse_a64_reg(s)).unwrap_or(mem.reg);
+                let (src_reg, src_bits) = ops
+                    .first()
+                    .and_then(|s| parse_a64_reg_bits(s))
+                    .unwrap_or((mem.reg, if mem.width_bytes <= 4 { 32 } else { 64 }));
                 let val_expr = if src_reg == REG_ZERO {
                     Expr::Imm(0)
                 } else {
-                    Expr::Reg(src_reg)
+                    Expr::Reg { reg: src_reg, bits: src_bits }
                 };
                 stmts.push(Stmt::Assign {
                     va: insn.va,
-                    dst: self.make_store_lval(insn.va, mem.base, mem.index, mem.disp, mem.width_bytes),
+                    dst: self.make_store_lval(insn.va, parsed_mem, mem.width_bytes),
                     src: val_expr,
+                    ty: ValType::from_load(mem.width_bytes, false),
                 });
                 return;
             } else {
-                if mem.reg == REG_SP || mem.reg == REG_ZERO {
+                let (dst_reg, dst_bits) = ops
+                    .first()
+                    .and_then(|s| parse_a64_reg_bits(s))
+                    .unwrap_or((mem.reg, if mem.width_bytes <= 4 { 32 } else { 64 }));
+                if dst_reg == REG_SP || dst_reg == REG_ZERO {
                     return;
                 }
                 if let Some(target_va) = adrp_resolved_va {
                     if let Some(got_sym) = self.elf.lookup_got_import(self.data, target_va) {
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(mem.reg),
+                            dst: LVal::Reg { reg: dst_reg, bits: dst_bits },
                             src: Expr::Sym {
                                 va: target_va,
                                 name: format_func_ident(&got_sym, target_va),
                             },
+                            ty: ValType::Ptr,
                         });
                         return;
                     }
@@ -415,8 +508,9 @@ where
                             if !matches!(resolved, Expr::Imm(_)) {
                                 stmts.push(Stmt::Assign {
                                     va: insn.va,
-                                    dst: LVal::Reg(mem.reg),
+                                    dst: LVal::Reg { reg: dst_reg, bits: dst_bits },
                                     src: resolved,
+                                    ty: ValType::Ptr,
                                 });
                                 return;
                             }
@@ -424,10 +518,16 @@ where
                     }
                 }
                 let signed = matches!(mn.as_str(), "ldrsb" | "ldrsh" | "ldrsw");
+                let ty = if signed && dst_bits == 64 {
+                    ValType::I64
+                } else {
+                    ValType::from_load(mem.width_bytes, signed)
+                };
                 stmts.push(Stmt::Assign {
                     va: insn.va,
-                    dst: LVal::Reg(mem.reg),
-                    src: self.make_load_expr(insn.va, mem.base, mem.index, mem.disp, mem.width_bytes, signed),
+                    dst: LVal::Reg { reg: dst_reg, bits: dst_bits },
+                    src: self.make_load_expr(insn.va, parsed_mem, mem.width_bytes, signed),
+                    ty,
                 });
                 return;
             }
@@ -436,13 +536,14 @@ where
         // Literal LDR (e.g. ldr x8, #0x...)
         if let Some(lit_va) = insn.literal_va {
             clear_adrp_mask(adrp_pages, insn.a64_regs_written);
-            if let Some(rd) = ops.first().and_then(|s| parse_a64_reg(s)) {
+            if let Some((rd, rd_bits)) = ops.first().and_then(|s| parse_a64_reg_bits(s)) {
                 if rd < 31 {
                     let expr = self.resolve_literal_load(lit_va);
                     stmts.push(Stmt::Assign {
                         va: insn.va,
-                        dst: LVal::Reg(rd),
+                        dst: LVal::Reg { reg: rd, bits: rd_bits },
                         src: expr,
+                        ty: ValType::from_bits(rd_bits, false),
                     });
                     return;
                 }
@@ -451,43 +552,38 @@ where
 
         clear_adrp_mask(adrp_pages, insn.a64_regs_written);
 
-        // Compare / test flag-setting instructions
         match mn.as_str() {
             "nop" | "hint" | "bti" | "autiasp" | "paciasp" | "clrex" => return,
             "cmp" if ops.len() >= 2 => {
-                if let Some(lhs) = operand_to_expr(ops[0]) {
-                    if let Some(rhs) = operand_to_expr(ops[1]) {
-                        *last_cmp = Some(CmpFlags { lhs, rhs, is_tst: false });
-                        return;
-                    }
+                if let (Some(lhs), Some(rhs)) = (operand_to_expr(ops[0]), operand_to_expr(ops[1])) {
+                    *last_cmp = Some(CmpFlags { lhs, rhs, is_tst: false });
+                    return;
                 }
             }
             "cmn" if ops.len() >= 2 => {
-                if let Some(lhs) = operand_to_expr(ops[0]) {
-                    if let Some(rhs) = operand_to_expr(ops[1]) {
-                        let rhs_neg = match rhs {
-                            Expr::Imm(v) => Expr::SImm(-(v as i64)),
-                            other => Expr::Unary(UnaryOp::Neg, Box::new(other)),
-                        };
-                        *last_cmp = Some(CmpFlags {
-                            lhs,
-                            rhs: rhs_neg,
-                            is_tst: false,
-                        });
-                        return;
-                    }
+                if let (Some(lhs), Some(rhs)) = (operand_to_expr(ops[0]), operand_to_expr(ops[1])) {
+                    let rhs_neg = match rhs {
+                        Expr::Imm(v) => Expr::SImm(-(v as i64)),
+                        other => Expr::Unary(UnaryOp::Neg, Box::new(other)),
+                    };
+                    *last_cmp = Some(CmpFlags {
+                        lhs,
+                        rhs: rhs_neg,
+                        is_tst: false,
+                    });
+                    return;
                 }
             }
             "tst" if ops.len() >= 2 => {
-                if let Some(lhs) = operand_to_expr(ops[0]) {
-                    if let Some(rhs) = operand_to_expr(ops[1]) {
-                        *last_cmp = Some(CmpFlags { lhs, rhs, is_tst: true });
-                        return;
-                    }
+                if let (Some(lhs), Some(rhs)) = (operand_to_expr(ops[0]), operand_to_expr(ops[1])) {
+                    *last_cmp = Some(CmpFlags { lhs, rhs, is_tst: true });
+                    return;
                 }
             }
             "movk" if ops.len() >= 2 => {
-                if let (Some(rd), Some(imm)) = (parse_a64_reg(ops[0]), parse_imm_u64(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(imm)) =
+                    (parse_a64_reg_bits(ops[0]), parse_imm_u64(ops[1]))
+                {
                     if rd < 31 {
                         let shift = ops
                             .get(2)
@@ -495,45 +591,57 @@ where
                             .unwrap_or(0)
                             .min(48);
                         let part = imm.wrapping_shl(shift as u32);
-                        let mask = !(0xFFFFu64.wrapping_shl(shift as u32));
+                        let width_mask = if rd_bits == 32 { 0xFFFF_FFFFu64 } else { u64::MAX };
+                        let mask = (!(0xFFFFu64.wrapping_shl(shift as u32))) & width_mask;
                         let updated = Expr::Binary(
                             BinOp::Or,
                             Box::new(Expr::Binary(
                                 BinOp::And,
-                                Box::new(Expr::Reg(rd)),
+                                Box::new(Expr::Reg { reg: rd, bits: rd_bits }),
                                 Box::new(Expr::Imm(mask)),
                             )),
                             Box::new(Expr::Imm(part)),
                         );
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: updated,
+                            ty: ValType::from_bits(rd_bits, false),
                         });
                         return;
                     }
                 }
             }
             "movn" if ops.len() >= 2 => {
-                if let (Some(rd), Some(imm)) = (parse_a64_reg(ops[0]), parse_imm_u64(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(imm)) =
+                    (parse_a64_reg_bits(ops[0]), parse_imm_u64(ops[1]))
+                {
                     if rd < 31 {
                         let shift = ops
                             .get(2)
                             .and_then(|s| parse_lsl_shift(s))
                             .unwrap_or(0)
                             .min(48);
-                        let val = !imm.wrapping_shl(shift as u32);
+                        let raw_val = !imm.wrapping_shl(shift as u32);
+                        let expr = if rd_bits == 32 {
+                            Expr::SImm((raw_val as i32) as i64)
+                        } else {
+                            Expr::SImm(raw_val as i64)
+                        };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
-                            src: Expr::SImm(val as i64),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
+                            src: expr,
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                         return;
                     }
                 }
             }
             "cset" | "csetm" if ops.len() >= 2 => {
-                if let (Some(rd), Some(cc)) = (parse_a64_reg(ops[0]), CondCode::parse(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(cc)) =
+                    (parse_a64_reg_bits(ops[0]), CondCode::parse(ops[1]))
+                {
                     if rd < 31 {
                         let cond = last_cmp
                             .as_ref()
@@ -550,16 +658,17 @@ where
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: val,
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                         return;
                     }
                 }
             }
             "csel" | "csinc" | "csinv" | "csneg" if ops.len() >= 4 => {
-                if let (Some(rd), Some(rn), Some(rm), Some(cc)) = (
-                    parse_a64_reg(ops[0]),
+                if let (Some((rd, rd_bits)), Some(rn), Some(rm), Some(cc)) = (
+                    parse_a64_reg_bits(ops[0]),
                     operand_to_expr(ops[1]),
                     operand_to_expr(ops[2]),
                     CondCode::parse(ops[3]),
@@ -577,38 +686,45 @@ where
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: Expr::Ternary {
                                 cond: Box::new(cond),
                                 t: Box::new(rn),
                                 f: Box::new(f_expr),
                             },
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                         return;
                     }
                 }
             }
             "mov" if ops.len() >= 2 => {
-                if let (Some(rd), Some(src)) = (parse_a64_reg(ops[0]), operand_to_expr(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(src)) =
+                    (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
+                {
                     if rd < 31 {
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src,
+                            ty: ValType::from_bits(rd_bits, false),
                         });
                         return;
                     }
                 }
             }
             "mvn" | "neg" | "negs" if ops.len() >= 2 => {
-                if let (Some(rd), Some(src)) = (parse_a64_reg(ops[0]), operand_to_expr(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(src)) =
+                    (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
+                {
                     let uop = if mn == "mvn" { UnaryOp::BitNot } else { UnaryOp::Neg };
-                    let expr = Expr::Unary(uop, Box::new(src.clone()));
+                    let expr = Expr::Unary(uop, Box::new(src));
                     if rd < 31 {
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: expr.clone(),
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                     }
                     if mn == "negs" {
@@ -622,20 +738,23 @@ where
                 }
             }
             "sxtw" | "sxth" | "sxtb" | "uxtw" | "uxth" | "uxtb" if ops.len() >= 2 => {
-                if let (Some(rd), Some(src)) = (parse_a64_reg(ops[0]), operand_to_expr(ops[1])) {
+                if let (Some((rd, rd_bits)), Some(src)) =
+                    (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
+                {
                     if rd < 31 {
-                        let uop = match mn.as_str() {
-                            "sxtb" => UnaryOp::Sxt8,
-                            "sxth" => UnaryOp::Sxt16,
-                            "sxtw" => UnaryOp::Sxt32,
-                            "uxtb" => UnaryOp::Zxt8,
-                            "uxth" => UnaryOp::Zxt16,
-                            _ => UnaryOp::Zxt32,
+                        let (uop, signed) = match mn.as_str() {
+                            "sxtb" => (UnaryOp::Sxt8, true),
+                            "sxth" => (UnaryOp::Sxt16, true),
+                            "sxtw" => (UnaryOp::Sxt32, true),
+                            "uxtb" => (UnaryOp::Zxt8, false),
+                            "uxth" => (UnaryOp::Zxt16, false),
+                            _ => (UnaryOp::Zxt32, false),
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: Expr::Unary(uop, Box::new(src)),
+                            ty: ValType::from_bits(rd_bits, signed),
                         });
                         return;
                     }
@@ -645,44 +764,50 @@ where
             | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull"
                 if ops.len() >= 3 =>
             {
-                if let (Some(rd), Some(lhs), Some(rhs)) = (
-                    parse_a64_reg(ops[0]),
+                if let (Some((rd, rd_bits)), Some(lhs), Some(rhs)) = (
+                    parse_a64_reg_bits(ops[0]),
                     operand_to_expr(ops[1]),
                     operand_to_expr(ops[2]),
                 ) {
-                    let bin_op = match mn.as_str() {
-                        "add" | "adds" => BinOp::Add,
-                        "sub" | "subs" => BinOp::Sub,
-                        "and" | "ands" => BinOp::And,
-                        "orr" => BinOp::Or,
-                        "eor" => BinOp::Xor,
-                        "lsl" => BinOp::Shl,
-                        "lsr" => BinOp::Shr,
-                        "asr" => BinOp::AShr,
-                        "mul" | "smull" | "umull" => BinOp::Mul,
-                        "sdiv" => BinOp::SDiv,
-                        _ => BinOp::UDiv,
+                    let (bin_op, signed, out_bits) = match mn.as_str() {
+                        "add" | "adds" => (BinOp::Add, true, rd_bits),
+                        "sub" | "subs" => (BinOp::Sub, true, rd_bits),
+                        "and" | "ands" => (BinOp::And, false, rd_bits),
+                        "orr" => (BinOp::Or, false, rd_bits),
+                        "eor" => (BinOp::Xor, false, rd_bits),
+                        "lsl" => (BinOp::Shl, false, rd_bits),
+                        "lsr" => (BinOp::Shr, false, rd_bits),
+                        "asr" => (BinOp::AShr, true, rd_bits),
+                        "smull" => (BinOp::MulWideS, true, 64),
+                        "umull" => (BinOp::MulWideU, false, 64),
+                        "mul" => (BinOp::Mul, true, rd_bits),
+                        "sdiv" => (BinOp::SDiv, true, rd_bits),
+                        _ => (BinOp::UDiv, false, rd_bits),
                     };
-                    // `orr rd, xzr, ...` acts as mov
-                    let rhs = if ops.len() >= 4 {
+                    let rhs_with_shift = if ops.len() >= 4 {
                         apply_optional_shift(rhs, ops[3])
                     } else {
                         rhs
                     };
                     let expr = if mn == "orr" && matches!(lhs, Expr::Imm(0)) {
-                        rhs
+                        rhs_with_shift
                     } else {
-                        Expr::Binary(bin_op, Box::new(lhs.clone()), Box::new(rhs.clone()))
+                        Expr::Binary(bin_op, Box::new(lhs), Box::new(rhs_with_shift))
                     };
                     if rd < 31 {
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: out_bits },
                             src: expr.clone(),
+                            ty: ValType::from_bits(out_bits, signed),
                         });
                     }
                     if matches!(mn.as_str(), "adds" | "subs" | "ands") {
-                        let target_cmp = if rd < 31 { Expr::Reg(rd) } else { expr };
+                        let target_cmp = if rd < 31 {
+                            Expr::Reg { reg: rd, bits: out_bits }
+                        } else {
+                            expr
+                        };
                         *last_cmp = Some(CmpFlags {
                             lhs: target_cmp,
                             rhs: Expr::Imm(0),
@@ -693,8 +818,8 @@ where
                 }
             }
             "madd" | "msub" if ops.len() >= 4 => {
-                if let (Some(rd), Some(rn), Some(rm), Some(ra)) = (
-                    parse_a64_reg(ops[0]),
+                if let (Some((rd, rd_bits)), Some(rn), Some(rm), Some(ra)) = (
+                    parse_a64_reg_bits(ops[0]),
                     operand_to_expr(ops[1]),
                     operand_to_expr(ops[2]),
                     operand_to_expr(ops[3]),
@@ -710,16 +835,17 @@ where
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: expr,
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                         return;
                     }
                 }
             }
             "ubfx" | "sbfx" | "ubfm" | "sbfm" if ops.len() >= 4 => {
-                if let (Some(rd), Some(rn), Some(lsb), Some(width)) = (
-                    parse_a64_reg(ops[0]),
+                if let (Some((rd, rd_bits)), Some(rn), Some(lsb), Some(width)) = (
+                    parse_a64_reg_bits(ops[0]),
                     operand_to_expr(ops[1]),
                     parse_imm_u64(ops[2]),
                     parse_imm_u64(ops[3]),
@@ -742,8 +868,9 @@ where
                         };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
-                            dst: LVal::Reg(rd),
+                            dst: LVal::Reg { reg: rd, bits: rd_bits },
                             src: masked,
+                            ty: ValType::from_bits(rd_bits, mn.starts_with('s')),
                         });
                         return;
                     }
@@ -752,7 +879,6 @@ where
             _ => {}
         }
 
-        // Fallback to readable inline asm(...)
         let txt = if insn.operands.is_empty() {
             mn
         } else {
@@ -778,7 +904,7 @@ where
         match blk.tail {
             BlockTailKind::Return => {
                 let val = if self.elf.arch == Arch::AArch64 {
-                    Some(Expr::Reg(0))
+                    Some(Expr::Reg { reg: 0, bits: 64 })
                 } else {
                     None
                 };
@@ -803,7 +929,7 @@ where
                     .insns
                     .last()
                     .and_then(|i| i.indirect_reg)
-                    .map(Expr::Reg)
+                    .map(|reg| Expr::Reg { reg, bits: 64 })
                     .unwrap_or_else(|| Expr::Raw("indirect_target".to_string()));
                 BlockTerm::IndirectJump { va: last_va, target }
             }
@@ -932,7 +1058,7 @@ where
             let args: Vec<Expr> = slot_exprs
                 .into_iter()
                 .enumerate()
-                .map(|(i, opt)| opt.unwrap_or_else(|| Expr::Reg(i as u8)))
+                .map(|(i, opt)| opt.unwrap_or(Expr::Reg { reg: i as u8, bits: 64 }))
                 .collect();
             return (cs.target_va, name, args);
         }
@@ -1005,27 +1131,27 @@ where
     fn make_load_expr(
         &self,
         site_va: u64,
-        base: u8,
-        index: Option<u8>,
-        disp: i64,
+        pm: ParsedMem,
         width: u8,
         signed: bool,
     ) -> Expr {
-        if index.is_none() {
+        if pm.index.is_none() {
             if let Some(acc) = self.access_by_va.get(&site_va) {
                 return Expr::Field {
-                    base: Box::new(Expr::Arg(acc.base_arg)),
+                    base: Box::new(Expr::Arg { index: acc.base_arg, bits: 64 }),
                     off: acc.offset,
                     width: acc.width_bytes,
+                    signed,
                 };
             }
         }
-        let addr = build_mem_addr_expr(base, index, disp);
-        if index.is_none() && disp >= 0 && disp <= 0x2000 && base != REG_SP {
+        let addr = build_mem_addr_expr(pm);
+        if pm.index.is_none() && pm.disp >= 0 && pm.disp <= 0x2000 && pm.base_reg != REG_SP {
             Expr::Field {
-                base: Box::new(Expr::Reg(base)),
-                off: disp,
+                base: Box::new(Expr::Reg { reg: pm.base_reg, bits: 64 }),
+                off: pm.disp,
                 width,
+                signed,
             }
         } else {
             Expr::Load {
@@ -1036,56 +1162,106 @@ where
         }
     }
 
-    fn make_store_lval(
-        &self,
-        site_va: u64,
-        base: u8,
-        index: Option<u8>,
-        disp: i64,
-        width: u8,
-    ) -> LVal {
-        if index.is_none() {
+    fn make_store_lval(&self, site_va: u64, pm: ParsedMem, width: u8) -> LVal {
+        if pm.index.is_none() {
             if let Some(acc) = self.access_by_va.get(&site_va) {
                 return LVal::Field {
-                    base: Expr::Arg(acc.base_arg),
+                    base: Expr::Arg { index: acc.base_arg, bits: 64 },
                     off: acc.offset,
                     width: acc.width_bytes,
                 };
             }
         }
-        if index.is_none() && disp >= 0 && disp <= 0x2000 && base != REG_SP {
+        if pm.index.is_none() && pm.disp >= 0 && pm.disp <= 0x2000 && pm.base_reg != REG_SP {
             LVal::Field {
-                base: Expr::Reg(base),
-                off: disp,
+                base: Expr::Reg { reg: pm.base_reg, bits: 64 },
+                off: pm.disp,
                 width,
             }
         } else {
             LVal::Mem {
-                addr: build_mem_addr_expr(base, index, disp),
+                addr: build_mem_addr_expr(pm),
                 width,
             }
         }
     }
 }
 
-fn build_mem_addr_expr(base: u8, index: Option<u8>, disp: i64) -> Expr {
-    let mut expr = Expr::Reg(base);
-    if let Some(idx) = index {
-        if idx < REG_ZERO {
-            expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(Expr::Reg(idx)));
+/// Parses `[base, #off]` or `[base, idx, lsl/sxtw/uxtw #shift]` directly from Capstone operands.
+fn parse_a64_mem_brackets(operands: &str) -> Option<ParsedMem> {
+    let lb = operands.find('[')?;
+    let rb = operands[lb + 1..].find(']')?;
+    let inside = &operands[lb + 1..lb + 1 + rb];
+    let parts = split_operands(inside);
+    let (base_reg, _) = parse_a64_reg_bits(parts.first()?)?;
+
+    let mut disp = 0i64;
+    let mut index = None;
+    let mut scale = 1u64;
+    let mut extend = None;
+
+    if let Some(op1) = parts.get(1) {
+        if let Some(imm) = parse_imm_u64(op1) {
+            disp = imm as i64;
+        } else if let Some((idx_r, idx_bits)) = parse_a64_reg_bits(op1) {
+            if idx_r != REG_ZERO {
+                index = Some((idx_r, idx_bits));
+            }
+            if let Some(ext_tok) = parts.get(2) {
+                let lower = ext_tok.trim().to_ascii_lowercase();
+                let mut shift_val = 0u64;
+                if let Some(rest) = lower.strip_prefix("lsl") {
+                    shift_val = parse_imm_u64(rest).unwrap_or(0);
+                } else if let Some(rest) = lower.strip_prefix("sxtw") {
+                    extend = Some(UnaryOp::Sxt32);
+                    shift_val = parse_imm_u64(rest).unwrap_or(0);
+                } else if let Some(rest) = lower.strip_prefix("uxtw") {
+                    extend = Some(UnaryOp::Zxt32);
+                    shift_val = parse_imm_u64(rest).unwrap_or(0);
+                } else if let Some(rest) = lower.strip_prefix("sxtx") {
+                    shift_val = parse_imm_u64(rest).unwrap_or(0);
+                }
+                scale = 1u64 << shift_val.min(4);
+            }
         }
     }
-    if disp > 0 {
-        expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(Expr::Imm(disp as u64)));
-    } else if disp < 0 {
-        expr = Expr::Binary(BinOp::Sub, Box::new(expr), Box::new(Expr::Imm((-disp) as u64)));
+
+    Some(ParsedMem {
+        base_reg,
+        index,
+        disp,
+        scale,
+        extend,
+    })
+}
+
+fn build_mem_addr_expr(pm: ParsedMem) -> Expr {
+    let mut expr = Expr::Reg { reg: pm.base_reg, bits: 64 };
+    if let Some((idx_r, idx_bits)) = pm.index {
+        let mut idx_expr = Expr::Reg { reg: idx_r, bits: idx_bits };
+        if let Some(ext) = pm.extend {
+            idx_expr = Expr::Unary(ext, Box::new(idx_expr));
+        }
+        if pm.scale > 1 {
+            idx_expr = Expr::Binary(BinOp::Mul, Box::new(idx_expr), Box::new(Expr::Imm(pm.scale)));
+        }
+        expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(idx_expr));
+    }
+    if pm.disp > 0 {
+        expr = Expr::Binary(BinOp::Add, Box::new(expr), Box::new(Expr::Imm(pm.disp as u64)));
+    } else if pm.disp < 0 {
+        expr = Expr::Binary(BinOp::Sub, Box::new(expr), Box::new(Expr::Imm((-pm.disp) as u64)));
     }
     expr
 }
 
 fn operand_to_expr(tok: &str) -> Option<Expr> {
-    if let Some(r) = parse_a64_reg(tok) {
-        return Some(if r == REG_ZERO { Expr::Imm(0) } else { Expr::Reg(r) });
+    if let Some((r, bits)) = parse_a64_reg_bits(tok) {
+        return Some(if r == REG_ZERO {
+            Expr::Imm(0)
+        } else {
+            Expr::Reg { reg: r, bits }
+        });
     }
     if let Some(imm) = parse_imm_u64(tok) {
         return Some(Expr::Imm(imm));
@@ -1113,6 +1289,22 @@ fn apply_optional_shift(expr: Expr, shift_tok: &str) -> Expr {
                 return Expr::Binary(BinOp::AShr, Box::new(expr), Box::new(Expr::Imm(n)));
             }
         }
+    } else if let Some(rest) = lower.strip_prefix("sxtw").map(str::trim) {
+        let mut out = Expr::Unary(UnaryOp::Sxt32, Box::new(expr));
+        if let Some(n) = parse_imm_u64(rest) {
+            if n > 0 {
+                out = Expr::Binary(BinOp::Shl, Box::new(out), Box::new(Expr::Imm(n)));
+            }
+        }
+        return out;
+    } else if let Some(rest) = lower.strip_prefix("uxtw").map(str::trim) {
+        let mut out = Expr::Unary(UnaryOp::Zxt32, Box::new(expr));
+        if let Some(n) = parse_imm_u64(rest) {
+            if n > 0 {
+                out = Expr::Binary(BinOp::Shl, Box::new(out), Box::new(Expr::Imm(n)));
+            }
+        }
+        return out;
     }
     expr
 }
@@ -1160,12 +1352,12 @@ fn is_frame_noise(insn: &DecodedInsn) -> bool {
 
 fn parse_arg_slot_label(label: &str) -> Option<usize> {
     match label.trim().to_ascii_lowercase().as_str() {
-        "x0" | "r0" | "rdi" => Some(0),
-        "x1" | "r1" | "rsi" => Some(1),
-        "x2" | "r2" | "rdx" => Some(2),
-        "x3" | "r3" | "rcx" => Some(3),
-        "x4" | "r8" => Some(4),
-        "x5" | "r9" => Some(5),
+        "x0" | "w0" | "r0" | "rdi" => Some(0),
+        "x1" | "w1" | "r1" | "rsi" => Some(1),
+        "x2" | "w2" | "r2" | "rdx" => Some(2),
+        "x3" | "w3" | "r3" | "rcx" => Some(3),
+        "x4" | "w4" | "r8" => Some(4),
+        "x5" | "w5" | "r9" => Some(5),
         _ => None,
     }
 }
@@ -1180,7 +1372,7 @@ fn parse_df_arg(idx: u8, s: &str) -> Expr {
     }
     if let Some(rest) = t.strip_prefix("arg") {
         if let Ok(n) = rest.parse::<u8>() {
-            return Expr::Arg(n);
+            return Expr::Arg { index: n, bits: 64 };
         }
     }
     if t.starts_with('&') || t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
@@ -1191,7 +1383,7 @@ fn parse_df_arg(idx: u8, s: &str) -> Expr {
     if !t.is_empty() && t != "?" {
         return Expr::Raw(t.to_string());
     }
-    Expr::Reg(idx)
+    Expr::Reg { reg: idx, bits: 64 }
 }
 
 pub fn split_operands(operands: &str) -> Vec<&str> {

@@ -1,12 +1,27 @@
-//! Cross-block bitmask liveness and intra-block expression propagation.
+//! Versioned SSA-lite propagation, constant/idiom folding, pointer/width inference, and liveness DSE.
 
 use crate::analysis::cfg::FunctionCfg;
-use crate::decomp::ir::{BlockTerm, Expr, LVal, LiftedBlock, Stmt};
+use crate::decomp::ir::{
+    mark_ptr_base_arg, ArgUsage, BinOp, BlockTerm, Expr, LVal, LiftedBlock, Stmt, UnaryOp,
+    ValType,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ParamKind {
+    Int32,
+    UInt32,
+    Int64,
+    Ptr,
+}
 
 pub struct PropResult {
     pub param_count: usize,
+    pub param_kinds: [ParamKind; 8],
     pub returns_value: bool,
-    pub total_vars: u32,
+    pub var_types: HashMap<u32, ValType>,
+    pub single_def_vars: HashSet<u32>,
 }
 
 pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> PropResult {
@@ -14,12 +29,13 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
     if n == 0 {
         return PropResult {
             param_count: 0,
+            param_kinds: [ParamKind::Int64; 8],
             returns_value: false,
-            total_vars: 0,
+            var_types: HashMap::new(),
+            single_def_vars: HashSet::new(),
         };
     }
 
-    // Build successor adjacency list (filtered to valid intra-function blocks).
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for e in &cfg.edges {
         if let Some(tb) = e.to_block {
@@ -29,18 +45,17 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         }
     }
 
-    // Step 1: Per-block upward-exposed use and def bitmasks (regs 0..30).
+    // 1. Cross-block register liveness using lifted IR merged with a64_regs_read/written.
     let mut blk_use = vec![0u32; n];
     let mut blk_def = vec![0u32; n];
     let mut reg_ever_written = 0u32;
     for (i, b) in blocks.iter().enumerate() {
         let (u, d, w) = compute_block_use_def(b);
-        blk_use[i] = u;
+        blk_use[i] = u | (b.regs_read & 0x1FFF_FFFF & !d);
         blk_def[i] = d;
         reg_ever_written |= w;
     }
 
-    // Step 2: Backward iterative liveness over blocks (capped for safety).
     let mut live_in = vec![0u32; n];
     let mut live_out = vec![0u32; n];
     for _iter in 0..64 {
@@ -62,83 +77,53 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         }
     }
 
-    // Determine incoming parameter count from x0..x7 live at entry (block 0),
-    // and check if x0 is ever produced as a return value.
+    // Compute live registers at entry block and return status
     let entry_live: u8 = (live_in[0] & 0xFF) as u8;
-    let mut param_count = if entry_live == 0 {
-        0
-    } else {
-        (8 - entry_live.leading_zeros() as usize).min(8)
-    };
     let returns_value = (reg_ever_written & 1) != 0;
 
-    // Step 3: Allocate consistent variable IDs (v1..) for registers that cross block boundaries.
+    // Cross-block variables get reserved persistent IDs across blocks.
     let mut cross_block_mask = 0u32;
     for b in 0..n {
-        cross_block_mask |= live_in[b] | live_out[b];
+        if b > 0 {
+            cross_block_mask |= live_in[b];
+        }
+        cross_block_mask |= live_out[b];
     }
-    // Keep x0..x7 as arguments at entry unless overwritten and passed across blocks
-    let mut reg_to_var: [Option<u32>; 32] = [None; 32];
-    let mut next_var_id: u32 = 1;
+    cross_block_mask &= 0x1FFF_FFFF;
 
-    // Step 4: Propagate expressions within each block, inline single-use expressions cleanly.
+    let mut cross_var_id: [Option<u32>; 32] = [None; 32];
+    let mut next_ver_id: u32 = 1;
+    let mut cross_vars = HashSet::new();
+    for r in 0..31u8 {
+        if (cross_block_mask & (1u32 << r)) != 0 {
+            let id = next_ver_id;
+            next_ver_id += 1;
+            cross_var_id[r as usize] = Some(id);
+            cross_vars.insert(id);
+        }
+    }
+
+    let mut var_types: HashMap<u32, ValType> = HashMap::new();
+    for &id in &cross_vars {
+        var_types.insert(id, ValType::I64);
+    }
+
+    // 2. Per-block versioning, folding, idiom recovery, single-use inlining, and DSE.
     for b in 0..n {
-        let out_live = live_out[b];
-        propagate_block(
+        process_block_ssa(
             &mut blocks[b],
             b == 0,
             entry_live,
-            out_live,
-            cross_block_mask,
-            &mut reg_to_var,
-            &mut next_var_id,
-            &mut param_count,
+            live_in[b],
+            live_out[b],
+            &cross_var_id,
+            &cross_vars,
+            &mut next_ver_id,
+            &mut var_types,
         );
     }
 
-    // Infer extra parameter usage if StructAccess or Dataflow added Expr::Arg directly.
-    let mut used_arg_mask: u8 = 0;
-    for blk in blocks.iter() {
-        for st in &blk.stmts {
-            match st {
-                Stmt::Assign { dst, src, .. } => {
-                    if let LVal::Field { base, .. } = dst {
-                        base.collect_arg_indices(&mut used_arg_mask);
-                    } else if let LVal::Mem { addr, .. } = dst {
-                        addr.collect_arg_indices(&mut used_arg_mask);
-                    }
-                    src.collect_arg_indices(&mut used_arg_mask);
-                }
-                Stmt::Call { args, .. } => {
-                    for a in args {
-                        a.collect_arg_indices(&mut used_arg_mask);
-                    }
-                }
-                Stmt::Return { value: Some(v), .. } => v.collect_arg_indices(&mut used_arg_mask),
-                _ => {}
-            }
-        }
-        match &blk.term {
-            BlockTerm::CondBranch { cond, .. } => cond.collect_arg_indices(&mut used_arg_mask),
-            BlockTerm::Switch { index, .. } => index.collect_arg_indices(&mut used_arg_mask),
-            BlockTerm::Return { value: Some(v), .. } => v.collect_arg_indices(&mut used_arg_mask),
-            BlockTerm::TailCall { args, .. } => {
-                for a in args {
-                    a.collect_arg_indices(&mut used_arg_mask);
-                }
-            }
-            BlockTerm::IndirectJump { target, .. } => target.collect_arg_indices(&mut used_arg_mask),
-            _ => {}
-        }
-    }
-    if used_arg_mask != 0 {
-        let extra = 8 - used_arg_mask.leading_zeros() as usize;
-        if extra > param_count {
-            param_count = extra.min(8);
-        }
-    }
-
-    // If return register x0 is never written cleanly anywhere, turn `return x0` into void `return;`
+    // Strip `return x0` if x0 was never written anywhere in the function
     if !returns_value {
         for blk in blocks.iter_mut() {
             if let BlockTerm::Return { value, .. } = &mut blk.term {
@@ -147,10 +132,16 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
         }
     }
 
+    // 3. Compact renumbering of emitted Var IDs (v1, v2, ...) & param type inference
+    let (compact_var_types, single_def_vars) = compact_var_ids(blocks, &var_types);
+    let (param_count, param_kinds) = infer_params(blocks, entry_live, &compact_var_types);
+
     PropResult {
         param_count,
+        param_kinds,
         returns_value,
-        total_vars: next_var_id.saturating_sub(1),
+        var_types: compact_var_types,
+        single_def_vars,
     }
 }
 
@@ -160,11 +151,9 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32, u32) {
     let mut written_any = 0u32;
 
     let note_read_expr = |e: &Expr, def: u32, u: &mut u32| {
-        for r in 0..31u8 {
-            if e.count_reg_uses(r) > 0 && (def & (1u32 << r)) == 0 {
-                *u |= 1u32 << r;
-            }
-        }
+        let mut rmask = 0u32;
+        e.collect_regs_mask(&mut rmask);
+        *u |= rmask & !def;
     };
 
     for st in &blk.stmts {
@@ -172,9 +161,9 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32, u32) {
             Stmt::Assign { dst, src, .. } => {
                 note_read_expr(src, def_mask, &mut use_mask);
                 match dst {
-                    LVal::Reg(r) if *r < 31 => {
-                        def_mask |= 1u32 << *r;
-                        written_any |= 1u32 << *r;
+                    LVal::Reg { reg, .. } if *reg < 31 => {
+                        def_mask |= 1u32 << *reg;
+                        written_any |= 1u32 << *reg;
                     }
                     LVal::Field { base, .. } => note_read_expr(base, def_mask, &mut use_mask),
                     LVal::Mem { addr, .. } => note_read_expr(addr, def_mask, &mut use_mask),
@@ -191,11 +180,10 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32, u32) {
                         written_any |= 1u32 << *rr;
                     }
                 }
-                // Caller-saved scratch registers clobbered across calls
                 def_mask |= 0x0007_FFFF;
             }
             Stmt::Return { value: Some(v), .. } => {
-                if (written_any & 1) != 0 || matches!(v, Expr::Reg(r) if *r != 0) {
+                if (written_any & 1) != 0 || !matches!(v, Expr::Reg { reg: 0, .. }) {
                     note_read_expr(v, def_mask, &mut use_mask);
                 }
             }
@@ -224,399 +212,108 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32, u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn propagate_block(
+fn process_block_ssa(
     blk: &mut LiftedBlock,
-    is_entry_block: bool,
+    is_entry: bool,
     entry_live: u8,
+    live_in: u32,
     live_out: u32,
-    cross_block_mask: u32,
-    reg_to_var: &mut [Option<u32>; 32],
-    next_var_id: &mut u32,
-    _param_count: &mut usize,
+    cross_var_id: &[Option<u32>; 32],
+    cross_vars: &HashSet<u32>,
+    next_ver_id: &mut u32,
+    var_types: &mut HashMap<u32, ValType>,
 ) {
-    let stmt_count = blk.stmts.len();
-    let mut env: [Option<(usize, Expr)>; 31] = std::array::from_fn(|_| None);
-    let mut killed: Vec<bool> = vec![false; stmt_count];
-    let mut def_raw_uses: Vec<usize> = vec![0; stmt_count];
-    let mut def_crosses_barrier: Vec<bool> = vec![false; stmt_count];
-    let mut temp_stmts = std::mem::take(&mut blk.stmts);
-
-    // Pre-pass: count raw local uses and detect call/store barriers per reg definition.
-    let mut active_def: [Option<(usize, bool)>; 31] = [None; 31];
-    for (idx, st) in temp_stmts.iter().enumerate() {
-        match st {
-            Stmt::Assign { dst, src, .. } => {
-                for r in 0..31u8 {
-                    let c = src.count_reg_uses(r);
-                    if c > 0 {
-                        if let Some((d, _)) = active_def[r as usize] {
-                            def_raw_uses[d] += c;
-                        }
-                    }
-                    let dc = match dst {
-                        LVal::Field { base, .. } => base.count_reg_uses(r),
-                        LVal::Mem { addr, .. } => addr.count_reg_uses(r),
-                        _ => 0,
-                    };
-                    if dc > 0 {
-                        if let Some((d, _)) = active_def[r as usize] {
-                            def_raw_uses[d] += dc;
-                        }
-                    }
-                }
-                if matches!(dst, LVal::Field { .. } | LVal::Mem { .. }) {
-                    for slot in active_def.iter().flatten() {
-                        if slot.1 {
-                            def_crosses_barrier[slot.0] = true;
-                        }
-                    }
-                }
-                if let LVal::Reg(r) = dst {
-                    if *r < 31 {
-                        active_def[*r as usize] = Some((idx, src.has_memory_or_call()));
-                    }
-                }
-            }
-            Stmt::Call { ret_reg, args, .. } => {
-                for a in args {
-                    for r in 0..31u8 {
-                        let c = a.count_reg_uses(r);
-                        if c > 0 {
-                            if let Some((d, _)) = active_def[r as usize] {
-                                def_raw_uses[d] += c;
-                            }
-                        }
-                    }
-                }
-                for (r_idx, slot) in active_def.iter_mut().enumerate() {
-                    if let Some((d, has_mem)) = *slot {
-                        if has_mem || r_idx <= 18 {
-                            def_crosses_barrier[d] = true;
-                        }
-                    }
-                    if r_idx <= 18 {
-                        *slot = None;
-                    }
-                }
-                if let Some(rr) = ret_reg {
-                    if *rr < 31 {
-                        active_def[*rr as usize] = None;
-                    }
-                }
-            }
-            Stmt::Return { value: Some(v), .. } => {
-                for r in 0..31u8 {
-                    let c = v.count_reg_uses(r);
-                    if c > 0 {
-                        if let Some((d, _)) = active_def[r as usize] {
-                            def_raw_uses[d] += c;
-                        }
-                    }
-                }
-            }
-            Stmt::Return { value: None, .. } | Stmt::Asm { .. } => {}
-        }
-    }
-    let count_term_uses = |e: &Expr, act: &[Option<(usize, bool)>; 31], uses: &mut [usize]| {
-        for r in 0..31u8 {
-            let c = e.count_reg_uses(r);
-            if c > 0 {
-                if let Some((d, _)) = act[r as usize] {
-                    uses[d] += c;
-                }
-            }
-        }
-    };
-    match &blk.term {
-        BlockTerm::CondBranch { cond, .. } => count_term_uses(cond, &active_def, &mut def_raw_uses),
-        BlockTerm::Switch { index, .. } => count_term_uses(index, &active_def, &mut def_raw_uses),
-        BlockTerm::Return { value: Some(v), .. } => count_term_uses(v, &active_def, &mut def_raw_uses),
-        BlockTerm::TailCall { args, .. } => {
-            for a in args {
-                count_term_uses(a, &active_def, &mut def_raw_uses);
-            }
-        }
-        BlockTerm::IndirectJump { target, .. } => count_term_uses(target, &active_def, &mut def_raw_uses),
-        _ => {}
+    // Phase 1: Lower Reg reads/writes to strict per-definition versioned SSA IDs.
+    #[derive(Clone)]
+    enum RegSlot {
+        Uninit,
+        Arg(u8),
+        Var(u32),
     }
 
-    // Seed entry block parameters x0..x7 -> Arg(r) so expressions use `a1..a8`.
-    let mut written_mask = 0u32;
-
-    let rewrite_expr = |e: Expr, env: &[Option<(usize, Expr)>; 31], is_entry: bool, wmask: u32| -> Expr {
-        let mut cur = e;
-        for r in 0..31u8 {
-            if cur.count_reg_uses(r) == 0 {
-                continue;
+    let mut cur_slot: [RegSlot; 31] = std::array::from_fn(|r| {
+        if is_entry && r < 8 && ((entry_live >> r) & 1) != 0 {
+            RegSlot::Arg(r as u8)
+        } else if (live_in & (1u32 << r)) != 0 {
+            if let Some(vid) = cross_var_id[r] {
+                RegSlot::Var(vid)
+            } else {
+                RegSlot::Uninit
             }
-            if let Some((_, repl)) = &env[r as usize] {
-                cur = cur.subst_reg(r, repl);
-            } else if is_entry && r < 8 && (wmask & (1u32 << r)) == 0 && ((entry_live >> r) & 1) != 0 {
-                cur = cur.subst_reg(r, &Expr::Arg(r));
-            }
-        }
-        cur
-    };
-
-    // Pass A: Forward scan to inline eligible single-use definitions into subsequent expressions.
-    let mut inlined_def = vec![false; stmt_count];
-    for (idx, st) in temp_stmts.iter_mut().enumerate() {
-        match st {
-            Stmt::Assign { dst, src, .. } => {
-                *src = rewrite_expr(src.clone(), &env, is_entry_block, written_mask);
-                if let LVal::Field { base, .. } = dst {
-                    *base = rewrite_expr(base.clone(), &env, is_entry_block, written_mask);
-                } else if let LVal::Mem { addr, .. } = dst {
-                    *addr = rewrite_expr(addr.clone(), &env, is_entry_block, written_mask);
-                }
-
-                // Store barriers invalidate any active env expression that reads memory.
-                if matches!(dst, LVal::Field { .. } | LVal::Mem { .. }) {
-                    for slot in env.iter_mut() {
-                        if let Some((_, e)) = slot {
-                            if e.has_memory_or_call() {
-                                *slot = None;
-                            }
-                        }
-                    }
-                }
-
-                if let LVal::Reg(r) = dst {
-                    let ru = *r as usize;
-                    if ru < 31 {
-                        written_mask |= 1u32 << ru;
-                        let live_after = (live_out & (1u32 << ru)) != 0;
-                        let allow_inline = src.is_trivial_atom()
-                            || (!live_after && !def_crosses_barrier[idx] && def_raw_uses[idx] <= 1 && src.depth() <= 6);
-                        if allow_inline {
-                            env[ru] = Some((idx, src.clone()));
-                            inlined_def[idx] = !live_after;
-                        } else {
-                            env[ru] = None;
-                        }
-                    }
-                }
-            }
-            Stmt::Call { ret_reg, args, .. } => {
-                for a in args.iter_mut() {
-                    *a = rewrite_expr(a.clone(), &env, is_entry_block, written_mask);
-                }
-                for (r_idx, slot) in env.iter_mut().enumerate() {
-                    if let Some((_, e)) = slot {
-                        if e.has_memory_or_call() || r_idx <= 18 {
-                            *slot = None;
-                        }
-                    }
-                }
-                if let Some(rr) = ret_reg {
-                    if *rr < 31 {
-                        written_mask |= 1u32 << *rr;
-                    }
-                }
-            }
-            Stmt::Return { value: Some(v), .. } => {
-                *v = rewrite_expr(v.clone(), &env, is_entry_block, written_mask);
-            }
-            Stmt::Return { value: None, .. } | Stmt::Asm { .. } => {}
-        }
-    }
-
-    // Rewrite terminator expressions too
-    match &mut blk.term {
-        BlockTerm::CondBranch { cond, .. } => {
-            *cond = rewrite_expr(cond.clone(), &env, is_entry_block, written_mask);
-        }
-        BlockTerm::Switch { index, .. } => {
-            *index = rewrite_expr(index.clone(), &env, is_entry_block, written_mask);
-        }
-        BlockTerm::Return { value: Some(v), .. } => {
-            *v = rewrite_expr(v.clone(), &env, is_entry_block, written_mask);
-        }
-        BlockTerm::TailCall { args, .. } => {
-            for a in args.iter_mut() {
-                *a = rewrite_expr(a.clone(), &env, is_entry_block, written_mask);
-            }
-        }
-        BlockTerm::IndirectJump { target, .. } => {
-            *target = rewrite_expr(target.clone(), &env, is_entry_block, written_mask);
-        }
-        _ => {}
-    }
-
-    // Pass B: Convert remaining register names in statements & terminator to stable `vN` vars
-    // and kill purely inlined local assignments when `src` was already propagated and not live-out.
-    // Wait: in Pass A above, we stored `(idx, src)` in `env[r]` BEFORE killing `temp_stmts[idx]`,
-    // and we ALREADY substituted `src` into subsequent `Expr`s via `rewrite_expr`!
-    // Wait — let's check if any remaining `Expr::Reg(r)` exists anywhere in `temp_stmts` or `blk.term`!
-    // Only regs that were NOT substituted in `env` remain as `Expr::Reg(r)`.
-    // So any `Stmt::Assign { dst: LVal::Reg(r), .. }` whose reg IS NOT in `live_out`, did NOT cross a barrier
-    // before redefinition, and WAS placed in `env` (so every consumer in this block received its substituted copy!)
-    // can be eliminated cleanly UNLESS `src` itself was skipped from `env`!
-    // Wait: let's double check: if `r` was overwritten later in the same block BEFORE being used twice, OR used once and never read again:
-    // Because Pass A replaced EVERY use of `r` while `env[r]` was active with `src`, wait — what if `src` is large and read twice (`use_counts[idx] >= 2`)? Then we'd have duplicated `src` twice unless we allocate a var!
-    // Good catch! Let's fix that cleanly right here: only inline into subsequent statements when the def IS only used <= 1 time! Even simpler & cleaner: in Pass A we only inlined simple expressions; let's check `live_out` AND map remaining `Reg(r)` -> consistent `vN` vars!
-    // Better yet: track `env` replacements cleanly by marking `inlined_var`: if a statement's LHS register is live-out or used across calls/blocks (`(cross_block_mask & (1 << r)) != 0` or `(live_out & (1 << r)) != 0`), it gets a stable `vK` from `reg_to_var[r]`, and any still-present `Expr::Reg(r)` maps to that `vK`!
-    let mut assign_var = |r: u8| -> u32 {
-        if (r as usize) < 32 {
-            if let Some(v) = reg_to_var[r as usize] {
-                return v;
-            }
-            let id = *next_var_id;
-            *next_var_id += 1;
-            reg_to_var[r as usize] = Some(id);
-            id
         } else {
-            0
+            RegSlot::Uninit
         }
-    };
+    });
 
-    // Determine which Env defs actually got substituted into live expressions vs dead-eliminated
-    let mut still_referenced_var_mask = 0u32;
-    let collect_regs_in_stmt = |s: &Stmt, mask: &mut u32| match s {
-        Stmt::Assign { dst, src, .. } => {
-            for r in 0..31u8 {
-                if src.count_reg_uses(r) > 0 {
-                    *mask |= 1u32 << r;
-                }
-            }
-            if let LVal::Field { base, .. } = dst {
-                for r in 0..31u8 {
-                    if base.count_reg_uses(r) > 0 {
-                        *mask |= 1u32 << r;
-                    }
-                }
-            } else if let LVal::Mem { addr, .. } = dst {
-                for r in 0..31u8 {
-                    if addr.count_reg_uses(r) > 0 {
-                        *mask |= 1u32 << r;
-                    }
-                }
-            }
+    let read_slot_expr = |r: u8, bits: u8, slots: &[RegSlot; 31]| -> Expr {
+        if (r as usize) >= 31 {
+            return Expr::Reg { reg: r, bits };
         }
-        Stmt::Call { args, .. } => {
-            for a in args {
-                for r in 0..31u8 {
-                    if a.count_reg_uses(r) > 0 {
-                        *mask |= 1u32 << r;
-                    }
-                }
-            }
-        }
-        Stmt::Return { value: Some(v), .. } => {
-            for r in 0..31u8 {
-                if v.count_reg_uses(r) > 0 {
-                    *mask |= 1u32 << r;
-                }
-            }
-        }
-        _ => {}
-    };
-
-    for st in &temp_stmts {
-        collect_regs_in_stmt(st, &mut still_referenced_var_mask);
-    }
-    match &blk.term {
-        BlockTerm::CondBranch { cond, .. } => {
-            for r in 0..31u8 {
-                if cond.count_reg_uses(r) > 0 {
-                    still_referenced_var_mask |= 1u32 << r;
-                }
-            }
-        }
-        BlockTerm::Switch { index, .. } => {
-            for r in 0..31u8 {
-                if index.count_reg_uses(r) > 0 {
-                    still_referenced_var_mask |= 1u32 << r;
-                }
-            }
-        }
-        BlockTerm::Return { value: Some(v), .. } => {
-            for r in 0..31u8 {
-                if v.count_reg_uses(r) > 0 {
-                    still_referenced_var_mask |= 1u32 << r;
-                }
-            }
-        }
-        BlockTerm::TailCall { args, .. } => {
-            for a in args {
-                for r in 0..31u8 {
-                    if a.count_reg_uses(r) > 0 {
-                        still_referenced_var_mask |= 1u32 << r;
-                    }
-                }
-            }
-        }
-        BlockTerm::IndirectJump { target, .. } => {
-            for r in 0..31u8 {
-                if target.count_reg_uses(r) > 0 {
-                    still_referenced_var_mask |= 1u32 << r;
-                }
-            }
-        }
-        _ => {}
-    }
-
-    // Kill local definitions whose values were cleanly inlined and are no longer referenced or live-out.
-    for (idx, st) in temp_stmts.iter().enumerate() {
-        if let Stmt::Assign { dst: LVal::Reg(r), .. } = st {
-            let ru = *r as usize;
-            if ru < 31 {
-                let bit = 1u32 << ru;
-                let live_after_block = (live_out & bit) != 0;
-                let ref_remaining = (still_referenced_var_mask & bit) != 0;
-                if inlined_def[idx] && !live_after_block && !ref_remaining {
-                    killed[idx] = true;
-                }
-            }
-        }
-    }
-
-    let replace_regs_with_vars = |mut e: Expr, assign_v: &mut dyn FnMut(u8) -> u32| -> Expr {
-        for r in 0..31u8 {
-            if e.count_reg_uses(r) > 0 {
-                if is_entry_block && r < 8 && (cross_block_mask & (1u32 << r)) == 0 && (written_mask & (1u32 << r)) == 0 {
-                    e = e.subst_reg(r, &Expr::Arg(r));
+        match &slots[r as usize] {
+            RegSlot::Arg(idx) => Expr::Arg { index: *idx, bits },
+            RegSlot::Var(vid) => Expr::Var { id: *vid, bits },
+            RegSlot::Uninit => {
+                if is_entry && r < 8 {
+                    Expr::Arg { index: r, bits }
                 } else {
-                    let vid = assign_v(r);
-                    e = e.subst_reg(r, &Expr::Var(vid));
+                    Expr::Reg { reg: r, bits }
                 }
             }
         }
-        e
     };
 
-    let mut final_stmts = Vec::with_capacity(stmt_count);
-    for (idx, st) in temp_stmts.into_iter().enumerate() {
-        if killed[idx] {
-            continue;
-        }
+    let mut ver_stmts: Vec<Stmt> = Vec::with_capacity(blk.stmts.len() + 2);
+    for st in std::mem::take(&mut blk.stmts) {
         match st {
-            Stmt::Assign { va, dst, src } => {
-                let new_src = replace_regs_with_vars(src, &mut assign_var);
-                let new_dst = match dst {
-                    LVal::Reg(r) if r < 31 => LVal::Var(assign_var(r)),
-                    LVal::Field { base, off, width } => LVal::Field {
-                        base: replace_regs_with_vars(base, &mut assign_var),
-                        off,
-                        width,
-                    },
-                    LVal::Mem { addr, width } => LVal::Mem {
-                        addr: replace_regs_with_vars(addr, &mut assign_var),
-                        width,
-                    },
-                    other => other,
-                };
-                // Skip self-assignment vN = vN
-                if let (LVal::Var(d), Expr::Var(s)) = (&new_dst, &new_src) {
-                    if d == s {
-                        continue;
+            Stmt::Assign { va, dst, src, ty } => {
+                let new_src = src.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
+                match dst {
+                    LVal::Reg { reg, .. } if reg < 31 => {
+                        let new_id = *next_ver_id;
+                        *next_ver_id += 1;
+                        var_types.insert(new_id, ty);
+                        cur_slot[reg as usize] = RegSlot::Var(new_id);
+                        ver_stmts.push(Stmt::Assign {
+                            va,
+                            dst: LVal::Var { id: new_id, ty },
+                            src: new_src,
+                            ty,
+                        });
                     }
+                    LVal::Field { base, off, width } => {
+                        let new_base =
+                            base.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
+                        ver_stmts.push(Stmt::Assign {
+                            va,
+                            dst: LVal::Field {
+                                base: new_base,
+                                off,
+                                width,
+                            },
+                            src: new_src,
+                            ty,
+                        });
+                    }
+                    LVal::Mem { addr, width } => {
+                        let new_addr =
+                            addr.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
+                        ver_stmts.push(Stmt::Assign {
+                            va,
+                            dst: LVal::Mem {
+                                addr: new_addr,
+                                width,
+                            },
+                            src: new_src,
+                            ty,
+                        });
+                    }
+                    other => ver_stmts.push(Stmt::Assign {
+                        va,
+                        dst: other,
+                        src: new_src,
+                        ty,
+                    }),
                 }
-                final_stmts.push(Stmt::Assign {
-                    va,
-                    dst: new_dst,
-                    src: new_src,
-                });
             }
             Stmt::Call {
                 va,
@@ -629,19 +326,27 @@ fn propagate_block(
             } => {
                 let new_args = args
                     .into_iter()
-                    .map(|a| replace_regs_with_vars(a, &mut assign_var))
+                    .map(|a| a.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot)))
                     .collect();
-                let new_ret_var = ret_reg.and_then(|r| {
-                    if (still_referenced_var_mask & (1u32 << r)) != 0 || (live_out & (1u32 << r)) != 0 {
-                        Some(assign_var(r))
+                // Caller-saved scratch invalidated across calls
+                for slot in &mut cur_slot[..=18] {
+                    *slot = RegSlot::Uninit;
+                }
+                let new_ret = ret_reg.and_then(|r| {
+                    if r < 31 {
+                        let new_id = *next_ver_id;
+                        *next_ver_id += 1;
+                        var_types.insert(new_id, ValType::I64);
+                        cur_slot[r as usize] = RegSlot::Var(new_id);
+                        Some((new_id, ValType::I64))
                     } else {
                         None
                     }
                 });
-                final_stmts.push(Stmt::Call {
+                ver_stmts.push(Stmt::Call {
                     va,
                     ret_reg,
-                    ret_var: new_ret_var,
+                    ret_var: new_ret,
                     target_va,
                     target,
                     args: new_args,
@@ -649,36 +354,829 @@ fn propagate_block(
                 });
             }
             Stmt::Return { va, value } => {
-                final_stmts.push(Stmt::Return {
-                    va,
-                    value: value.map(|v| replace_regs_with_vars(v, &mut assign_var)),
+                let new_val = value.map(|v| {
+                    v.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot))
                 });
+                ver_stmts.push(Stmt::Return { va, value: new_val });
             }
-            Stmt::Asm { va, text } => final_stmts.push(Stmt::Asm { va, text }),
+            Stmt::Asm { va, text } => ver_stmts.push(Stmt::Asm { va, text }),
         }
     }
-    blk.stmts = final_stmts;
 
     match &mut blk.term {
         BlockTerm::CondBranch { cond, .. } => {
-            *cond = replace_regs_with_vars(cond.clone(), &mut assign_var);
+            *cond = cond
+                .clone()
+                .rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
         }
         BlockTerm::Switch { index, .. } => {
-            *index = replace_regs_with_vars(index.clone(), &mut assign_var);
+            *index = index
+                .clone()
+                .rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
         }
         BlockTerm::Return { value: Some(v), .. } => {
-            *v = replace_regs_with_vars(v.clone(), &mut assign_var);
+            *v = v
+                .clone()
+                .rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
         }
         BlockTerm::TailCall { args, .. } => {
-            let mut updated = Vec::with_capacity(args.len());
+            let mut next = Vec::with_capacity(args.len());
             for a in args.drain(..) {
-                updated.push(replace_regs_with_vars(a, &mut assign_var));
+                next.push(a.rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot)));
             }
-            *args = updated;
+            *args = next;
         }
         BlockTerm::IndirectJump { target, .. } => {
-            *target = replace_regs_with_vars(target.clone(), &mut assign_var);
+            *target = target
+                .clone()
+                .rewrite_regs(&mut |r, bits| read_slot_expr(r, bits, &cur_slot));
         }
         _ => {}
     }
+
+    // Bridge final live-out register versions into `cross_var_id[r]` cleanly
+    for (r, vid_opt) in cross_var_id.iter().enumerate() {
+        if (live_out & (1u32 << r)) == 0 {
+            continue;
+        }
+        let Some(c_id) = *vid_opt else {
+            continue;
+        };
+        if let RegSlot::Var(last_id) = cur_slot[r] {
+            if last_id != c_id {
+                // Rename `last_id` directly to `c_id` if only defined at end, else insert move
+                ver_stmts.push(Stmt::Assign {
+                    va: blk.end_va,
+                    dst: LVal::Var { id: c_id, ty: ValType::I64 },
+                    src: Expr::Var { id: last_id, bits: 64 },
+                    ty: ValType::I64,
+                });
+            }
+        }
+    }
+
+    // Phase 2: Iterative passes of Constant Folding + Div/Mod Idioms + Safe Single-Use Inlining + DSE
+    for _pass in 0..6 {
+        // 2a. Build immutable definition lookup for this pass (local SSA vars only)
+        let defs: HashMap<u32, (usize, Expr, ValType)> = ver_stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, st)| match st {
+                Stmt::Assign {
+                    dst: LVal::Var { id, ty },
+                    src,
+                    ..
+                } => Some((*id, (idx, src.clone(), *ty))),
+                _ => None,
+            })
+            .collect();
+
+        // 2b. Constant folding + movz/movk + smull/umull division & modulo idiom recovery
+        for st in ver_stmts.iter_mut() {
+            match st {
+                Stmt::Assign { dst, src, .. } => {
+                    *src = simplify_and_recover_idioms(src.clone(), &defs);
+                    if let LVal::Field { base, .. } = dst {
+                        *base = simplify_and_recover_idioms(base.clone(), &defs);
+                    } else if let LVal::Mem { addr, .. } = dst {
+                        *addr = simplify_and_recover_idioms(addr.clone(), &defs);
+                    }
+                }
+                Stmt::Call { args, .. } => {
+                    for a in args.iter_mut() {
+                        *a = simplify_and_recover_idioms(a.clone(), &defs);
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    *v = simplify_and_recover_idioms(v.clone(), &defs);
+                }
+                _ => {}
+            }
+        }
+        match &mut blk.term {
+            BlockTerm::CondBranch { cond, .. } => {
+                *cond = simplify_and_recover_idioms(cond.clone(), &defs);
+            }
+            BlockTerm::Switch { index, .. } => {
+                *index = simplify_and_recover_idioms(index.clone(), &defs);
+            }
+            BlockTerm::Return { value: Some(v), .. } => {
+                *v = simplify_and_recover_idioms(v.clone(), &defs);
+            }
+            _ => {}
+        }
+
+        // 2c. Exact use count & memory-barrier analysis on current `ver_stmts` + `blk.term`
+        let mut use_locs: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (idx, st) in ver_stmts.iter().enumerate() {
+            let mut vars = Vec::new();
+            match st {
+                Stmt::Assign { dst, src, .. } => {
+                    src.collect_vars(&mut vars);
+                    if let LVal::Field { base, .. } = dst {
+                        base.collect_vars(&mut vars);
+                    } else if let LVal::Mem { addr, .. } = dst {
+                        addr.collect_vars(&mut vars);
+                    }
+                }
+                Stmt::Call { args, .. } => {
+                    for a in args {
+                        a.collect_vars(&mut vars);
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => v.collect_vars(&mut vars),
+                _ => {}
+            }
+            for vid in vars {
+                use_locs.entry(vid).or_default().push(idx);
+            }
+        }
+        let term_idx = ver_stmts.len();
+        let mut term_vars = Vec::new();
+        match &blk.term {
+            BlockTerm::CondBranch { cond, .. } => cond.collect_vars(&mut term_vars),
+            BlockTerm::Switch { index, .. } => index.collect_vars(&mut term_vars),
+            BlockTerm::Return { value: Some(v), .. } => v.collect_vars(&mut term_vars),
+            BlockTerm::TailCall { args, .. } => {
+                for a in args {
+                    a.collect_vars(&mut term_vars);
+                }
+            }
+            BlockTerm::IndirectJump { target, .. } => target.collect_vars(&mut term_vars),
+            _ => {}
+        }
+        for vid in term_vars {
+            use_locs.entry(vid).or_default().push(term_idx);
+        }
+
+        // Prefix count of call/store barriers for O(1) barrier-in-between checks
+        let mut barrier_prefix = Vec::with_capacity(ver_stmts.len() + 1);
+        let mut acc = 0usize;
+        barrier_prefix.push(0);
+        for st in &ver_stmts {
+            if matches!(
+                st,
+                Stmt::Call { .. }
+                    | Stmt::Assign {
+                        dst: LVal::Field { .. } | LVal::Mem { .. },
+                        ..
+                    }
+            ) {
+                acc += 1;
+            }
+            barrier_prefix.push(acc);
+        }
+
+        // Decide which non-cross-block definitions are safe to inline (and thus delete!).
+        // Rule:
+        // - If pure constant (`Imm`, `SImm`, `StrLit`, `Sym`): inline everywhere and delete def
+        // - Else: inline ONLY if used EXACTLY once (`uses.len() == 1`), depth <= 6,
+        //         AND no call/store barrier between `def_idx` and `use_idx` when `src.has_memory_or_call()`.
+        let mut inline_map: HashMap<u32, Expr> = HashMap::new();
+        let mut kill_stmt: Vec<bool> = vec![false; ver_stmts.len()];
+
+        for (def_idx, st) in ver_stmts.iter().enumerate() {
+            let Stmt::Assign {
+                dst: LVal::Var { id, .. },
+                src,
+                ..
+            } = st
+            else {
+                continue;
+            };
+            if cross_vars.contains(id) {
+                continue;
+            }
+            let uses = use_locs.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            if uses.is_empty() {
+                // Dead Store Elimination (DSE): never read in block or live-out
+                kill_stmt[def_idx] = true;
+                continue;
+            }
+            // Resolve any earlier inlined definitions already chosen in this forward pass
+            let resolved_src = if inline_map.is_empty() {
+                src.clone()
+            } else {
+                src.clone().map_vars(&mut |vid, bits| {
+                    inline_map
+                        .get(&vid)
+                        .cloned()
+                        .unwrap_or(Expr::Var { id: vid, bits })
+                })
+            };
+            let is_const = matches!(
+                resolved_src,
+                Expr::Imm(_) | Expr::SImm(_) | Expr::StrLit(_) | Expr::Sym { .. }
+            );
+            let is_ptr_offset = is_simple_ptr_offset(&resolved_src);
+            if is_const {
+                inline_map.insert(*id, resolved_src);
+                kill_stmt[def_idx] = true;
+            } else if uses.len() == 1 && uses[0] > def_idx && resolved_src.depth() <= 7 {
+                let use_idx = uses[0];
+                let crossed = if resolved_src.has_memory_or_call() {
+                    let b_after_def = barrier_prefix[def_idx + 1];
+                    let b_at_use = barrier_prefix[use_idx.min(ver_stmts.len())];
+                    b_at_use > b_after_def
+                } else {
+                    false
+                };
+                if !crossed {
+                    inline_map.insert(*id, resolved_src);
+                    kill_stmt[def_idx] = true;
+                }
+            } else if is_ptr_offset && resolved_src.depth() <= 4 && !resolved_src.has_memory_or_call() {
+                inline_map.insert(*id, resolved_src);
+                kill_stmt[def_idx] = true;
+            }
+        }
+
+        if inline_map.is_empty() && !kill_stmt.iter().any(|&k| k) {
+            break;
+        }
+
+        // Apply exact substitutions into non-killed statements + terminator
+        let mut next_stmts = Vec::with_capacity(ver_stmts.len());
+        let subst = |e: Expr| -> Expr {
+            e.map_vars(&mut |vid, bits| {
+                if let Some(repl) = inline_map.get(&vid) {
+                    repl.clone()
+                } else {
+                    Expr::Var { id: vid, bits }
+                }
+            })
+        };
+
+        for (idx, st) in ver_stmts.into_iter().enumerate() {
+            if kill_stmt[idx] {
+                continue;
+            }
+            match st {
+                Stmt::Assign { va, dst, src, ty } => {
+                    let new_src = subst(src);
+                    let new_dst = match dst {
+                        LVal::Field { base, off, width } => LVal::Field {
+                            base: subst(base),
+                            off,
+                            width,
+                        },
+                        LVal::Mem { addr, width } => LVal::Mem {
+                            addr: subst(addr),
+                            width,
+                        },
+                        other => other,
+                    };
+                    next_stmts.push(Stmt::Assign {
+                        va,
+                        dst: new_dst,
+                        src: new_src,
+                        ty,
+                    });
+                }
+                Stmt::Call {
+                    va,
+                    ret_reg,
+                    ret_var,
+                    target_va,
+                    target,
+                    args,
+                    is_tail,
+                } => {
+                    next_stmts.push(Stmt::Call {
+                        va,
+                        ret_reg,
+                        ret_var,
+                        target_va,
+                        target,
+                        args: args.into_iter().map(&subst).collect(),
+                        is_tail,
+                    });
+                }
+                Stmt::Return { va, value } => {
+                    next_stmts.push(Stmt::Return {
+                        va,
+                        value: value.map(&subst),
+                    });
+                }
+                Stmt::Asm { va, text } => next_stmts.push(Stmt::Asm { va, text }),
+            }
+        }
+        ver_stmts = next_stmts;
+
+        match &mut blk.term {
+            BlockTerm::CondBranch { cond, .. } => *cond = subst(cond.clone()),
+            BlockTerm::Switch { index, .. } => *index = subst(index.clone()),
+            BlockTerm::Return { value: Some(v), .. } => *v = subst(v.clone()),
+            BlockTerm::TailCall { args, .. } => {
+                let mut upd = Vec::with_capacity(args.len());
+                for a in args.drain(..) {
+                    upd.push(subst(a));
+                }
+                *args = upd;
+            }
+            BlockTerm::IndirectJump { target, .. } => *target = subst(target.clone()),
+            _ => {}
+        }
+    }
+
+    blk.stmts = ver_stmts;
+}
+
+fn is_simple_ptr_offset(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary(BinOp::Add | BinOp::Sub, a, b) => {
+            matches!(a.as_ref(), Expr::Arg { .. }) && matches!(b.as_ref(), Expr::Imm(_))
+        }
+        _ => false,
+    }
+}
+
+fn simplify_and_recover_idioms(
+    expr: Expr,
+    defs: &HashMap<u32, (usize, Expr, ValType)>,
+) -> Expr {
+    let folded = fold_constants(expr);
+    if let Some(div_or_mod) = try_recover_div_mod(&folded, defs) {
+        return fold_constants(div_or_mod);
+    }
+    folded
+}
+
+fn fold_constants(expr: Expr) -> Expr {
+    match expr {
+        Expr::Field { base, off, width, signed } => Expr::Field {
+            base: Box::new(fold_constants(*base)),
+            off,
+            width,
+            signed,
+        },
+        Expr::Load { addr, width, signed } => Expr::Load {
+            addr: Box::new(fold_constants(*addr)),
+            width,
+            signed,
+        },
+        Expr::Unary(op, inner) => {
+            let e = fold_constants(*inner);
+            match (op, &e) {
+                (UnaryOp::Neg, Expr::Imm(c)) => Expr::SImm(-(*c as i64)),
+                (UnaryOp::BitNot, Expr::Imm(c)) => Expr::Imm(!*c),
+                (UnaryOp::Zxt8, Expr::Imm(c)) => Expr::Imm(*c & 0xFF),
+                (UnaryOp::Zxt16, Expr::Imm(c)) => Expr::Imm(*c & 0xFFFF),
+                (UnaryOp::Zxt32, Expr::Imm(c)) => Expr::Imm(*c & 0xFFFF_FFFF),
+                (UnaryOp::Sxt32, Expr::Imm(c)) => Expr::SImm((*c as i32) as i64),
+                _ => Expr::Unary(op, Box::new(e)),
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let lhs = fold_constants(*a);
+            let rhs = fold_constants(*b);
+
+            if let (Some(lc), Some(rc)) = (as_const_u64(&lhs), as_const_u64(&rhs)) {
+                let res = match op {
+                    BinOp::Add => Some(lc.wrapping_add(rc)),
+                    BinOp::Sub => Some(lc.wrapping_sub(rc)),
+                    BinOp::Mul => Some(lc.wrapping_mul(rc)),
+                    BinOp::And => Some(lc & rc),
+                    BinOp::Or => Some(lc | rc),
+                    BinOp::Xor => Some(lc ^ rc),
+                    BinOp::Shl => Some(lc.wrapping_shl((rc & 63) as u32)),
+                    BinOp::Shr => Some(lc.wrapping_shr((rc & 63) as u32)),
+                    BinOp::AShr => Some(((lc as i64).wrapping_shr((rc & 63) as u32)) as u64),
+                    _ => None,
+                };
+                if let Some(v) = res {
+                    return Expr::Imm(v);
+                }
+            }
+
+            // Algebraic & movk mask simplifications:
+            // ((x & M1) | C) where x resolves or M1 clears zero, (x & ALL_ONES) -> x
+            match (op, &lhs, &rhs) {
+                (BinOp::And, _, Expr::Imm(m)) if *m == u64::MAX => return lhs,
+                (BinOp::Add, Expr::Binary(BinOp::Add, p, c1), Expr::Imm(c2)) => {
+                    if let Some(v1) = as_const_u64(c1) {
+                        return Expr::Binary(
+                            BinOp::Add,
+                            p.clone(),
+                            Box::new(Expr::Imm(v1.wrapping_add(*c2))),
+                        );
+                    }
+                }
+                (BinOp::Add, Expr::Var { id: i1, .. }, Expr::Var { id: i2, .. }) if i1 == i2 => {
+                    return Expr::Binary(BinOp::Mul, Box::new(lhs), Box::new(Expr::Imm(2)));
+                }
+                // Flatten (x + (x << k)) -> x * ((1<<k) + 1)
+                (BinOp::Add, x1, Expr::Binary(BinOp::Shl, x2, Expr::Imm(k)))
+                    if *k < 8 && expr_same_var(x1, x2) =>
+                {
+                    return Expr::Binary(
+                        BinOp::Mul,
+                        Box::new(lhs),
+                        Box::new(Expr::Imm(1 + (1u64 << *k))),
+                    );
+                }
+                // Flatten (x + 0) / (x - 0) / (x * 1)
+                (BinOp::Add | BinOp::Sub, _, Expr::Imm(0)) => return lhs,
+                (BinOp::Mul, _, Expr::Imm(1)) => return lhs,
+                _ => {}
+            }
+
+            Expr::Binary(op, Box::new(lhs), Box::new(rhs))
+        }
+        Expr::Ternary { cond, t, f } => Expr::Ternary {
+            cond: Box::new(fold_constants(*cond)),
+            t: Box::new(fold_constants(*t)),
+            f: Box::new(fold_constants(*f)),
+        },
+        other => other,
+    }
+}
+
+fn as_const_u64(e: &Expr) -> Option<u64> {
+    match e {
+        Expr::Imm(v) => Some(*v),
+        Expr::SImm(v) => Some(*v as u64),
+        _ => None,
+    }
+}
+
+fn resolve_through_defs<'a>(
+    expr: &'a Expr,
+    defs: &'a HashMap<u32, (usize, Expr, ValType)>,
+    depth: usize,
+) -> &'a Expr {
+    if depth >= 4 {
+        return expr;
+    }
+    if let Expr::Var { id, .. } = expr {
+        if let Some((_, rhs, _)) = defs.get(id) {
+            return resolve_through_defs(rhs, defs, depth + 1);
+        }
+    }
+    expr
+}
+
+fn expr_same_var(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Var { id: ia, .. }, Expr::Var { id: ib, .. }) => ia == ib,
+        (Expr::Arg { index: ia, .. }, Expr::Arg { index: ib, .. }) => ia == ib,
+        _ => false,
+    }
+}
+
+/// Verifies `ceil(2^s / N) == M` where `N = round(2^s / M)`. Returns `Some(N)` if exact.
+fn verify_magic_divisor(m: u64, shift: u64, signed: bool) -> Option<u64> {
+    if !(32..=63).contains(&shift) {
+        return None;
+    }
+    let m128 = if signed {
+        (m as u32) as u128
+    } else {
+        m as u128
+    };
+    if m128 == 0 {
+        return None;
+    }
+    let pow2s = 1u128 << shift;
+    let n = (pow2s + (m128 / 2)) / m128;
+    if n < 2 || n > u64::MAX as u128 {
+        return None;
+    }
+    let check_m = (pow2s + n - 1) / n;
+    if check_m == m128 {
+        Some(n as u64)
+    } else {
+        None
+    }
+}
+
+/// Checks if `expr` represents `(MulWideS/U(x, M) >> shift)` or the sign-adjusted pair.
+fn match_magic_div_expr(
+    expr: &Expr,
+    defs: &HashMap<u32, (usize, Expr, ValType)>,
+) -> Option<(Expr, u64, bool)> {
+    let e = resolve_through_defs(expr, defs, 0);
+    match e {
+        // Signed pattern: (smull(x, M) >> s) + (smull(x, M) >> 63)
+        Expr::Binary(BinOp::Add, a, b) => {
+            let ra = resolve_through_defs(a, defs, 0);
+            let rb = resolve_through_defs(b, defs, 0);
+            let try_pair = |sh_part: &Expr, sign_part: &Expr| -> Option<(Expr, u64, bool)> {
+                let Expr::Binary(BinOp::AShr | BinOp::Shr, mul_a, Expr::Imm(s)) = sh_part else {
+                    return None;
+                };
+                let Expr::Binary(BinOp::Shr | BinOp::AShr, mul_b, Expr::Imm(63)) = sign_part else {
+                    return None;
+                };
+                if !expr_same_var(mul_a, mul_b) {
+                    return None;
+                }
+                let mul_def = resolve_through_defs(mul_a, defs, 0);
+                if let Expr::Binary(BinOp::MulWideS, x_expr, rhs_m) = mul_def {
+                    let m_resolved = resolve_through_defs(rhs_m, defs, 0);
+                    let m_val = as_const_u64(m_resolved)?;
+                    let n = verify_magic_divisor(m_val, *s, true)?;
+                    return Some((x_expr.as_ref().clone(), n, true));
+                }
+                None
+            };
+            try_pair(ra, rb).or_else(|| try_pair(rb, ra))
+        }
+        // Unsigned or direct shift pattern: umull(x, M) >> s  or  smull(x, M) >> s
+        Expr::Binary(BinOp::Shr | BinOp::AShr, mul_expr, Expr::Imm(s)) => {
+            let mul_def = resolve_through_defs(mul_expr, defs, 0);
+            match mul_def {
+                Expr::Binary(BinOp::MulWideU, x_expr, rhs_m) => {
+                    let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
+                    let n = verify_magic_divisor(m_val, *s, false)?;
+                    Some((x_expr.as_ref().clone(), n, false))
+                }
+                Expr::Binary(BinOp::MulWideS, x_expr, rhs_m) => {
+                    let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
+                    let n = verify_magic_divisor(m_val, *s, true)?;
+                    Some((x_expr.as_ref().clone(), n, true))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_mul_const(
+    expr: &Expr,
+    defs: &HashMap<u32, (usize, Expr, ValType)>,
+) -> Option<(Expr, u64)> {
+    let e = resolve_through_defs(expr, defs, 0);
+    match e {
+        Expr::Binary(BinOp::Mul, q, Expr::Imm(n)) => Some((q.as_ref().clone(), *n)),
+        Expr::Binary(BinOp::Add, q1, q2) => {
+            if let Expr::Binary(BinOp::Shl, inner, Expr::Imm(k)) = q2.as_ref() {
+                if expr_same_var(q1, inner) && *k < 8 {
+                    return Some((q1.as_ref().clone(), 1 + (1u64 << *k)));
+                }
+            }
+            if expr_same_var(q1, q2) {
+                return Some((q1.as_ref().clone(), 2));
+            }
+            None
+        }
+        Expr::Binary(BinOp::Shl, q, Expr::Imm(k)) if *k < 8 => {
+            Some((q.as_ref().clone(), 1u64 << *k))
+        }
+        _ => None,
+    }
+}
+
+fn try_recover_div_mod(
+    expr: &Expr,
+    defs: &HashMap<u32, (usize, Expr, ValType)>,
+) -> Option<Expr> {
+    if let Some((x_expr, n, signed)) = match_magic_div_expr(expr, defs) {
+        let op = if signed { BinOp::SDiv } else { BinOp::UDiv };
+        return Some(Expr::Binary(op, Box::new(x_expr), Box::new(Expr::Imm(n))));
+    }
+
+    if let Expr::Binary(BinOp::Sub, lhs_x, rhs_mul) = expr {
+        if let Some((q_expr, mult_n)) = match_mul_const(rhs_mul, defs) {
+            let q_resolved = resolve_through_defs(&q_expr, defs, 0);
+            if let Some((div_x, div_n, signed)) = match_magic_div_expr(q_resolved, defs) {
+                if div_n == mult_n && expr_same_var(lhs_x, &div_x) {
+                    let mod_op = if signed { BinOp::SMod } else { BinOp::UMod };
+                    return Some(Expr::Binary(
+                        mod_op,
+                        Box::new(lhs_x.as_ref().clone()),
+                        Box::new(Expr::Imm(div_n)),
+                    ));
+                }
+            } else if let Expr::Binary(op @ (BinOp::SDiv | BinOp::UDiv), div_x, Expr::Imm(div_n)) =
+                q_resolved
+            {
+                if *div_n == mult_n && expr_same_var(lhs_x, div_x) {
+                    let mod_op = if *op == BinOp::SDiv {
+                        BinOp::SMod
+                    } else {
+                        BinOp::UMod
+                    };
+                    return Some(Expr::Binary(
+                        mod_op,
+                        Box::new(lhs_x.as_ref().clone()),
+                        Box::new(Expr::Imm(*div_n)),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compact_var_ids(
+    blocks: &mut [LiftedBlock],
+    old_types: &HashMap<u32, ValType>,
+) -> (HashMap<u32, ValType>, HashSet<u32>) {
+    let mut mapping: HashMap<u32, u32> = HashMap::new();
+    let mut new_types: HashMap<u32, ValType> = HashMap::new();
+    let mut def_counts: HashMap<u32, usize> = HashMap::new();
+    let mut next_id = 1u32;
+
+    let mut remap_id = |old: u32, ty: Option<ValType>| -> u32 {
+        let nid = *mapping.entry(old).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        let final_ty = ty.unwrap_or_else(|| old_types.get(&old).copied().unwrap_or(ValType::I64));
+        new_types.entry(nid).or_insert(final_ty);
+        nid
+    };
+
+    for blk in blocks.iter_mut() {
+        for st in blk.stmts.iter_mut() {
+            match st {
+                Stmt::Assign { dst, src, ty, .. } => {
+                    *src = src.clone().map_vars(&mut |id, bits| Expr::Var {
+                        id: remap_id(id, None),
+                        bits,
+                    });
+                    match dst {
+                        LVal::Var { id, ty: vty } => {
+                            let nid = remap_id(*id, Some(*ty));
+                            *id = nid;
+                            *vty = *ty;
+                            *def_counts.entry(nid).or_insert(0) += 1;
+                        }
+                        LVal::Field { base, .. } => {
+                            *base = base.clone().map_vars(&mut |id, bits| Expr::Var {
+                                id: remap_id(id, None),
+                                bits,
+                            });
+                        }
+                        LVal::Mem { addr, .. } => {
+                            *addr = addr.clone().map_vars(&mut |id, bits| Expr::Var {
+                                id: remap_id(id, None),
+                                bits,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Stmt::Call { ret_var, args, .. } => {
+                    for a in args.iter_mut() {
+                        *a = a.clone().map_vars(&mut |id, bits| Expr::Var {
+                            id: remap_id(id, None),
+                            bits,
+                        });
+                    }
+                    if let Some((id, vty)) = ret_var {
+                        let nid = remap_id(*id, Some(*vty));
+                        *id = nid;
+                        *def_counts.entry(nid).or_insert(0) += 1;
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    *v = v.clone().map_vars(&mut |id, bits| Expr::Var {
+                        id: remap_id(id, None),
+                        bits,
+                    });
+                }
+                _ => {}
+            }
+        }
+        match &mut blk.term {
+            BlockTerm::CondBranch { cond, .. } => {
+                *cond = cond.clone().map_vars(&mut |id, bits| Expr::Var {
+                    id: remap_id(id, None),
+                    bits,
+                });
+            }
+            BlockTerm::Switch { index, .. } => {
+                *index = index.clone().map_vars(&mut |id, bits| Expr::Var {
+                    id: remap_id(id, None),
+                    bits,
+                });
+            }
+            BlockTerm::Return { value: Some(v), .. } => {
+                *v = v.clone().map_vars(&mut |id, bits| Expr::Var {
+                    id: remap_id(id, None),
+                    bits,
+                });
+            }
+            BlockTerm::TailCall { args, .. } => {
+                let mut next = Vec::with_capacity(args.len());
+                for a in args.drain(..) {
+                    next.push(a.map_vars(&mut |id, bits| Expr::Var {
+                        id: remap_id(id, None),
+                        bits,
+                    }));
+                }
+                *args = next;
+            }
+            BlockTerm::IndirectJump { target, .. } => {
+                *target = target.clone().map_vars(&mut |id, bits| Expr::Var {
+                    id: remap_id(id, None),
+                    bits,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let single_defs = def_counts
+        .into_iter()
+        .filter(|(_, c)| *c == 1)
+        .map(|(id, _)| id)
+        .collect();
+    (new_types, single_defs)
+}
+
+fn infer_params(
+    blocks: &[LiftedBlock],
+    entry_live: u8,
+    var_types: &HashMap<u32, ValType>,
+) -> (usize, [ParamKind; 8]) {
+    let mut usage = [ArgUsage::default(); 8];
+    // Collect actual register widths and pointer dereferences before applying live-in fallback.
+    let mut def_sources: HashMap<u32, Expr> = HashMap::new();
+    for blk in blocks {
+        for st in &blk.stmts {
+            if let Stmt::Assign {
+                dst: LVal::Var { id, .. },
+                src,
+                ..
+            } = st
+            {
+                def_sources.insert(*id, src.clone());
+            }
+        }
+    }
+
+    let mark_addr_or_field = |base_expr: &Expr, u: &mut [ArgUsage; 8]| {
+        mark_ptr_base_arg(base_expr, u);
+        if let Expr::Var { id, .. } = base_expr {
+            if let Some(src) = def_sources.get(id) {
+                mark_ptr_base_arg(src, u);
+            }
+        }
+    };
+
+    for blk in blocks {
+        for st in &blk.stmts {
+            match st {
+                Stmt::Assign { dst, src, .. } => {
+                    match dst {
+                        LVal::Field { base, .. } => mark_addr_or_field(base, &mut usage),
+                        LVal::Mem { addr, .. } => mark_addr_or_field(addr, &mut usage),
+                        _ => {}
+                    }
+                    src.collect_arg_usage(&mut usage);
+                }
+                Stmt::Call { args, .. } => {
+                    for a in args {
+                        a.collect_arg_usage(&mut usage);
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => v.collect_arg_usage(&mut usage),
+                _ => {}
+            }
+        }
+        match &blk.term {
+            BlockTerm::CondBranch { cond, .. } => cond.collect_arg_usage(&mut usage),
+            BlockTerm::Switch { index, .. } => index.collect_arg_usage(&mut usage),
+            BlockTerm::Return { value: Some(v), .. } => v.collect_arg_usage(&mut usage),
+            BlockTerm::TailCall { args, .. } => {
+                for a in args {
+                    a.collect_arg_usage(&mut usage);
+                }
+            }
+            BlockTerm::IndirectJump { target, .. } => target.collect_arg_usage(&mut usage),
+            _ => {}
+        }
+    }
+
+    let _ = var_types;
+    for r in 0..8 {
+        if ((entry_live >> r) & 1) != 0
+            && !usage[r].used_as_ptr
+            && !usage[r].read_32
+            && !usage[r].read_64
+        {
+            usage[r].read_64 = true;
+        }
+    }
+    let mut highest_used = 0usize;
+    let mut kinds = [ParamKind::Int64; 8];
+    for (i, u) in usage.iter().enumerate() {
+        let used = u.used_as_ptr || u.read_64 || u.read_32;
+        if used {
+            highest_used = i + 1;
+        }
+        kinds[i] = if u.used_as_ptr {
+            ParamKind::Ptr
+        } else if u.read_32 && !u.read_64 {
+            ParamKind::Int32
+        } else {
+            ParamKind::Int64
+        };
+    }
+    (highest_used, kinds)
 }

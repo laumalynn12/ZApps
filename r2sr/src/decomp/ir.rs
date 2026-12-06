@@ -7,12 +7,63 @@ pub const REG_ZERO: u8 = 32;
 pub const MAX_EXPR_DEPTH: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValType {
+    Unknown,
+    I32,
+    U32,
+    I64,
+    U64,
+    Ptr,
+}
+
+impl ValType {
+    pub fn from_load(width: u8, signed: bool) -> Self {
+        match (width, signed) {
+            (1 | 2 | 4, true) => ValType::I32,
+            (1 | 2 | 4, false) => ValType::U32,
+            (_, true) => ValType::I64,
+            (_, false) => ValType::U64,
+        }
+    }
+
+    pub fn from_bits(bits: u8, signed: bool) -> Self {
+        match (bits, signed) {
+            (32, true) => ValType::I32,
+            (32, false) => ValType::U32,
+            (_, true) => ValType::I64,
+            (_, false) => ValType::U64,
+        }
+    }
+
+    pub fn ctype(self) -> &'static str {
+        match self {
+            ValType::I32 => "int",
+            ValType::U32 => "uint32_t",
+            ValType::I64 | ValType::Unknown => "int64_t",
+            ValType::U64 => "uint64_t",
+            ValType::Ptr => "char *",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArgUsage {
+    pub read_64: bool,
+    pub read_32: bool,
+    pub used_as_ptr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
     Sub,
     Mul,
+    MulWideS,
+    MulWideU,
     SDiv,
     UDiv,
+    SMod,
+    UMod,
     And,
     Or,
     Xor,
@@ -29,8 +80,6 @@ pub enum BinOp {
     ULe,
     UGt,
     UGe,
-    BitAndNz,
-    BitAndZ,
 }
 
 impl BinOp {
@@ -38,8 +87,9 @@ impl BinOp {
         match self {
             BinOp::Add => "+",
             BinOp::Sub => "-",
-            BinOp::Mul => "*",
+            BinOp::Mul | BinOp::MulWideS | BinOp::MulWideU => "*",
             BinOp::SDiv | BinOp::UDiv => "/",
+            BinOp::SMod | BinOp::UMod => "%",
             BinOp::And => "&",
             BinOp::Or => "|",
             BinOp::Xor => "^",
@@ -51,8 +101,6 @@ impl BinOp {
             BinOp::SLe | BinOp::ULe => "<=",
             BinOp::SGt | BinOp::UGt => ">",
             BinOp::SGe | BinOp::UGe => ">=",
-            BinOp::BitAndNz => "&",
-            BinOp::BitAndZ => "&",
         }
     }
 
@@ -69,8 +117,6 @@ impl BinOp {
                 | BinOp::ULe
                 | BinOp::UGt
                 | BinOp::UGe
-                | BinOp::BitAndNz
-                | BinOp::BitAndZ
         )
     }
 
@@ -86,8 +132,6 @@ impl BinOp {
             BinOp::UGe => BinOp::ULt,
             BinOp::ULe => BinOp::UGt,
             BinOp::UGt => BinOp::ULe,
-            BinOp::BitAndNz => BinOp::BitAndZ,
-            BinOp::BitAndZ => BinOp::BitAndNz,
             _ => return None,
         })
     }
@@ -152,12 +196,12 @@ impl CondCode {
 pub enum Expr {
     Imm(u64),
     SImm(i64),
-    Arg(u8),
-    Var(u32),
-    Reg(u8),
+    Arg { index: u8, bits: u8 },
+    Var { id: u32, bits: u8 },
+    Reg { reg: u8, bits: u8 },
     StrLit(String),
     Sym { va: u64, name: String },
-    Field { base: Box<Expr>, off: i64, width: u8 },
+    Field { base: Box<Expr>, off: i64, width: u8, signed: bool },
     Load { addr: Box<Expr>, width: u8, signed: bool },
     Unary(UnaryOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -167,16 +211,6 @@ pub enum Expr {
 }
 
 impl Expr {
-    pub fn reg_or_arg(r: u8, is_entry_arg_hint: bool) -> Self {
-        if r == REG_ZERO {
-            Expr::Imm(0)
-        } else if is_entry_arg_hint && r < 8 {
-            Expr::Arg(r)
-        } else {
-            Expr::Reg(r)
-        }
-    }
-
     pub fn depth(&self) -> usize {
         self.depth_bounded(MAX_EXPR_DEPTH + 4)
     }
@@ -188,20 +222,16 @@ impl Expr {
         match self {
             Expr::Imm(_)
             | Expr::SImm(_)
-            | Expr::Arg(_)
-            | Expr::Var(_)
-            | Expr::Reg(_)
+            | Expr::Arg { .. }
+            | Expr::Var { .. }
+            | Expr::Reg { .. }
             | Expr::StrLit(_)
             | Expr::Sym { .. }
             | Expr::Raw(_) => 1,
             Expr::Field { base, .. } | Expr::Load { addr: base, .. } | Expr::Unary(_, base) => {
                 1 + base.depth_bounded(limit - 1)
             }
-            Expr::Binary(_, a, b) => {
-                1 + a
-                    .depth_bounded(limit - 1)
-                    .max(b.depth_bounded(limit - 1))
-            }
+            Expr::Binary(_, a, b) => 1 + a.depth_bounded(limit - 1).max(b.depth_bounded(limit - 1)),
             Expr::Ternary { cond, t, f } => {
                 1 + cond
                     .depth_bounded(limit - 1)
@@ -235,8 +265,8 @@ impl Expr {
             self,
             Expr::Imm(_)
                 | Expr::SImm(_)
-                | Expr::Arg(_)
-                | Expr::Var(_)
+                | Expr::Arg { .. }
+                | Expr::Var { .. }
                 | Expr::StrLit(_)
                 | Expr::Sym { .. }
         )
@@ -256,81 +286,201 @@ impl Expr {
         }
     }
 
-    pub fn count_reg_uses(&self, reg: u8) -> usize {
+    pub fn collect_regs_mask(&self, mask: &mut u32) {
         match self {
-            Expr::Reg(r) if *r == reg => 1,
+            Expr::Reg { reg, .. } if *reg < 31 => {
+                *mask |= 1u32 << *reg;
+            }
             Expr::Field { base, .. } | Expr::Load { addr: base, .. } | Expr::Unary(_, base) => {
-                base.count_reg_uses(reg)
+                base.collect_regs_mask(mask);
             }
-            Expr::Binary(_, a, b) => a.count_reg_uses(reg) + b.count_reg_uses(reg),
+            Expr::Binary(_, a, b) => {
+                a.collect_regs_mask(mask);
+                b.collect_regs_mask(mask);
+            }
             Expr::Ternary { cond, t, f } => {
-                cond.count_reg_uses(reg) + t.count_reg_uses(reg) + f.count_reg_uses(reg)
+                cond.collect_regs_mask(mask);
+                t.collect_regs_mask(mask);
+                f.collect_regs_mask(mask);
             }
-            Expr::Call { args, .. } => args.iter().map(|a| a.count_reg_uses(reg)).sum(),
-            _ => 0,
+            Expr::Call { args, .. } => {
+                for a in args {
+                    a.collect_regs_mask(mask);
+                }
+            }
+            _ => {}
         }
     }
 
-    pub fn subst_reg(self, reg: u8, replacement: &Expr) -> Expr {
+}
+
+impl Expr {
+    pub fn map_vars(self, f: &mut dyn FnMut(u32, u8) -> Expr) -> Expr {
         if self.depth() >= MAX_EXPR_DEPTH {
             return self;
         }
         match self {
-            Expr::Reg(r) if r == reg => replacement.clone(),
-            Expr::Field { base, off, width } => Expr::Field {
-                base: Box::new(base.subst_reg(reg, replacement)),
+            Expr::Var { id, bits } => f(id, bits),
+            Expr::Field { base, off, width, signed } => Expr::Field {
+                base: Box::new(base.map_vars(f)),
                 off,
-                width,
-            },
-            Expr::Load { addr, width, signed } => Expr::Load {
-                addr: Box::new(addr.subst_reg(reg, replacement)),
                 width,
                 signed,
             },
-            Expr::Unary(op, e) => Expr::Unary(op, Box::new(e.subst_reg(reg, replacement))),
-            Expr::Binary(op, a, b) => Expr::Binary(
-                op,
-                Box::new(a.subst_reg(reg, replacement)),
-                Box::new(b.subst_reg(reg, replacement)),
-            ),
-            Expr::Ternary { cond, t, f } => Expr::Ternary {
-                cond: Box::new(cond.subst_reg(reg, replacement)),
-                t: Box::new(t.subst_reg(reg, replacement)),
-                f: Box::new(f.subst_reg(reg, replacement)),
+            Expr::Load { addr, width, signed } => Expr::Load {
+                addr: Box::new(addr.map_vars(f)),
+                width,
+                signed,
+            },
+            Expr::Unary(op, e) => Expr::Unary(op, Box::new(e.map_vars(f))),
+            Expr::Binary(op, a, b) => {
+                Expr::Binary(op, Box::new(a.map_vars(f)), Box::new(b.map_vars(f)))
+            }
+            Expr::Ternary { cond, t, f: f_expr } => Expr::Ternary {
+                cond: Box::new(cond.map_vars(f)),
+                t: Box::new(t.map_vars(f)),
+                f: Box::new(f_expr.map_vars(f)),
             },
             Expr::Call { target_va, target, args } => Expr::Call {
                 target_va,
                 target,
-                args: args.into_iter().map(|a| a.subst_reg(reg, replacement)).collect(),
+                args: args.into_iter().map(|a| a.map_vars(f)).collect(),
             },
             other => other,
         }
     }
 
-    pub fn collect_arg_indices(&self, mask: &mut u8) {
+    pub fn rewrite_regs(self, f: &mut dyn FnMut(u8, u8) -> Expr) -> Expr {
+        if self.depth() >= MAX_EXPR_DEPTH {
+            return self;
+        }
         match self {
-            Expr::Arg(i) if *i < 8 => {
-                *mask |= 1u8 << *i;
+            Expr::Reg { reg, bits } => f(reg, bits),
+            Expr::Field { base, off, width, signed } => Expr::Field {
+                base: Box::new(base.rewrite_regs(f)),
+                off,
+                width,
+                signed,
+            },
+            Expr::Load { addr, width, signed } => Expr::Load {
+                addr: Box::new(addr.rewrite_regs(f)),
+                width,
+                signed,
+            },
+            Expr::Unary(op, e) => Expr::Unary(op, Box::new(e.rewrite_regs(f))),
+            Expr::Binary(op, a, b) => {
+                Expr::Binary(op, Box::new(a.rewrite_regs(f)), Box::new(b.rewrite_regs(f)))
             }
+            Expr::Ternary { cond, t, f: f_expr } => Expr::Ternary {
+                cond: Box::new(cond.rewrite_regs(f)),
+                t: Box::new(t.rewrite_regs(f)),
+                f: Box::new(f_expr.rewrite_regs(f)),
+            },
+            Expr::Call { target_va, target, args } => Expr::Call {
+                target_va,
+                target,
+                args: args.into_iter().map(|a| a.rewrite_regs(f)).collect(),
+            },
+            other => other,
+        }
+    }
+
+    pub fn collect_vars(&self, out: &mut Vec<u32>) {
+        match self {
+            Expr::Var { id, .. } => out.push(*id),
             Expr::Field { base, .. } | Expr::Load { addr: base, .. } | Expr::Unary(_, base) => {
-                base.collect_arg_indices(mask);
+                base.collect_vars(out);
             }
             Expr::Binary(_, a, b) => {
-                a.collect_arg_indices(mask);
-                b.collect_arg_indices(mask);
+                a.collect_vars(out);
+                b.collect_vars(out);
             }
             Expr::Ternary { cond, t, f } => {
-                cond.collect_arg_indices(mask);
-                t.collect_arg_indices(mask);
-                f.collect_arg_indices(mask);
+                cond.collect_vars(out);
+                t.collect_vars(out);
+                f.collect_vars(out);
             }
             Expr::Call { args, .. } => {
                 for a in args {
-                    a.collect_arg_indices(mask);
+                    a.collect_vars(out);
                 }
             }
             _ => {}
         }
+    }
+
+    pub fn count_var_uses(&self, target_id: u32) -> usize {
+        match self {
+            Expr::Var { id, .. } if *id == target_id => 1,
+            Expr::Field { base, .. } | Expr::Load { addr: base, .. } | Expr::Unary(_, base) => {
+                base.count_var_uses(target_id)
+            }
+            Expr::Binary(_, a, b) => {
+                a.count_var_uses(target_id) + b.count_var_uses(target_id)
+            }
+            Expr::Ternary { cond, t, f } => {
+                cond.count_var_uses(target_id)
+                    + t.count_var_uses(target_id)
+                    + f.count_var_uses(target_id)
+            }
+            Expr::Call { args, .. } => args.iter().map(|a| a.count_var_uses(target_id)).sum(),
+            _ => 0,
+        }
+    }
+
+    pub fn collect_arg_usage(&self, usage: &mut [ArgUsage; 8]) {
+        match self {
+            Expr::Arg { index, bits } if (*index as usize) < 8 => {
+                if *bits == 32 {
+                    usage[*index as usize].read_32 = true;
+                } else {
+                    usage[*index as usize].read_64 = true;
+                }
+            }
+            Expr::Field { base, .. } => {
+                mark_ptr_base_arg(base, usage);
+                base.collect_arg_usage(usage);
+            }
+            Expr::Load { addr, .. } => {
+                mark_ptr_base_arg(addr, usage);
+                addr.collect_arg_usage(usage);
+            }
+            Expr::Unary(_, e) => e.collect_arg_usage(usage),
+            Expr::Binary(_, a, b) => {
+                a.collect_arg_usage(usage);
+                b.collect_arg_usage(usage);
+            }
+            Expr::Ternary { cond, t, f } => {
+                cond.collect_arg_usage(usage);
+                t.collect_arg_usage(usage);
+                f.collect_arg_usage(usage);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    a.collect_arg_usage(usage);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn mark_ptr_base_arg(expr: &Expr, usage: &mut [ArgUsage; 8]) {
+    match expr {
+        Expr::Arg { index, .. } if (*index as usize) < 8 => {
+            usage[*index as usize].used_as_ptr = true;
+            usage[*index as usize].read_64 = true;
+        }
+        Expr::Binary(BinOp::Add | BinOp::Sub, a, b) => {
+            if matches!(a.as_ref(), Expr::Arg { .. }) {
+                mark_ptr_base_arg(a, usage);
+            } else if matches!(b.as_ref(), Expr::Arg { .. }) {
+                mark_ptr_base_arg(b, usage);
+            } else {
+                mark_ptr_base_arg(a, usage);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -375,19 +525,19 @@ impl CmpFlags {
 
 #[derive(Debug, Clone)]
 pub enum LVal {
-    Reg(u8),
-    Var(u32),
+    Reg { reg: u8, bits: u8 },
+    Var { id: u32, ty: ValType },
     Field { base: Expr, off: i64, width: u8 },
     Mem { addr: Expr, width: u8 },
 }
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Assign { va: u64, dst: LVal, src: Expr },
+    Assign { va: u64, dst: LVal, src: Expr, ty: ValType },
     Call {
         va: u64,
         ret_reg: Option<u8>,
-        ret_var: Option<u32>,
+        ret_var: Option<(u32, ValType)>,
         target_va: Option<u64>,
         target: String,
         args: Vec<Expr>,
@@ -435,17 +585,32 @@ pub struct LiftedBlock {
 }
 
 pub fn parse_a64_reg(tok: &str) -> Option<u8> {
-    let clean = tok.trim().trim_end_matches(',').to_ascii_lowercase();
+    parse_a64_reg_bits(tok).map(|(r, _)| r)
+}
+
+/// Parses an AArch64 register token and returns `(reg_index, width_bits)` (`32` or `64`).
+pub fn parse_a64_reg_bits(tok: &str) -> Option<(u8, u8)> {
+    let clean = tok.trim().trim_end_matches(',').trim_end_matches(']').trim_end_matches('!').to_ascii_lowercase();
     match clean.as_str() {
-        "fp" | "x29" | "w29" => Some(REG_FP),
-        "lr" | "x30" | "w30" => Some(REG_LR),
-        "sp" | "wsp" => Some(REG_SP),
-        "xzr" | "wzr" => Some(REG_ZERO),
+        "fp" | "x29" => Some((REG_FP, 64)),
+        "w29" => Some((REG_FP, 32)),
+        "lr" | "x30" => Some((REG_LR, 64)),
+        "w30" => Some((REG_LR, 32)),
+        "sp" => Some((REG_SP, 64)),
+        "wsp" => Some((REG_SP, 32)),
+        "xzr" => Some((REG_ZERO, 64)),
+        "wzr" => Some((REG_ZERO, 32)),
         _ => {
-            if let Some(rest) = clean.strip_prefix('x').or_else(|| clean.strip_prefix('w')) {
+            if let Some(rest) = clean.strip_prefix('x') {
                 if let Ok(n) = rest.parse::<u8>() {
                     if n <= 30 {
-                        return Some(n);
+                        return Some((n, 64));
+                    }
+                }
+            } else if let Some(rest) = clean.strip_prefix('w') {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if n <= 30 {
+                        return Some((n, 32));
                     }
                 }
             }
@@ -455,21 +620,12 @@ pub fn parse_a64_reg(tok: &str) -> Option<u8> {
 }
 
 pub fn parse_imm_u64(tok: &str) -> Option<u64> {
-    let t = tok.trim().trim_start_matches('#').trim_end_matches('!').trim();
+    let t = tok.trim().trim_start_matches('#').trim_end_matches(']').trim_end_matches('!').trim();
     if let Some(neg) = t.strip_prefix('-') {
         let abs = parse_unsigned_literal(neg)?;
         return Some((-(abs as i64)) as u64);
     }
     parse_unsigned_literal(t)
-}
-
-pub fn parse_imm_i64(tok: &str) -> Option<i64> {
-    let t = tok.trim().trim_start_matches('#').trim_end_matches('!').trim();
-    if let Some(neg) = t.strip_prefix('-') {
-        let abs = parse_unsigned_literal(neg)?;
-        return Some(-(abs as i64));
-    }
-    parse_unsigned_literal(t).map(|u| u as i64)
 }
 
 fn parse_unsigned_literal(s: &str) -> Option<u64> {
@@ -481,13 +637,42 @@ fn parse_unsigned_literal(s: &str) -> Option<u64> {
     }
 }
 
+/// Extracts optional receiver class identifier from `ClassName::Method` or `ClassName$$Method`.
+pub fn extract_class_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let head = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let no_ret = head.rsplit_once(' ').map(|(_, r)| r).unwrap_or(head);
+    let cls = if let Some((c, _)) = no_ret.rsplit_once("::") {
+        c
+    } else if let Some((c, _)) = no_ret.rsplit_once("$$") {
+        c
+    } else {
+        return None;
+    };
+    let cls_clean = cls.rsplit("::").next().unwrap_or(cls).trim();
+    if !cls_clean.is_empty()
+        && cls_clean.len() <= 48
+        && cls_clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && cls_clean
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+    {
+        Some(cls_clean.to_string())
+    } else {
+        None
+    }
+}
+
 /// Sanitizes an ELF symbol or demangled name into a compact clickable identifier.
 pub fn format_func_ident(raw: &str, fallback_va: u64) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return format!("sub_{fallback_va:x}");
     }
-    // Strip parameter lists if C++ demangler emitted them, keeping Foo::Bar cleanly readable
     let head = if let Some(idx) = trimmed.find('(') {
         let prefix = trimmed[..idx].trim();
         if prefix.is_empty() { trimmed } else { prefix }

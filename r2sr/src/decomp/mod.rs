@@ -140,8 +140,7 @@ pub fn decompile(
     let code = render_function(
         func_va,
         &display_name,
-        prop_res.param_count,
-        prop_res.returns_value,
+        &prop_res,
         &structured,
         o.addr_comments,
         cfg.truncated,

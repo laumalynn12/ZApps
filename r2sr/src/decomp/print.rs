@@ -1,17 +1,27 @@
-//! Structured AST-to-C pseudocode printer.
+//! Structured AST-to-C pseudocode printer with width/pointer types and readable precedence.
 
-use crate::decomp::ir::{format_func_ident, BinOp, Expr, LVal, Stmt, UnaryOp, REG_FP, REG_LR, REG_SP, REG_ZERO};
+use crate::decomp::ir::{
+    extract_class_prefix, format_func_ident, BinOp, Expr, LVal, Stmt, UnaryOp, ValType, REG_FP,
+    REG_LR, REG_SP, REG_ZERO,
+};
+use crate::decomp::prop::{ParamKind, PropResult};
 use crate::decomp::structure::{StructuredFunc, StructuredItem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 const MAX_PRINT_DEPTH: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumStyle {
+    Auto,
+    Decimal,
+    HexMaskOrAddr,
+}
+
 pub fn render_function(
     va: u64,
     raw_name: &str,
-    param_count: usize,
-    returns_value: bool,
+    prop: &PropResult,
     structured: &StructuredFunc,
     addr_comments: bool,
     truncated: bool,
@@ -23,312 +33,388 @@ pub fn render_function(
     }
 
     let fn_ident = format_func_ident(raw_name, va);
-    let ret_ty = if returns_value { "int64_t" } else { "void" };
+    let ret_ty = if prop.returns_value { "int64_t" } else { "void" };
+    let class_prefix = extract_class_prefix(raw_name);
+
     let mut params = String::new();
-    if param_count == 0 {
+    if prop.param_count == 0 {
         params.push_str("void");
     } else {
-        for i in 0..param_count.min(8) {
+        for i in 0..prop.param_count.min(8) {
             if i > 0 {
                 params.push_str(", ");
             }
-            let _ = write!(&mut params, "int64_t a{}", i + 1);
+            match prop.param_kinds[i] {
+                ParamKind::Ptr => {
+                    if i == 0 {
+                        if let Some(cls) = &class_prefix {
+                            let _ = write!(&mut params, "{cls} *a{}", i + 1);
+                            continue;
+                        }
+                    }
+                    let _ = write!(&mut params, "void *a{}", i + 1);
+                }
+                ParamKind::Int32 => {
+                    let _ = write!(&mut params, "int a{}", i + 1);
+                }
+                ParamKind::UInt32 => {
+                    let _ = write!(&mut params, "uint32_t a{}", i + 1);
+                }
+                ParamKind::Int64 => {
+                    let _ = write!(&mut params, "int64_t a{}", i + 1);
+                }
+            }
         }
     }
     let _ = writeln!(&mut out, "{ret_ty} {fn_ident}({params}) {{");
 
-    // Collect local variable IDs actually emitted so we can declare them cleanly once at top.
-    let mut locals = BTreeSet::new();
-    collect_locals_items(&structured.body, &mut locals);
-    if !locals.is_empty() {
-        let mut line = String::from("  int64_t ");
-        let mut count_on_line = 0usize;
-        for (idx, vid) in locals.iter().enumerate() {
-            if count_on_line >= 10 {
-                line.push(';');
-                out.push_str(&line);
-                out.push('\n');
-                line.clear();
-                line.push_str("  int64_t ");
-                count_on_line = 0;
-            } else if count_on_line > 0 {
-                line.push_str(", ");
+    let mut all_locals = BTreeSet::new();
+    collect_locals_items(&structured.body, &mut all_locals);
+
+    // Top-level single-definition SSA locals can be initialized inline: `<type> v1 = ...;`.
+    // Locals defined inside branches/loops or assigned multiple times are pre-declared at top.
+    let mut inline_decls = HashSet::new();
+    for item in &structured.body {
+        if let StructuredItem::BlockStmts { stmts } = item {
+            for st in stmts {
+                match st {
+                    Stmt::Assign {
+                        dst: LVal::Var { id, .. },
+                        ..
+                    }
+                    | Stmt::Call {
+                        ret_var: Some((id, _)),
+                        ..
+                    } if prop.single_def_vars.contains(id) => {
+                        inline_decls.insert(*id);
+                    }
+                    _ => {}
+                }
             }
-            let _ = write!(&mut line, "v{vid}");
-            count_on_line += 1;
-            if idx + 1 == locals.len() {
-                line.push(';');
-                out.push_str(&line);
-                out.push('\n');
-            }
+        }
+    }
+
+    let mut predeclare = Vec::new();
+    for vid in &all_locals {
+        if !inline_decls.contains(vid) {
+            predeclare.push(*vid);
+        }
+    }
+    if !predeclare.is_empty() {
+        for vid in &predeclare {
+            let ty = prop.var_types.get(vid).copied().unwrap_or(ValType::I64);
+            let _ = writeln!(&mut out, "  {} v{vid};", ty.ctype());
         }
         out.push('\n');
     }
 
-    print_items(
-        &structured.body,
-        &structured.referenced_labels,
-        1,
+    let mut already_declared = HashSet::new();
+    for vid in predeclare {
+        already_declared.insert(vid);
+    }
+
+    let mut pctx = PrintCtx {
+        var_types: &prop.var_types,
+        inline_decls: &inline_decls,
+        declared: already_declared,
+        referenced_labels: &structured.referenced_labels,
         addr_comments,
-        &mut out,
-    );
+    };
+    pctx.print_items(&structured.body, 1, &mut out);
 
     out.push_str("}\n");
     out
 }
 
-fn print_items(
-    items: &[StructuredItem],
-    referenced_labels: &BTreeSet<usize>,
-    indent: usize,
+struct PrintCtx<'a> {
+    var_types: &'a HashMap<u32, ValType>,
+    inline_decls: &'a HashSet<u32>,
+    declared: HashSet<u32>,
+    referenced_labels: &'a BTreeSet<usize>,
     addr_comments: bool,
-    out: &mut String,
-) {
-    for item in items {
-        match item {
-            StructuredItem::Label { block_id, va } => {
-                if referenced_labels.contains(block_id) {
-                    let _ = writeln!(out, "label_{va:x}:");
-                }
-            }
-            StructuredItem::BlockStmts { stmts } => {
-                for st in stmts {
-                    print_stmt(st, indent, addr_comments, out);
-                }
-            }
-            StructuredItem::Return { va, value } => {
-                push_indent(out, indent);
-                match value {
-                    Some(v) => {
-                        out.push_str("return ");
-                        write_expr(out, v, 0);
-                        out.push(';');
+}
+
+impl<'a> PrintCtx<'a> {
+    fn print_items(&mut self, items: &[StructuredItem], indent: usize, out: &mut String) {
+        for item in items {
+            match item {
+                StructuredItem::Label { block_id, va } => {
+                    if self.referenced_labels.contains(block_id) {
+                        let _ = writeln!(out, "label_{va:x}:");
                     }
-                    None => out.push_str("return;"),
                 }
-                push_addr_comment(out, *va, addr_comments);
-                out.push('\n');
+                StructuredItem::BlockStmts { stmts } => {
+                    for st in stmts {
+                        self.print_stmt(st, indent, out);
+                    }
+                }
+                StructuredItem::Return { va, value } => {
+                    push_indent(out, indent);
+                    match value {
+                        Some(v) => {
+                            out.push_str("return ");
+                            write_expr(out, v, 0, NumStyle::Auto, false);
+                            out.push(';');
+                        }
+                        None => out.push_str("return;"),
+                    }
+                    push_addr_comment(out, *va, self.addr_comments);
+                    out.push('\n');
+                }
+                StructuredItem::TailCall {
+                    va,
+                    target,
+                    args,
+                    ..
+                } => {
+                    push_indent(out, indent);
+                    out.push_str("return ");
+                    out.push_str(target);
+                    out.push('(');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_expr(out, a, 0, NumStyle::Auto, false);
+                    }
+                    out.push_str(");");
+                    push_addr_comment(out, *va, self.addr_comments);
+                    out.push('\n');
+                }
+                StructuredItem::IndirectJump { va, target } => {
+                    push_indent(out, indent);
+                    out.push_str("goto *(");
+                    write_expr(out, target, 0, NumStyle::Auto, false);
+                    out.push_str(");");
+                    push_addr_comment(out, *va, self.addr_comments);
+                    out.push('\n');
+                }
+                StructuredItem::Comment { text } => {
+                    push_indent(out, indent);
+                    let _ = writeln!(out, "// {text}");
+                }
+                StructuredItem::Goto { target_va, .. } => {
+                    push_indent(out, indent);
+                    let _ = writeln!(out, "goto label_{target_va:x};");
+                }
+                StructuredItem::Break => {
+                    push_indent(out, indent);
+                    out.push_str("break;\n");
+                }
+                StructuredItem::Continue => {
+                    push_indent(out, indent);
+                    out.push_str("continue;\n");
+                }
+                StructuredItem::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    if then_body.is_empty() && !else_body.is_empty() {
+                        let inv_cond = cond.clone().invert_condition();
+                        push_indent(out, indent);
+                        out.push_str("if (");
+                        write_expr(out, &inv_cond, 0, NumStyle::Decimal, false);
+                        out.push_str(") {\n");
+                        self.print_items(else_body, indent + 1, out);
+                        push_indent(out, indent);
+                        out.push_str("}\n");
+                    } else {
+                        push_indent(out, indent);
+                        out.push_str("if (");
+                        write_expr(out, cond, 0, NumStyle::Decimal, false);
+                        out.push_str(") {\n");
+                        self.print_items(then_body, indent + 1, out);
+                        if else_body.is_empty() {
+                            push_indent(out, indent);
+                            out.push_str("}\n");
+                        } else {
+                            push_indent(out, indent);
+                            out.push_str("} else {\n");
+                            self.print_items(else_body, indent + 1, out);
+                            push_indent(out, indent);
+                            out.push_str("}\n");
+                        }
+                    }
+                }
+                StructuredItem::While { body } => {
+                    push_indent(out, indent);
+                    out.push_str("while (1) {\n");
+                    self.print_items(body, indent + 1, out);
+                    push_indent(out, indent);
+                    out.push_str("}\n");
+                }
+                StructuredItem::Switch {
+                    expr,
+                    cases,
+                    default_body,
+                } => {
+                    push_indent(out, indent);
+                    out.push_str("switch (");
+                    write_expr(out, expr, 0, NumStyle::Decimal, false);
+                    out.push_str(") {\n");
+                    for (nums, body) in cases {
+                        for &c in nums {
+                            push_indent(out, indent + 1);
+                            let _ = writeln!(out, "case {c}:");
+                        }
+                        self.print_items(body, indent + 2, out);
+                    }
+                    if !default_body.is_empty() {
+                        push_indent(out, indent + 1);
+                        out.push_str("default:\n");
+                        self.print_items(default_body, indent + 2, out);
+                    }
+                    push_indent(out, indent);
+                    out.push_str("}\n");
+                }
             }
-            StructuredItem::TailCall {
+        }
+    }
+
+    fn print_stmt(&mut self, st: &Stmt, indent: usize, out: &mut String) {
+        push_indent(out, indent);
+        match st {
+            Stmt::Assign { va, dst, src, .. } => {
+                if let LVal::Var { id, ty } = dst {
+                    if indent == 1 && self.inline_decls.contains(id) && self.declared.insert(*id) {
+                        let resolved_ty = self.var_types.get(id).copied().unwrap_or(*ty);
+                        let _ = write!(out, "{} ", resolved_ty.ctype());
+                    }
+                }
+                write_lval(out, dst);
+                out.push_str(" = ");
+                write_expr(out, src, 0, NumStyle::Auto, false);
+                out.push(';');
+                push_addr_comment(out, *va, self.addr_comments);
+            }
+            Stmt::Call {
                 va,
+                ret_var,
                 target,
                 args,
                 ..
             } => {
-                push_indent(out, indent);
-                out.push_str("return ");
+                if let Some((vid, ty)) = ret_var {
+                    if indent == 1 && self.inline_decls.contains(vid) && self.declared.insert(*vid) {
+                        let resolved_ty = self.var_types.get(vid).copied().unwrap_or(*ty);
+                        let _ = write!(out, "{} ", resolved_ty.ctype());
+                    }
+                    let _ = write!(out, "v{vid} = ");
+                }
                 out.push_str(target);
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    write_expr(out, a, 0);
+                    write_expr(out, a, 0, NumStyle::Auto, false);
                 }
                 out.push_str(");");
-                push_addr_comment(out, *va, addr_comments);
-                out.push('\n');
+                push_addr_comment(out, *va, self.addr_comments);
             }
-            StructuredItem::IndirectJump { va, target } => {
-                push_indent(out, indent);
-                out.push_str("goto *(");
-                write_expr(out, target, 0);
-                out.push_str(");");
-                push_addr_comment(out, *va, addr_comments);
-                out.push('\n');
-            }
-            StructuredItem::Comment { text } => {
-                push_indent(out, indent);
-                let _ = writeln!(out, "// {text}");
-            }
-            StructuredItem::Goto { target_va, .. } => {
-                push_indent(out, indent);
-                let _ = writeln!(out, "goto label_{target_va:x};");
-            }
-            StructuredItem::Break => {
-                push_indent(out, indent);
-                out.push_str("break;\n");
-            }
-            StructuredItem::Continue => {
-                push_indent(out, indent);
-                out.push_str("continue;\n");
-            }
-            StructuredItem::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                let effective_cond = if then_body.is_empty() && !else_body.is_empty() {
-                    Some(cond.clone().invert_condition())
-                } else {
-                    None
-                };
-                if let Some(inv_cond) = effective_cond {
-                    push_indent(out, indent);
-                    out.push_str("if (");
-                    write_expr(out, &inv_cond, 0);
-                    out.push_str(") {\n");
-                    print_items(else_body, referenced_labels, indent + 1, addr_comments, out);
-                    push_indent(out, indent);
-                    out.push_str("}\n");
-                } else {
-                    push_indent(out, indent);
-                    out.push_str("if (");
-                    write_expr(out, cond, 0);
-                    out.push_str(") {\n");
-                    print_items(then_body, referenced_labels, indent + 1, addr_comments, out);
-                    if else_body.is_empty() {
-                        push_indent(out, indent);
-                        out.push_str("}\n");
-                    } else {
-                        push_indent(out, indent);
-                        out.push_str("} else {\n");
-                        print_items(else_body, referenced_labels, indent + 1, addr_comments, out);
-                        push_indent(out, indent);
-                        out.push_str("}\n");
+            Stmt::Return { va, value } => {
+                match value {
+                    Some(v) => {
+                        out.push_str("return ");
+                        write_expr(out, v, 0, NumStyle::Auto, false);
+                        out.push(';');
                     }
+                    None => out.push_str("return;"),
                 }
+                push_addr_comment(out, *va, self.addr_comments);
             }
-            StructuredItem::While { body } => {
-                push_indent(out, indent);
-                out.push_str("while (1) {\n");
-                print_items(body, referenced_labels, indent + 1, addr_comments, out);
-                push_indent(out, indent);
-                out.push_str("}\n");
-            }
-            StructuredItem::Switch {
-                expr,
-                cases,
-                default_body,
-            } => {
-                push_indent(out, indent);
-                out.push_str("switch (");
-                write_expr(out, expr, 0);
-                out.push_str(") {\n");
-                for (nums, body) in cases {
-                    for &c in nums {
-                        push_indent(out, indent + 1);
-                        let _ = writeln!(out, "case {c}:");
-                    }
-                    print_items(body, referenced_labels, indent + 2, addr_comments, out);
-                }
-                if !default_body.is_empty() {
-                    push_indent(out, indent + 1);
-                    out.push_str("default:\n");
-                    print_items(default_body, referenced_labels, indent + 2, addr_comments, out);
-                }
-                push_indent(out, indent);
-                out.push_str("}\n");
+            Stmt::Asm { va, text } => {
+                out.push_str("asm(\"");
+                write_escaped(out, text);
+                out.push_str("\");");
+                push_addr_comment(out, *va, self.addr_comments);
             }
         }
+        out.push('\n');
     }
-}
-
-fn print_stmt(st: &Stmt, indent: usize, addr_comments: bool, out: &mut String) {
-    push_indent(out, indent);
-    match st {
-        Stmt::Assign { va, dst, src } => {
-            write_lval(out, dst);
-            out.push_str(" = ");
-            write_expr(out, src, 0);
-            out.push(';');
-            push_addr_comment(out, *va, addr_comments);
-        }
-        Stmt::Call {
-            va,
-            ret_var,
-            target,
-            args,
-            ..
-        } => {
-            if let Some(vid) = ret_var {
-                let _ = write!(out, "v{vid} = ");
-            }
-            out.push_str(target);
-            out.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_expr(out, a, 0);
-            }
-            out.push_str(");");
-            push_addr_comment(out, *va, addr_comments);
-        }
-        Stmt::Return { va, value } => {
-            match value {
-                Some(v) => {
-                    out.push_str("return ");
-                    write_expr(out, v, 0);
-                    out.push(';');
-                }
-                None => out.push_str("return;"),
-            }
-            push_addr_comment(out, *va, addr_comments);
-        }
-        Stmt::Asm { va, text } => {
-            out.push_str("asm(\"");
-            write_escaped(out, text);
-            out.push_str("\");");
-            push_addr_comment(out, *va, addr_comments);
-        }
-    }
-    out.push('\n');
 }
 
 fn write_lval(out: &mut String, lval: &LVal) {
     match lval {
-        LVal::Var(v) => {
-            let _ = write!(out, "v{v}");
+        LVal::Var { id, .. } => {
+            let _ = write!(out, "v{id}");
         }
-        LVal::Reg(r) => write_reg(out, *r),
-        LVal::Field { base, off, width } => write_field_access(out, base, *off, *width, 0),
+        LVal::Reg { reg, .. } => write_reg(out, *reg),
+        LVal::Field { base, off, width } => write_field_access(out, base, *off, *width, false, 0),
         LVal::Mem { addr, width } => {
             let ctype = width_ctype(*width, false);
-            let _ = write!(out, "*({ctype}*)(");
-            write_expr(out, addr, 0);
+            let _ = write!(out, "*({ctype} *)(");
+            write_expr(out, addr, 0, NumStyle::Auto, true);
             out.push(')');
         }
     }
 }
 
-fn write_field_access(out: &mut String, base: &Expr, off: i64, width: u8, depth: usize) {
+fn write_field_access(
+    out: &mut String,
+    base: &Expr,
+    off: i64,
+    width: u8,
+    signed: bool,
+    depth: usize,
+) {
     if off >= 0 {
+        if signed {
+            match width {
+                1 => out.push_str("(int8_t)"),
+                2 => out.push_str("(int16_t)"),
+                4 => out.push_str("(int)"),
+                _ => {}
+            }
+        }
         let simple_base = matches!(
             base,
-            Expr::Arg(_) | Expr::Var(_) | Expr::Reg(_) | Expr::Sym { .. }
+            Expr::Arg { .. } | Expr::Var { .. } | Expr::Reg { .. } | Expr::Sym { .. }
         );
         if simple_base {
-            write_expr(out, base, depth + 1);
+            write_expr(out, base, depth + 1, NumStyle::Auto, false);
         } else {
             out.push('(');
-            write_expr(out, base, depth + 1);
+            write_expr(out, base, depth + 1, NumStyle::Auto, false);
             out.push(')');
         }
         let _ = write!(out, "->field_0x{off:x}");
     } else {
-        let ctype = width_ctype(width, false);
-        let _ = write!(out, "*({ctype}*)((char*)");
-        write_expr(out, base, depth + 1);
+        let ctype = width_ctype(width, signed);
+        let _ = write!(out, "*({ctype} *)((char *)");
+        write_expr(out, base, depth + 1, NumStyle::Auto, false);
         let _ = write!(out, " - 0x{:x})", (-off) as u64);
     }
 }
 
-fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
+fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_arith: bool) {
     if depth >= MAX_PRINT_DEPTH {
         out.push_str("...");
         return;
     }
     match expr {
-        Expr::Imm(v) => {
-            if *v <= 9 {
+        Expr::Imm(v) => match style {
+            NumStyle::Decimal => {
                 let _ = write!(out, "{v}");
-            } else {
-                let _ = write!(out, "0x{v:x}");
             }
-        }
+            NumStyle::HexMaskOrAddr => {
+                if *v <= 9 {
+                    let _ = write!(out, "{v}");
+                } else {
+                    let _ = write!(out, "0x{v:x}");
+                }
+            }
+            NumStyle::Auto => {
+                if *v <= 99 {
+                    let _ = write!(out, "{v}");
+                } else {
+                    let _ = write!(out, "0x{v:x}");
+                }
+            }
+        },
         Expr::SImm(v) => {
-            if *v >= -9 && *v <= 9 {
+            if *v >= -99 && *v <= 99 {
                 let _ = write!(out, "{v}");
             } else if *v < 0 {
                 let _ = write!(out, "-0x{:x}", v.unsigned_abs());
@@ -336,13 +422,17 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
                 let _ = write!(out, "0x{v:x}");
             }
         }
-        Expr::Arg(i) => {
-            let _ = write!(out, "a{}", i + 1);
+        Expr::Arg { index, .. } => {
+            if ptr_arith {
+                let _ = write!(out, "(char *)a{}", index + 1);
+            } else {
+                let _ = write!(out, "a{}", index + 1);
+            }
         }
-        Expr::Var(v) => {
-            let _ = write!(out, "v{v}");
+        Expr::Var { id, .. } => {
+            let _ = write!(out, "v{id}");
         }
-        Expr::Reg(r) => write_reg(out, *r),
+        Expr::Reg { reg, .. } => write_reg(out, *reg),
         Expr::StrLit(s) => {
             out.push('"');
             write_escaped(out, s);
@@ -350,11 +440,16 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
         }
         Expr::Sym { name, .. } => out.push_str(name),
         Expr::Raw(s) => out.push_str(s),
-        Expr::Field { base, off, width } => write_field_access(out, base, *off, *width, depth),
+        Expr::Field {
+            base,
+            off,
+            width,
+            signed,
+        } => write_field_access(out, base, *off, *width, *signed, depth),
         Expr::Load { addr, width, signed } => {
             let ctype = width_ctype(*width, *signed);
-            let _ = write!(out, "*({ctype}*)(");
-            write_expr(out, addr, depth + 1);
+            let _ = write!(out, "*({ctype} *)(");
+            write_expr(out, addr, depth + 1, NumStyle::Auto, true);
             out.push(')');
         }
         Expr::Unary(op, inner) => {
@@ -364,7 +459,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
                 UnaryOp::LogNot => out.push('!'),
                 UnaryOp::Sxt8 => out.push_str("(int8_t)"),
                 UnaryOp::Sxt16 => out.push_str("(int16_t)"),
-                UnaryOp::Sxt32 => out.push_str("(int32_t)"),
+                UnaryOp::Sxt32 => out.push_str("(int64_t)"),
                 UnaryOp::Zxt8 => out.push_str("(uint8_t)"),
                 UnaryOp::Zxt16 => out.push_str("(uint16_t)"),
                 UnaryOp::Zxt32 => out.push_str("(uint32_t)"),
@@ -373,37 +468,51 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
             if need_paren {
                 out.push('(');
             }
-            write_expr(out, inner, depth + 1);
+            write_expr(out, inner, depth + 1, NumStyle::Auto, false);
             if need_paren {
                 out.push(')');
             }
         }
         Expr::Binary(op, a, b) => {
-            let lparen = needs_child_paren(a, *op);
+            let child_style_rhs = match op {
+                BinOp::Shl
+                | BinOp::Shr
+                | BinOp::AShr
+                | BinOp::SDiv
+                | BinOp::UDiv
+                | BinOp::SMod
+                | BinOp::UMod
+                | BinOp::Mul => NumStyle::Decimal,
+                BinOp::And | BinOp::Or => NumStyle::HexMaskOrAddr,
+                BinOp::Add | BinOp::Sub if ptr_arith => NumStyle::HexMaskOrAddr,
+                _ => NumStyle::Auto,
+            };
+            let lparen = needs_child_paren(a, *op, true);
             if lparen {
                 out.push('(');
             }
-            write_expr(out, a, depth + 1);
+            let pass_ptr_l = ptr_arith && matches!(op, BinOp::Add | BinOp::Sub);
+            write_expr(out, a, depth + 1, NumStyle::Auto, pass_ptr_l);
             if lparen {
                 out.push(')');
             }
             let _ = write!(out, " {} ", op.symbol());
-            let rparen = needs_child_paren(b, *op);
+            let rparen = needs_child_paren(b, *op, false);
             if rparen {
                 out.push('(');
             }
-            write_expr(out, b, depth + 1);
+            write_expr(out, b, depth + 1, child_style_rhs, false);
             if rparen {
                 out.push(')');
             }
         }
         Expr::Ternary { cond, t, f } => {
             out.push('(');
-            write_expr(out, cond, depth + 1);
+            write_expr(out, cond, depth + 1, NumStyle::Decimal, false);
             out.push_str(" ? ");
-            write_expr(out, t, depth + 1);
+            write_expr(out, t, depth + 1, NumStyle::Auto, false);
             out.push_str(" : ");
-            write_expr(out, f, depth + 1);
+            write_expr(out, f, depth + 1, NumStyle::Auto, false);
             out.push(')');
         }
         Expr::Call { target, args, .. } => {
@@ -413,17 +522,44 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_expr(out, a, depth + 1);
+                write_expr(out, a, depth + 1, NumStyle::Auto, false);
             }
             out.push(')');
         }
     }
 }
 
-fn needs_child_paren(child: &Expr, parent_op: BinOp) -> bool {
+fn op_precedence(op: BinOp) -> u8 {
+    match op {
+        BinOp::Mul | BinOp::MulWideS | BinOp::MulWideU | BinOp::SDiv | BinOp::UDiv | BinOp::SMod | BinOp::UMod => 6,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Shl | BinOp::Shr | BinOp::AShr => 4,
+        BinOp::Eq | BinOp::Ne | BinOp::SLt | BinOp::SLe | BinOp::SGt | BinOp::SGe | BinOp::ULt | BinOp::ULe | BinOp::UGt | BinOp::UGe => 3,
+        BinOp::And => 2,
+        BinOp::Xor => 1,
+        BinOp::Or => 0,
+    }
+}
+
+fn needs_child_paren(child: &Expr, parent_op: BinOp, is_left: bool) -> bool {
     match child {
-        Expr::Binary(cop, _, _) => !(*cop == parent_op && matches!(cop, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or))
-            && !parent_op.is_cmp(),
+        Expr::Binary(cop, _, _) => {
+            let p_prec = op_precedence(parent_op);
+            let c_prec = op_precedence(*cop);
+            if c_prec < p_prec {
+                return true;
+            }
+            if c_prec == p_prec {
+                if !is_left && !matches!(parent_op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor) {
+                    return true;
+                }
+                // Show explicit clarity when mixing bitwise ops with add inside XOR, or div/mod with mul
+                if matches!(parent_op, BinOp::Xor | BinOp::And | BinOp::Or) && *cop != parent_op {
+                    return true;
+                }
+            }
+            false
+        }
         Expr::Ternary { .. } => true,
         _ => false,
     }
@@ -489,8 +625,8 @@ fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
                 for st in stmts {
                     match st {
                         Stmt::Assign { dst, src, .. } => {
-                            if let LVal::Var(v) = dst {
-                                set.insert(*v);
+                            if let LVal::Var { id, .. } = dst {
+                                set.insert(*id);
                             } else if let LVal::Field { base, .. } = dst {
                                 collect_locals_expr(base, set);
                             } else if let LVal::Mem { addr, .. } = dst {
@@ -499,8 +635,8 @@ fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
                             collect_locals_expr(src, set);
                         }
                         Stmt::Call { ret_var, args, .. } => {
-                            if let Some(v) = ret_var {
-                                set.insert(*v);
+                            if let Some((id, _)) = ret_var {
+                                set.insert(*id);
                             }
                             for a in args {
                                 collect_locals_expr(a, set);
@@ -546,8 +682,8 @@ fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
 
 fn collect_locals_expr(expr: &Expr, set: &mut BTreeSet<u32>) {
     match expr {
-        Expr::Var(v) => {
-            set.insert(*v);
+        Expr::Var { id, .. } => {
+            set.insert(*id);
         }
         Expr::Field { base, .. } | Expr::Load { addr: base, .. } | Expr::Unary(_, base) => {
             collect_locals_expr(base, set);
