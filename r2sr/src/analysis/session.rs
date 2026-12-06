@@ -3,8 +3,8 @@
 use crate::analysis::functions::{discover_functions, find_containing_function, FunctionEntry};
 use crate::analysis::strings::{scan_strings, StringEntry};
 use crate::analysis::xrefs::{describe_data_target, find_xrefs_to, inspect_function_flow};
-use crate::arch::decode_instruction;
-use crate::binary::elf::{ElfBinary, SymbolInfo, SymbolKind};
+use crate::arch::{decode_instruction_ex, DecodedInsn};
+use crate::binary::elf::{ArmMode, ElfBinary, SymbolInfo, SymbolKind};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -307,7 +307,23 @@ impl AnalysisSession {
             if file_off >= self.mmap.len() {
                 break;
             }
-            let dec = decode_instruction(self.elf.arch, cur_va, &self.mmap[file_off..]);
+            let arm_mode = self.elf.arm_mode_at(cur_va);
+            let dec = if arm_mode == ArmMode::Data {
+                let max_data = self
+                    .elf
+                    .next_arm_map_va(cur_va)
+                    .map(|n| n.saturating_sub(cur_va) as usize)
+                    .unwrap_or(4);
+                DecodedInsn::data_item(cur_va, &self.mmap[file_off..], self.elf.is_le, max_data)
+            } else {
+                decode_instruction_ex(
+                    self.elf.arch,
+                    cur_va,
+                    &self.mmap[file_off..],
+                    self.elf.is_le,
+                    arm_mode == ArmMode::Thumb,
+                )
+            };
             if let Some((rd, page)) = dec.adrp_reg {
                 adrp_pages[(rd & 31) as usize] = Some((page, idx));
             }
@@ -367,7 +383,7 @@ impl AnalysisSession {
                 row_kind
             ));
 
-            let step = dec.len.max(2) as usize;
+            let step = dec.len.max(1) as usize;
             pos += step;
             cur_va = cur_va.wrapping_add(step as u64);
         }

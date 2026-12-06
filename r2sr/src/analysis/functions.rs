@@ -1,6 +1,6 @@
 //! 3-layer ELF function discovery (symbols/PLT, unwind tables, call targets & prologues).
 
-use crate::arch::{arm32, arm64};
+use crate::arch::{scan_instructions, DecodedInsn};
 use crate::binary::elf::{read_u32, Arch, ElfBinary, SymbolKind};
 use std::collections::BTreeMap;
 
@@ -95,70 +95,40 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     if let Some((text_va, start_off, len)) = elf.text_range() {
         let end_off = start_off.saturating_add(len).min(data.len());
         text_end_va = text_va.saturating_add((end_off - start_off) as u64);
-        let mut off = start_off;
-        while off + 4 <= end_off {
-            let va = text_va + (off - start_off) as u64;
-            let w = read_u32(data, off).unwrap_or(0);
-            match elf.arch {
-                Arch::AArch64 => {
-                    if let Some(target) = arm64::fast_a64_bl_target(va, w) {
-                        if target >= text_va && target < text_end_va {
+        for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
+            let slice = &data[s_off..e_off];
+            scan_instructions(elf.arch, elf.is_le, is_thumb, slice, reg_va, |dec| {
+                if dec.is_call {
+                    if let Some(target) = dec.branch_target {
+                        let norm = if elf.arch == Arch::Arm { target & !1 } else { target };
+                        if norm >= text_va && norm < text_end_va {
                             insert_candidate(
                                 &mut map,
                                 FunctionEntry {
-                                    va: target,
+                                    va: norm,
                                     size: 0,
-                                    name: format!("sub_{target:X}"),
+                                    name: format!("sub_{norm:X}"),
                                     source: FunctionSource::CallTarget,
                                     is_named: false,
                                 },
                             );
                         }
                     }
-                    if arm64::is_a64_prologue(w) {
-                        insert_candidate(
-                            &mut map,
-                            FunctionEntry {
-                                va,
-                                size: 0,
-                                name: format!("sub_{va:X}"),
-                                source: FunctionSource::Prologue,
-                                is_named: false,
-                            },
-                        );
-                    }
                 }
-                Arch::Arm32 => {
-                    if let Some((target, true)) = arm32::fast_a32_branch_target(va, w) {
-                        if target >= text_va && target < text_end_va {
-                            insert_candidate(
-                                &mut map,
-                                FunctionEntry {
-                                    va: target & !1,
-                                    size: 0,
-                                    name: format!("sub_{:X}", target & !1),
-                                    source: FunctionSource::CallTarget,
-                                    is_named: false,
-                                },
-                            );
-                        }
-                    }
-                    if arm32::is_a32_prologue(w) {
-                        insert_candidate(
-                            &mut map,
-                            FunctionEntry {
-                                va,
-                                size: 0,
-                                name: format!("sub_{va:X}"),
-                                source: FunctionSource::Prologue,
-                                is_named: false,
-                            },
-                        );
-                    }
+                if is_basic_prologue(elf.arch, elf.is_le, is_thumb, dec) {
+                    insert_candidate(
+                        &mut map,
+                        FunctionEntry {
+                            va: dec.va,
+                            size: 0,
+                            name: format!("sub_{:X}", dec.va),
+                            source: FunctionSource::Prologue,
+                            is_named: false,
+                        },
+                    );
                 }
-                _ => break,
-            }
-            off += 4;
+                true
+            });
         }
     }
 
@@ -176,6 +146,29 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         }
     }
     list
+}
+
+fn is_basic_prologue(arch: Arch, is_le: bool, is_thumb: bool, dec: &DecodedInsn) -> bool {
+    match arch {
+        Arch::AArch64 if dec.len == 4 => {
+            if let Ok(w) = read_u32(&dec.raw, 0, is_le) {
+                (w & 0xFFC0_7FFF) == 0xA980_7BFD || (w & 0xFFFF_FC1F) == 0xD100_03FF
+            } else {
+                false
+            }
+        }
+        Arch::Arm if !is_thumb && dec.len == 4 => {
+            if let Ok(w) = read_u32(&dec.raw, 0, is_le) {
+                (w & 0xFFFF_0000) == 0xE92D_0000 && (w & 0x4000) != 0
+            } else {
+                false
+            }
+        }
+        Arch::Arm if is_thumb => {
+            dec.mnemonic == "push" && dec.operands.contains("lr")
+        }
+        _ => false,
+    }
 }
 
 fn insert_candidate(map: &mut BTreeMap<u64, FunctionEntry>, candidate: FunctionEntry) {
@@ -253,6 +246,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            arm_map: vec![],
         };
 
         let funcs = discover_functions(&bytes, &elf);

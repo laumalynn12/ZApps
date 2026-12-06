@@ -1,7 +1,7 @@
 //! Bitwise zero-alloc Xref scanner (Called By / Xrefs To) and per-function flow analyzer (Calls To / Data Refs).
 
-use crate::arch::{arm32, arm64, decode_instruction};
-use crate::binary::elf::{read_u32, Arch, ElfBinary};
+use crate::arch::{decode_instruction_ex, scan_instructions};
+use crate::binary::elf::{read_u32, Arch, ArmMode, ElfBinary};
 use crate::analysis::functions::{find_containing_function, FunctionEntry};
 use crate::analysis::strings::StringEntry;
 use std::collections::{HashMap, HashSet};
@@ -39,149 +39,87 @@ pub fn find_xrefs_to(
         return (out, 0);
     };
     let end_off = start_off.saturating_add(len).min(data.len());
+    let norm_target = if elf.arch == Arch::Arm { target_va & !1 } else { target_va };
     let target_page = target_va & !0xFFF;
 
-    // Sliding stack-only ADRP tracker: [Option<(page_va, insn_idx)>; 32]
-    let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
-    let mut movw_vals: [Option<(u32, usize)>; 16] = [None; 16];
+    for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
+        let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
+        let mut insn_idx = 0usize;
+        scan_instructions(elf.arch, elf.is_le, is_thumb, &data[s_off..e_off], reg_va, |dec| {
+            let va = dec.va;
 
-    let mut off = start_off;
-    let mut insn_idx = 0usize;
-    while off + 4 <= end_off {
-        let va = text_va + (off - start_off) as u64;
-        let w = read_u32(data, off).unwrap_or(0);
+            if let Some(bt) = dec.branch_target {
+                let norm_bt = if elf.arch == Arch::Arm { bt & !1 } else { bt };
+                if norm_bt == norm_target {
+                    total += 1;
+                    if out.len() < MAX_XREF_HITS {
+                        out.push(make_caller_record(
+                            funcs,
+                            va,
+                            target_va,
+                            if dec.is_call { "CALL" } else { "JUMP" },
+                            "CODE",
+                        ));
+                    }
+                }
+            }
 
-        match elf.arch {
-            Arch::AArch64 => {
-                // 1. Direct code branches / calls.
-                if let Some((b_target, is_call)) = arm64::fast_a64_branch_target(va, w) {
-                    if b_target == target_va {
+            if let Some((rd, page)) = dec.adrp_reg {
+                adrp_pages[(rd & 31) as usize] = Some((page, insn_idx));
+            } else if let Some((_, rn, imm)) = dec.add_imm_pair {
+                if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
+                    if insn_idx - aidx <= ADRP_WINDOW_INSNS
+                        && page == target_page
+                        && (page as i64).wrapping_add(imm) as u64 == target_va
+                    {
                         total += 1;
                         if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(
-                                funcs,
-                                va,
-                                target_va,
-                                if is_call { "CALL (BL)" } else { "JUMP (B)" },
-                                "CODE",
-                            ));
+                            out.push(make_caller_record(funcs, va, target_va, "ADRP+ADD", "DATA"));
                         }
                     }
                 }
-
-                // 2. ADR direct literal/code ref.
-                if (w & 0x9F00_0000) == 0x1000_0000 {
-                    let dec = arm64::decode_a64(va, w);
-                    if dec.literal_va == Some(target_va) {
+            } else if let Some((rn, imm)) = dec.mem_base_imm {
+                if let Some((page, aidx)) = adrp_pages[(rn & 31) as usize] {
+                    if insn_idx - aidx <= ADRP_WINDOW_INSNS
+                        && page == target_page
+                        && (page as i64).wrapping_add(imm) as u64 == target_va
+                    {
                         total += 1;
                         if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(funcs, va, target_va, "ADR", "DATA"));
-                        }
-                    }
-                }
-
-                // 3. ADRP + ADD/LDR pair tracking (0 heap alloc).
-                if (w & 0x9F00_0000) == 0x9000_0000 {
-                    let rd = (w & 0x1F) as usize;
-                    let immlo = ((w >> 29) & 0x3) as i64;
-                    let immhi = ((w >> 5) & 0x7_FFFF) as i64;
-                    let mut imm = (immhi << 2) | immlo;
-                    if (imm & (1 << 20)) != 0 {
-                        imm |= !((1 << 21) - 1);
-                    }
-                    let page = ((va & !0xFFF) as i64).wrapping_add(imm << 12) as u64;
-                    adrp_pages[rd] = Some((page, insn_idx));
-                } else if (w & 0x9F80_0000) == 0x9100_0000 {
-                    // ADD Xd, Xn, #imm12
-                    let rn = ((w >> 5) & 0x1F) as usize;
-                    if let Some((page, idx)) = adrp_pages[rn] {
-                        if insn_idx - idx <= ADRP_WINDOW_INSNS && page == target_page {
-                            let shift = if ((w >> 22) & 0x3) == 1 { 12 } else { 0 };
-                            let eff = page.wrapping_add((((w >> 10) & 0xFFF) as u64) << shift);
-                            if eff == target_va {
-                                total += 1;
-                                if out.len() < MAX_XREF_HITS {
-                                    out.push(make_caller_record(funcs, va, target_va, "ADRP+ADD", "DATA"));
-                                }
-                            }
-                        }
-                    }
-                } else if (w & 0x3B00_0000) == 0x3900_0000 {
-                    // LDR/STR unsigned imm offset [Xn, #off]
-                    let rn = ((w >> 5) & 0x1F) as usize;
-                    if let Some((page, idx)) = adrp_pages[rn] {
-                        if insn_idx - idx <= ADRP_WINDOW_INSNS && page == target_page {
-                            let size = (w >> 30) & 0x3;
-                            let is_simd = (w & 0x0400_0000) != 0;
-                            let opc = (w >> 22) & 0x3;
-                            let scale = if is_simd && opc >= 2 { 4 } else { size };
-                            let eff = page.wrapping_add((((w >> 10) & 0xFFF) as u64) << scale);
-                            if eff == target_va {
-                                total += 1;
-                                if out.len() < MAX_XREF_HITS {
-                                    out.push(make_caller_record(funcs, va, target_va, "ADRP+MEM", "DATA"));
-                                }
-                            }
+                            out.push(make_caller_record(funcs, va, target_va, "ADRP+MEM", "DATA"));
                         }
                     }
                 }
             }
-            Arch::Arm32 => {
-                if let Some((b_target, is_call)) = arm32::fast_a32_branch_target(va, w) {
-                    if (b_target & !1) == target_va {
-                        total += 1;
-                        if out.len() < MAX_XREF_HITS {
-                            out.push(make_caller_record(
-                                funcs,
-                                va,
-                                target_va,
-                                if is_call { "BL" } else { "B" },
-                                "CODE",
-                            ));
-                        }
-                    }
-                }
-                // LDR Rt, [PC, #off] pointer lookup into literal pool.
-                if (w & 0x0F7F_0000) == 0x051F_0000 {
-                    let u = (w & 0x0080_0000) != 0;
-                    let off12 = (w & 0xFFF) as i64;
-                    let pool_va = ((va as i64) + 8 + if u { off12 } else { -off12 }) as u64;
-                    if let Some(pool_file_off) = elf.va_to_offset(pool_va) {
-                        if let Ok(ptr_val) = read_u32(data, pool_file_off) {
-                            if (ptr_val as u64) == target_va {
-                                total += 1;
-                                if out.len() < MAX_XREF_HITS {
-                                    out.push(make_caller_record(funcs, va, target_va, "LDR [PC]", "DATA"));
-                                }
+
+            if let Some(lit) = dec.literal_va {
+                let mut matched_tag: Option<&'static str> = None;
+                if lit == target_va {
+                    matched_tag = Some(if matches!(elf.arch, Arch::X86 | Arch::X86_64) {
+                        "RIP-REL"
+                    } else {
+                        "ADR"
+                    });
+                } else if elf.arch == Arch::Arm {
+                    if let Some(pool_off) = elf.va_to_offset(lit) {
+                        if let Ok(ptr_val) = read_u32(data, pool_off, elf.is_le) {
+                            if (ptr_val as u64) == target_va || (ptr_val as u64 & !1) == norm_target {
+                                matched_tag = Some("LDR [PC]");
                             }
                         }
                     }
                 }
-                // MOVW / MOVT 32-bit constant pair.
-                if (w & 0x0FB0_0000) == 0x0300_0000 {
-                    let is_top = (w & 0x0040_0000) != 0;
-                    let rd = ((w >> 12) & 0xF) as usize;
-                    let imm16 = (((w >> 16) & 0xF) << 12) | (w & 0xFFF);
-                    if !is_top {
-                        movw_vals[rd] = Some((imm16, insn_idx));
-                    } else if let Some((lo, idx)) = movw_vals[rd] {
-                        if insn_idx - idx <= 8 {
-                            let val = ((imm16 << 16) | lo) as u64;
-                            if val == target_va {
-                                total += 1;
-                                if out.len() < MAX_XREF_HITS {
-                                    out.push(make_caller_record(funcs, va, target_va, "MOVW+MOVT", "DATA"));
-                                }
-                            }
-                        }
+                if let Some(tag) = matched_tag {
+                    total += 1;
+                    if out.len() < MAX_XREF_HITS {
+                        out.push(make_caller_record(funcs, va, target_va, tag, "DATA"));
                     }
                 }
             }
-            _ => break,
-        }
 
-        off += 4;
-        insn_idx += 1;
+            insn_idx += 1;
+            true
+        });
     }
 
     (out, total)
@@ -222,9 +160,17 @@ pub fn inspect_function_flow(
     let mut pos = 0usize;
     let mut idx = 0usize;
 
-    while pos + 4 <= max_bytes {
+    while pos < max_bytes {
         let va = start_va + pos as u64;
-        let dec = decode_instruction(elf.arch, va, &data[start_off + pos..]);
+        let arm_mode = elf.arm_mode_at(va);
+        if arm_mode == ArmMode::Data {
+            let next_map = elf.next_arm_map_va(va).unwrap_or(end_va);
+            let skip = next_map.saturating_sub(va).min((max_bytes - pos) as u64).max(1) as usize;
+            pos += skip;
+            continue;
+        }
+        let is_thumb = arm_mode == ArmMode::Thumb;
+        let dec = decode_instruction_ex(elf.arch, va, &data[start_off + pos..], elf.is_le, is_thumb);
 
         if let Some((rd, page)) = dec.adrp_reg {
             adrp_pages[(rd & 31) as usize] = Some((page, idx));
@@ -281,7 +227,7 @@ pub fn inspect_function_flow(
             }
         }
 
-        pos += dec.len.max(2) as usize;
+        pos += dec.len.max(1) as usize;
         idx += 1;
     }
 
@@ -384,6 +330,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            arm_map: vec![],
         };
         let funcs = vec![
             FunctionEntry { va: 0x1000, size: 0x14, name: "caller_fn".to_string(), source: FunctionSource::Symbol, is_named: true },
@@ -399,5 +346,62 @@ mod tests {
         assert_eq!(call_total, 1);
         assert_eq!(call_hits[0].site_va, 0x100C);
         assert_eq!(call_hits[0].label, "caller_fn+0xC");
+    }
+
+    #[test]
+    fn finds_arm_pc_literal_and_skips_dollar_d_pool() {
+        use crate::binary::elf::ArmMapEntry;
+        // 0x1000: ldr r0, [pc, #0]  -> reads literal at 0x1008 (0x5000)
+        // 0x1004: bx lr
+        // 0x1008 ($d): 0x00005000
+        // 0x100C ($d): 0xEB000001 (would look like `bl 0x1018` if mistakenly decoded!)
+        let words = [0xE59F_0000u32, 0xE12F_FF1E, 0x0000_5000, 0xEB00_0001];
+        let mut bytes = Vec::new();
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let elf = ElfBinary {
+            is_64: false,
+            is_le: true,
+            arch: Arch::Arm,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: false,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            arm_map: vec![
+                ArmMapEntry { va: 0x1000, mode: ArmMode::Arm, priority: 3 },
+                ArmMapEntry { va: 0x1008, mode: ArmMode::Data, priority: 3 },
+            ],
+        };
+        let funcs = vec![FunctionEntry {
+            va: 0x1000,
+            size: 8,
+            name: "arm_fn".to_string(),
+            source: FunctionSource::Symbol,
+            is_named: true,
+        }];
+
+        let (lit_hits, lit_total) = find_xrefs_to(&bytes, &elf, &funcs, 0x5000);
+        assert_eq!(lit_total, 1);
+        assert_eq!(lit_hits[0].site_va, 0x1000);
+        assert_eq!(lit_hits[0].op, "LDR [PC]");
+
+        // Must NOT treat 0x100C ($d word) as `bl 0x1018`.
+        let (_, bogus_total) = find_xrefs_to(&bytes, &elf, &funcs, 0x1018);
+        assert_eq!(bogus_total, 0);
     }
 }

@@ -3,25 +3,97 @@
 use crate::binary::demangle::demangle_symbol;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arch {
     AArch64,
-    Arm32,
+    Arm,
     X86,
     X86_64,
+    Mips32,
+    Mips64,
+    Ppc32,
+    Ppc64,
+    RiscV32,
+    RiscV64,
+    Sparc,
+    Sparc64,
+    SystemZ,
+    SuperH,
+    M68k,
+    Bpf,
     Unknown(u16),
 }
 
 impl Arch {
+    pub fn from_elf(e_machine: u16, is_64: bool) -> Self {
+        match e_machine {
+            0xB7 => Arch::AArch64,
+            0x28 => Arch::Arm,
+            0x03 => Arch::X86,
+            0x3E => Arch::X86_64,
+            0x08 | 0x0A => if is_64 { Arch::Mips64 } else { Arch::Mips32 },
+            0x14 => Arch::Ppc32,
+            0x15 => Arch::Ppc64,
+            0xF3 => if is_64 { Arch::RiscV64 } else { Arch::RiscV32 },
+            0x02 | 0x12 => Arch::Sparc,
+            0x2B => Arch::Sparc64,
+            0x16 => Arch::SystemZ,
+            0x2A => Arch::SuperH,
+            0x04 => Arch::M68k,
+            0xF7 => Arch::Bpf,
+            other => Arch::Unknown(other),
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Arch::AArch64 => "ARM64 (AArch64)",
-            Arch::Arm32 => "ARMv7 (32-bit)",
+            Arch::Arm => "ARM (32-bit)",
             Arch::X86 => "x86",
             Arch::X86_64 => "x86_64",
+            Arch::Mips32 => "MIPS32",
+            Arch::Mips64 => "MIPS64",
+            Arch::Ppc32 => "PowerPC",
+            Arch::Ppc64 => "PowerPC64",
+            Arch::RiscV32 => "RISC-V 32",
+            Arch::RiscV64 => "RISC-V 64",
+            Arch::Sparc => "SPARC",
+            Arch::Sparc64 => "SPARC64",
+            Arch::SystemZ => "SystemZ (s390x)",
+            Arch::SuperH => "SuperH",
+            Arch::M68k => "Motorola 68k",
+            Arch::Bpf => "eBPF",
             Arch::Unknown(_) => "Unknown Arch",
         }
     }
+
+    pub fn default_bits(self) -> u8 {
+        match self {
+            Arch::AArch64
+            | Arch::X86_64
+            | Arch::Mips64
+            | Arch::Ppc64
+            | Arch::RiscV64
+            | Arch::Sparc64
+            | Arch::SystemZ
+            | Arch::Bpf => 64,
+            _ => 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmMode {
+    Arm,
+    Thumb,
+    Data,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmMapEntry {
+    pub va: u64,
+    pub mode: ArmMode,
+    pub priority: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +167,7 @@ pub struct ElfBinary {
     pub symbols: Vec<SymbolInfo>,
     pub plt_by_va: HashMap<u64, String>,
     pub unwind_funcs: Vec<UnwindFunc>,
+    pub arm_map: Vec<ArmMapEntry>,
 }
 
 const PT_LOAD: u32 = 1;
@@ -119,45 +192,44 @@ impl ElfBinary {
             2 => false,
             d => return Err(format!("Unsupported ELF endianness: {d}")),
         };
-        if !is_le {
-            return Err("Big-endian ELF binaries are not supported.".to_string());
-        }
 
-        let e_type = read_u16(data, 16)?;
-        let e_machine = read_u16(data, 18)?;
-        let arch = match e_machine {
-            0xB7 => Arch::AArch64,
-            0x28 => Arch::Arm32,
-            0x3E => Arch::X86_64,
-            0x03 => Arch::X86,
-            other => Arch::Unknown(other),
-        };
+        let e_type = read_u16(data, 16, is_le)?;
+        let e_machine = read_u16(data, 18, is_le)?;
+        let arch = Arch::from_elf(e_machine, is_64);
 
-        let (entry_va, phoff, shoff, phentsize, phnum, shentsize, shnum, shstrndx) = if is_64 {
+        let (raw_entry, phoff, shoff, phentsize, phnum, shentsize, shnum, shstrndx) = if is_64 {
             if data.len() < 64 {
                 return Err("Truncated ELF64 header.".to_string());
             }
             (
-                read_u64(data, 24)?,
-                read_u64(data, 32)?,
-                read_u64(data, 40)?,
-                read_u16(data, 54)? as u64,
-                read_u16(data, 56)? as usize,
-                read_u16(data, 58)? as u64,
-                read_u16(data, 60)? as usize,
-                read_u16(data, 62)? as usize,
+                read_u64(data, 24, is_le)?,
+                read_u64(data, 32, is_le)?,
+                read_u64(data, 40, is_le)?,
+                read_u16(data, 54, is_le)? as u64,
+                read_u16(data, 56, is_le)? as usize,
+                read_u16(data, 58, is_le)? as u64,
+                read_u16(data, 60, is_le)? as usize,
+                read_u16(data, 62, is_le)? as usize,
             )
         } else {
             (
-                read_u32(data, 24)? as u64,
-                read_u32(data, 28)? as u64,
-                read_u32(data, 32)? as u64,
-                read_u16(data, 42)? as u64,
-                read_u16(data, 44)? as usize,
-                read_u16(data, 46)? as u64,
-                read_u16(data, 48)? as usize,
-                read_u16(data, 50)? as usize,
+                read_u32(data, 24, is_le)? as u64,
+                read_u32(data, 28, is_le)? as u64,
+                read_u32(data, 32, is_le)? as u64,
+                read_u16(data, 42, is_le)? as u64,
+                read_u16(data, 44, is_le)? as usize,
+                read_u16(data, 46, is_le)? as u64,
+                read_u16(data, 48, is_le)? as usize,
+                read_u16(data, 50, is_le)? as usize,
             )
+        };
+        let mut arm_map: Vec<ArmMapEntry> = Vec::new();
+        let entry_va = if arch == Arch::Arm && raw_entry != 0 {
+            let mode = if (raw_entry & 1) != 0 { ArmMode::Thumb } else { ArmMode::Arm };
+            arm_map.push(ArmMapEntry { va: raw_entry & !1, mode, priority: 1 });
+            raw_entry & !1
+        } else {
+            raw_entry
         };
 
         let mut segments = Vec::with_capacity(phnum.min(64));
@@ -169,21 +241,21 @@ impl ElfBinary {
                 }
                 let seg = if is_64 {
                     SegmentInfo {
-                        p_type: read_u32(data, off)?,
-                        flags: read_u32(data, off + 4)?,
-                        offset: read_u64(data, off + 8)?,
-                        vaddr: read_u64(data, off + 16)?,
-                        filesz: read_u64(data, off + 32)?,
-                        memsz: read_u64(data, off + 40)?,
+                        p_type: read_u32(data, off, is_le)?,
+                        flags: read_u32(data, off + 4, is_le)?,
+                        offset: read_u64(data, off + 8, is_le)?,
+                        vaddr: read_u64(data, off + 16, is_le)?,
+                        filesz: read_u64(data, off + 32, is_le)?,
+                        memsz: read_u64(data, off + 40, is_le)?,
                     }
                 } else {
                     SegmentInfo {
-                        p_type: read_u32(data, off)?,
-                        offset: read_u32(data, off + 4)? as u64,
-                        vaddr: read_u32(data, off + 8)? as u64,
-                        filesz: read_u32(data, off + 16)? as u64,
-                        memsz: read_u32(data, off + 20)? as u64,
-                        flags: read_u32(data, off + 24)?,
+                        p_type: read_u32(data, off, is_le)?,
+                        offset: read_u32(data, off + 4, is_le)? as u64,
+                        vaddr: read_u32(data, off + 8, is_le)? as u64,
+                        filesz: read_u32(data, off + 16, is_le)? as u64,
+                        memsz: read_u32(data, off + 20, is_le)? as u64,
+                        flags: read_u32(data, off + 24, is_le)?,
                     }
                 };
                 segments.push(seg);
@@ -199,25 +271,25 @@ impl ElfBinary {
                 }
                 let sec = if is_64 {
                     RawSection {
-                        sh_name: read_u32(data, off)?,
-                        sh_type: read_u32(data, off + 4)?,
-                        flags: read_u64(data, off + 8)?,
-                        addr: read_u64(data, off + 16)?,
-                        offset: read_u64(data, off + 24)?,
-                        size: read_u64(data, off + 32)?,
-                        link: read_u32(data, off + 40)?,
-                        entsize: read_u64(data, off + 56)?,
+                        sh_name: read_u32(data, off, is_le)?,
+                        sh_type: read_u32(data, off + 4, is_le)?,
+                        flags: read_u64(data, off + 8, is_le)?,
+                        addr: read_u64(data, off + 16, is_le)?,
+                        offset: read_u64(data, off + 24, is_le)?,
+                        size: read_u64(data, off + 32, is_le)?,
+                        link: read_u32(data, off + 40, is_le)?,
+                        entsize: read_u64(data, off + 56, is_le)?,
                     }
                 } else {
                     RawSection {
-                        sh_name: read_u32(data, off)?,
-                        sh_type: read_u32(data, off + 4)?,
-                        flags: read_u32(data, off + 8)? as u64,
-                        addr: read_u32(data, off + 12)? as u64,
-                        offset: read_u32(data, off + 16)? as u64,
-                        size: read_u32(data, off + 20)? as u64,
-                        link: read_u32(data, off + 24)?,
-                        entsize: read_u32(data, off + 36)? as u64,
+                        sh_name: read_u32(data, off, is_le)?,
+                        sh_type: read_u32(data, off + 4, is_le)?,
+                        flags: read_u32(data, off + 8, is_le)? as u64,
+                        addr: read_u32(data, off + 12, is_le)? as u64,
+                        offset: read_u32(data, off + 16, is_le)? as u64,
+                        size: read_u32(data, off + 20, is_le)? as u64,
+                        link: read_u32(data, off + 24, is_le)?,
+                        entsize: read_u32(data, off + 36, is_le)? as u64,
                     }
                 };
                 raw_sections.push(sec);
@@ -268,19 +340,19 @@ impl ElfBinary {
                 let base = idx * entsize;
                 let (st_name, info, shndx, value, size) = if is_64 {
                     (
-                        read_u32(sym_bytes, base)?,
+                        read_u32(sym_bytes, base, is_le)?,
                         sym_bytes[base + 4],
-                        read_u16(sym_bytes, base + 6)?,
-                        read_u64(sym_bytes, base + 8)?,
-                        read_u64(sym_bytes, base + 16)?,
+                        read_u16(sym_bytes, base + 6, is_le)?,
+                        read_u64(sym_bytes, base + 8, is_le)?,
+                        read_u64(sym_bytes, base + 16, is_le)?,
                     )
                 } else {
                     (
-                        read_u32(sym_bytes, base)?,
+                        read_u32(sym_bytes, base, is_le)?,
                         sym_bytes[base + 12],
-                        read_u16(sym_bytes, base + 14)?,
-                        read_u32(sym_bytes, base + 4)? as u64,
-                        read_u32(sym_bytes, base + 8)? as u64,
+                        read_u16(sym_bytes, base + 14, is_le)?,
+                        read_u32(sym_bytes, base + 4, is_le)? as u64,
+                        read_u32(sym_bytes, base + 8, is_le)? as u64,
                     )
                 };
 
@@ -289,6 +361,12 @@ impl ElfBinary {
                     dynsym_names.push(raw.clone());
                 }
                 if raw.is_empty() {
+                    continue;
+                }
+                if let Some(mode) = mapping_symbol_mode(arch, &raw) {
+                    if shndx != 0 && value != 0 {
+                        arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 3 });
+                    }
                     continue;
                 }
                 let sym_type = info & 0x0F;
@@ -306,10 +384,18 @@ impl ElfBinary {
                     SymbolKind::Export
                 };
 
+                let norm_va = if arch == Arch::Arm && matches!(sym_type, 2 | 10) && shndx != 0 && value != 0 {
+                    let mode = if (value & 1) != 0 { ArmMode::Thumb } else { ArmMode::Arm };
+                    arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 2 });
+                    value & !1
+                } else {
+                    value
+                };
+
                 symbols.push(SymbolInfo {
                     display_name: demangle_symbol(&raw),
                     raw_name: raw,
-                    va: value,
+                    va: norm_va,
                     size,
                     sym_type,
                     bind,
@@ -317,6 +403,16 @@ impl ElfBinary {
                 });
             }
         }
+
+        if arch == Arch::Arm {
+            if let Some(plt) = sections.iter().find(|s| s.name == ".plt") {
+                if plt.addr != 0 {
+                    arm_map.push(ArmMapEntry { va: plt.addr, mode: ArmMode::Arm, priority: 1 });
+                }
+            }
+        }
+        arm_map.sort_by(|a, b| a.va.cmp(&b.va).then(b.priority.cmp(&a.priority)));
+        arm_map.dedup_by_key(|e| e.va);
 
         let mut bin = ElfBinary {
             is_64,
@@ -330,6 +426,7 @@ impl ElfBinary {
             symbols,
             plt_by_va: HashMap::new(),
             unwind_funcs: Vec::new(),
+            arm_map,
         };
 
         bin.resolve_plt_stubs(data, &dynsym_names);
@@ -373,6 +470,61 @@ impl ElfBinary {
 
     pub fn section_by_name(&self, name: &str) -> Option<&SectionInfo> {
         self.sections.iter().find(|s| s.name == name)
+    }
+
+    pub fn arm_mode_at(&self, va: u64) -> ArmMode {
+        if self.arm_map.is_empty() || !matches!(self.arch, Arch::Arm | Arch::AArch64) {
+            return ArmMode::Arm;
+        }
+        let idx = self.arm_map.partition_point(|e| e.va <= va);
+        if idx == 0 {
+            ArmMode::Arm
+        } else {
+            self.arm_map[idx - 1].mode
+        }
+    }
+
+    pub fn next_arm_map_va(&self, va: u64) -> Option<u64> {
+        if self.arm_map.is_empty() {
+            return None;
+        }
+        let idx = self.arm_map.partition_point(|e| e.va <= va);
+        self.arm_map.get(idx).map(|e| e.va)
+    }
+
+    pub fn code_regions(
+        &self,
+        text_va: u64,
+        start_off: usize,
+        end_off: usize,
+    ) -> Vec<(u64, usize, usize, bool)> {
+        if end_off <= start_off {
+            return Vec::new();
+        }
+        if !matches!(self.arch, Arch::Arm | Arch::AArch64) || self.arm_map.is_empty() {
+            return vec![(text_va, start_off, end_off, false)];
+        }
+        let text_len = end_off - start_off;
+        let text_end_va = text_va.saturating_add(text_len as u64);
+        let mut regions = Vec::new();
+        let mut cur_va = text_va;
+        while cur_va < text_end_va {
+            let mode = self.arm_mode_at(cur_va);
+            let next_va = self
+                .next_arm_map_va(cur_va)
+                .unwrap_or(text_end_va)
+                .clamp(cur_va.saturating_add(1), text_end_va);
+            if mode != ArmMode::Data {
+                let s_off = start_off + (cur_va - text_va) as usize;
+                let e_off = start_off + (next_va - text_va) as usize;
+                if e_off > s_off {
+                    let is_thumb = mode == ArmMode::Thumb && self.arch == Arch::Arm;
+                    regions.push((cur_va, s_off, e_off, is_thumb));
+                }
+            }
+            cur_va = next_va;
+        }
+        regions
     }
 
     pub fn text_range(&self) -> Option<(u64, usize, usize)> {
@@ -419,12 +571,12 @@ impl ElfBinary {
             for i in 0..(rel_bytes.len() / stride) {
                 let off = i * stride;
                 let (r_offset, sym_idx) = if self.is_64 {
-                    let ro = read_u64(rel_bytes, off).unwrap_or(0);
-                    let info = read_u64(rel_bytes, off + 8).unwrap_or(0);
+                    let ro = read_u64(rel_bytes, off, self.is_le).unwrap_or(0);
+                    let info = read_u64(rel_bytes, off + 8, self.is_le).unwrap_or(0);
                     (ro, (info >> 32) as usize)
                 } else {
-                    let ro = read_u32(rel_bytes, off).unwrap_or(0) as u64;
-                    let info = read_u32(rel_bytes, off + 4).unwrap_or(0);
+                    let ro = read_u32(rel_bytes, off, self.is_le).unwrap_or(0) as u64;
+                    let info = read_u32(rel_bytes, off + 4, self.is_le).unwrap_or(0);
                     (ro, (info >> 8) as usize)
                 };
                 if let Some(name) = dynsym_names.get(sym_idx) {
@@ -453,8 +605,8 @@ impl ElfBinary {
                 // Match AArch64 PLT stub pattern: ADRP X16, page; LDR X17, [X16, #off].
                 let mut pos = 0usize;
                 while pos + 12 <= plt_bytes.len() {
-                    let w0 = read_u32(plt_bytes, pos).unwrap_or(0);
-                    let w1 = read_u32(plt_bytes, pos + 4).unwrap_or(0);
+                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
                     if let Some(page) = decode_a64_adrp(plt.addr + pos as u64, w0, 16) {
                         if let Some(lo12) = decode_a64_ldr_uimm64(w1, 16) {
                             let got_va = page.wrapping_add(lo12);
@@ -477,13 +629,13 @@ impl ElfBinary {
                     pos += 4;
                 }
             }
-            Arch::Arm32 => {
-                // Match classic ARM32 PLT stub: ADD ip, pc, #imm1; ADD ip, ip, #imm2; LDR pc, [ip, #imm3]!
+            Arch::Arm => {
+                // Match classic ARM PLT stub: ADD ip, pc, #imm1; ADD ip, ip, #imm2; LDR pc, [ip, #imm3]!
                 let mut pos = 0usize;
                 while pos + 12 <= plt_bytes.len() {
-                    let w0 = read_u32(plt_bytes, pos).unwrap_or(0);
-                    let w1 = read_u32(plt_bytes, pos + 4).unwrap_or(0);
-                    let w2 = read_u32(plt_bytes, pos + 8).unwrap_or(0);
+                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
+                    let w2 = read_u32(plt_bytes, pos + 8, self.is_le).unwrap_or(0);
                     if let (Some(imm0), Some(imm1), Some(imm2)) = (
                         decode_arm32_add_pc_ip(w0),
                         decode_arm32_add_ip_ip(w1),
@@ -521,7 +673,7 @@ impl ElfBinary {
                 let mut items = Vec::with_capacity(bytes.len() / 8);
                 let mut off = 0usize;
                 while off + 8 <= bytes.len() {
-                    let w0 = read_u32(bytes, off).unwrap_or(0);
+                    let w0 = read_u32(bytes, off, self.is_le).unwrap_or(0);
                     if let Some(va) = decode_prel31(exidx.addr + off as u64, w0) {
                         items.push(va & !1);
                     }
@@ -551,7 +703,7 @@ impl ElfBinary {
         let mut cie_ptr_encs: HashMap<usize, u8> = HashMap::new();
         let mut pos = 0usize;
         while pos + 4 <= bytes.len() {
-            let len32 = read_u32(bytes, pos).unwrap_or(0);
+            let len32 = read_u32(bytes, pos, self.is_le).unwrap_or(0);
             if len32 == 0 {
                 break;
             }
@@ -559,7 +711,7 @@ impl ElfBinary {
                 if pos + 12 > bytes.len() {
                     break;
                 }
-                (read_u64(bytes, pos + 4).unwrap_or(0) as usize, 12usize)
+                (read_u64(bytes, pos + 4, self.is_le).unwrap_or(0) as usize, 12usize)
             } else {
                 (len32 as usize, 4usize)
             };
@@ -569,7 +721,7 @@ impl ElfBinary {
                 _ => break,
             };
 
-            let cie_id = read_u32(bytes, body_start).unwrap_or(0);
+            let cie_id = read_u32(bytes, body_start, self.is_le).unwrap_or(0);
             if cie_id == 0 {
                 // CIE record: extract augmentation string and 'R' pointer encoding.
                 let enc = parse_cie_fde_encoding(bytes, body_start + 4, rec_end).unwrap_or(0x00);
@@ -579,7 +731,9 @@ impl ElfBinary {
                 let cie_pos = body_start.saturating_sub(cie_id as usize);
                 let ptr_enc = cie_ptr_encs.get(&cie_pos).copied().unwrap_or(0x1B);
                 let field_off = body_start + 4;
-                if let Some((start_va, fde_size)) = decode_eh_ptr_pair(bytes, field_off, sec_va, ptr_enc, self.is_64) {
+                if let Some((start_va, fde_size)) =
+                    decode_eh_ptr_pair(bytes, field_off, sec_va, ptr_enc, self.is_64, self.is_le)
+                {
                     if start_va > 0 {
                         self.unwind_funcs.push(UnwindFunc { va: start_va, size: fde_size });
                     }
@@ -617,19 +771,42 @@ fn read_cstr(bytes: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
-pub fn read_u16(data: &[u8], off: usize) -> Result<u16, String> {
+fn mapping_symbol_mode(arch: Arch, name: &str) -> Option<ArmMode> {
+    let base = name.split('.').next().unwrap_or(name);
+    match (arch, base) {
+        (Arch::Arm, "$a") => Some(ArmMode::Arm),
+        (Arch::Arm, "$t") => Some(ArmMode::Thumb),
+        (Arch::Arm | Arch::AArch64, "$d") => Some(ArmMode::Data),
+        (Arch::AArch64, "$x") => Some(ArmMode::Arm),
+        _ => None,
+    }
+}
+
+pub fn read_u16(data: &[u8], off: usize, is_le: bool) -> Result<u16, String> {
     let b = data.get(off..off + 2).ok_or_else(|| "Unexpected EOF (u16)".to_string())?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+    Ok(if is_le {
+        u16::from_le_bytes([b[0], b[1]])
+    } else {
+        u16::from_be_bytes([b[0], b[1]])
+    })
 }
 
-pub fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
+pub fn read_u32(data: &[u8], off: usize, is_le: bool) -> Result<u32, String> {
     let b = data.get(off..off + 4).ok_or_else(|| "Unexpected EOF (u32)".to_string())?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(if is_le {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    })
 }
 
-pub fn read_u64(data: &[u8], off: usize) -> Result<u64, String> {
+pub fn read_u64(data: &[u8], off: usize, is_le: bool) -> Result<u64, String> {
     let b = data.get(off..off + 8).ok_or_else(|| "Unexpected EOF (u64)".to_string())?;
-    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Ok(if is_le {
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    } else {
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    })
 }
 
 fn decode_a64_adrp(pc: u64, w: u32, expected_rd: u32) -> Option<u64> {
@@ -744,12 +921,13 @@ fn decode_eh_ptr_pair(
     sec_va: u64,
     enc: u8,
     is_64: bool,
+    is_le: bool,
 ) -> Option<(u64, u64)> {
     let base_va = sec_va + pos as u64;
-    let (raw_start, val_size) = read_eh_raw(bytes, pos, enc, is_64)?;
+    let (raw_start, val_size) = read_eh_raw(bytes, pos, enc, is_64, is_le)?;
     let size_pos = pos + val_size;
     // FDE address range always uses absolute encoding width matching lower 4 bits.
-    let (range_val, _) = read_eh_raw(bytes, size_pos, enc & 0x0F, is_64)?;
+    let (range_val, _) = read_eh_raw(bytes, size_pos, enc & 0x0F, is_64, is_le)?;
     let start_va = match enc & 0x70 {
         0x00 => raw_start as u64,
         0x10 => (base_va as i64).wrapping_add(raw_start) as u64,
@@ -759,14 +937,14 @@ fn decode_eh_ptr_pair(
     Some((start_va, range_val.max(0) as u64))
 }
 
-fn read_eh_raw(bytes: &[u8], pos: usize, enc: u8, is_64: bool) -> Option<(i64, usize)> {
+fn read_eh_raw(bytes: &[u8], pos: usize, enc: u8, is_64: bool, is_le: bool) -> Option<(i64, usize)> {
     let fmt = enc & 0x0F;
     let actual = if fmt == 0x00 { if is_64 { 0x0C } else { 0x0B } } else { fmt };
     match actual {
-        0x02 | 0x0A => Some((read_u16(bytes, pos).ok()? as i16 as i64, 2)),
-        0x03 => Some((read_u32(bytes, pos).ok()? as i64, 4)),
-        0x0B => Some((read_u32(bytes, pos).ok()? as i32 as i64, 4)),
-        0x04 | 0x0C => Some((read_u64(bytes, pos).ok()? as i64, 8)),
+        0x02 | 0x0A => Some((read_u16(bytes, pos, is_le).ok()? as i16 as i64, 2)),
+        0x03 => Some((read_u32(bytes, pos, is_le).ok()? as i64, 4)),
+        0x0B => Some((read_u32(bytes, pos, is_le).ok()? as i32 as i64, 4)),
+        0x04 | 0x0C => Some((read_u64(bytes, pos, is_le).ok()? as i64, 8)),
         _ => None,
     }
 }
@@ -830,5 +1008,83 @@ mod tests {
         assert_eq!(elf.arch, Arch::AArch64);
         assert_eq!(elf.va_to_offset(0x1040), Some(0x40));
         assert_eq!(elf.offset_to_va(0x40), Some(0x1040));
+    }
+
+    #[test]
+    fn parses_big_endian_mips_and_arm_mapping_symbols() {
+        // Minimal big-endian MIPS32 ELF.
+        let mut be = vec![0u8; 128];
+        be[0..4].copy_from_slice(b"\x7FELF");
+        be[4] = 1; // ELF32
+        be[5] = 2; // MSB (Big-Endian)
+        be[16..18].copy_from_slice(&3u16.to_be_bytes());
+        be[18..20].copy_from_slice(&0x08u16.to_be_bytes()); // EM_MIPS
+        be[24..28].copy_from_slice(&0x400100u32.to_be_bytes());
+        let mips = ElfBinary::parse(&be).expect("parse BE MIPS32 ELF");
+        assert!(!mips.is_64);
+        assert!(!mips.is_le);
+        assert_eq!(mips.arch, Arch::Mips32);
+        assert_eq!(mips.entry_va, 0x400100);
+
+        // ARM32 mapping symbols ($a/$t/$d) + STT_FUNC bit0 without polluting user symbols.
+        // Layout: EHDR (52B) + SHDR[0..4] (4*40 = 160B at off 64) + .shstrtab + .strtab + .symtab.
+        let mut arm = vec![0u8; 512];
+        arm[0..4].copy_from_slice(b"\x7FELF");
+        arm[4] = 1;
+        arm[5] = 1;
+        arm[16..18].copy_from_slice(&3u16.to_le_bytes());
+        arm[18..20].copy_from_slice(&0x28u16.to_le_bytes()); // EM_ARM
+        arm[24..28].copy_from_slice(&0x1021u32.to_le_bytes()); // Thumb entry (bit0=1)
+        arm[32..36].copy_from_slice(&64u32.to_le_bytes()); // shoff
+        arm[46..48].copy_from_slice(&40u16.to_le_bytes()); // shentsize
+        arm[48..50].copy_from_slice(&4u16.to_le_bytes()); // shnum
+        arm[50..52].copy_from_slice(&1u16.to_le_bytes()); // shstrndx
+
+        let shstr = b"\0.shstrtab\0.strtab\0.symtab\0";
+        arm[240..240 + shstr.len()].copy_from_slice(shstr);
+        // .strtab: "\0$a\0$t.0\0$d\0thumb_fn\0"
+        let strs = b"\0$a\0$t.0\0$d\0thumb_fn\0";
+        arm[280..280 + strs.len()].copy_from_slice(strs);
+
+        // Helper to write ELF32 Shdr at slot i
+        let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, off: u32, size: u32, link: u32, ent: u32| {
+            let b = 64 + idx * 40;
+            buf[b..b + 4].copy_from_slice(&name.to_le_bytes());
+            buf[b + 4..b + 8].copy_from_slice(&ty.to_le_bytes());
+            buf[b + 16..b + 20].copy_from_slice(&off.to_le_bytes());
+            buf[b + 20..b + 24].copy_from_slice(&size.to_le_bytes());
+            buf[b + 24..b + 28].copy_from_slice(&link.to_le_bytes());
+            buf[b + 36..b + 40].copy_from_slice(&ent.to_le_bytes());
+        };
+        write_shdr(&mut arm, 1, 1, 3, 240, shstr.len() as u32, 0, 0);
+        write_shdr(&mut arm, 2, 11, 3, 280, strs.len() as u32, 0, 0);
+        // 4 Elf32_Sym entries (16B each = 64B) at offset 320, linked to section 2
+        write_shdr(&mut arm, 3, 19, 2, 320, 64, 2, 16);
+
+        let write_sym = |buf: &mut [u8], idx: usize, name: u32, val: u32, size: u32, info: u8, shndx: u16| {
+            let b = 320 + idx * 16;
+            buf[b..b + 4].copy_from_slice(&name.to_le_bytes());
+            buf[b + 4..b + 8].copy_from_slice(&val.to_le_bytes());
+            buf[b + 8..b + 12].copy_from_slice(&size.to_le_bytes());
+            buf[b + 12] = info;
+            buf[b + 14..b + 16].copy_from_slice(&shndx.to_le_bytes());
+        };
+        write_sym(&mut arm, 0, 1, 0x1000, 0, 0, 1); // $a @ 0x1000
+        write_sym(&mut arm, 1, 4, 0x1010, 0, 0, 1); // $t.0 @ 0x1010
+        write_sym(&mut arm, 2, 9, 0x1024, 0, 0, 1); // $d @ 0x1024
+        write_sym(&mut arm, 3, 12, 0x1011, 8, (1 << 4) | 2, 1); // thumb_fn STT_FUNC @ 0x1011
+
+        let parsed = ElfBinary::parse(&arm).expect("parse ARM ELF with mapping symbols");
+        assert_eq!(parsed.arch, Arch::Arm);
+        assert_eq!(parsed.entry_va, 0x1020);
+        // Only thumb_fn should remain in user symbols ($a/$t.0/$d filtered out).
+        assert_eq!(parsed.symbols.len(), 1);
+        assert_eq!(parsed.symbols[0].raw_name, "thumb_fn");
+        assert_eq!(parsed.symbols[0].va, 0x1010);
+        assert_eq!(parsed.arm_mode_at(0x1000), ArmMode::Arm);
+        assert_eq!(parsed.arm_mode_at(0x1010), ArmMode::Thumb);
+        assert_eq!(parsed.arm_mode_at(0x1020), ArmMode::Thumb);
+        assert_eq!(parsed.arm_mode_at(0x1024), ArmMode::Data);
+        assert_eq!(parsed.next_arm_map_va(0x1024), None);
     }
 }

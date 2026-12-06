@@ -1,21 +1,35 @@
-//! Shared decoded instruction structure across ARM64 and ARM32/Thumb decoders.
-
-pub mod arm32;
-pub mod arm64;
+//! Multi-architecture instruction decoder powered by Capstone.
 
 use crate::binary::elf::Arch;
+use capstone::arch::arm::{ArmCC, ArmInsn, ArmOperandType, ArmReg};
+use capstone::arch::arm64::{Arm64CC, Arm64Insn, Arm64OperandType, Arm64Reg, Arm64Shift};
+use capstone::arch::bpf::{BpfInsn, BpfOperand};
+use capstone::arch::m68k::{M68kInsn, M68kOperand};
+use capstone::arch::mips::{MipsInsn, MipsOperand};
+use capstone::arch::ppc::{PpcBc, PpcInsn, PpcOperand};
+use capstone::arch::riscv::{RiscVInsn, RiscVOperand};
+use capstone::arch::sh::{ShInsn, ShOperand};
+use capstone::arch::sparc::{SparcCC, SparcOperand};
+use capstone::arch::sysz::{SysZInsn, SysZOperand};
+use capstone::arch::x86::{X86Insn, X86OperandType, X86Reg};
+use capstone::prelude::*;
+use capstone::{Arch as CsArch, Endian, ExtraMode, InsnGroupType, Mode as CsMode, NO_EXTRA_MODE};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write;
 
 #[derive(Debug, Clone)]
 pub struct DecodedInsn {
     pub va: u64,
     pub len: u8,
-    pub raw: [u8; 4],
+    pub raw: [u8; 16],
     pub mnemonic: String,
     pub operands: String,
     pub branch_target: Option<u64>,
     pub is_call: bool,
     pub is_cond_branch: bool,
     pub is_ret: bool,
+    pub toggles_thumb: bool,
     pub adrp_reg: Option<(u8, u64)>,
     pub add_imm_pair: Option<(u8, u8, i64)>,
     pub mem_base_imm: Option<(u8, i64)>,
@@ -29,33 +43,63 @@ impl DecodedInsn {
             if i > 0 {
                 s.push(' ');
             }
-            use std::fmt::Write;
             let _ = write!(&mut s, "{:02X}", self.raw[i]);
         }
         s
     }
 
     pub fn fallback(va: u64, bytes: &[u8]) -> Self {
-        let len = bytes.len().min(4) as u8;
-        let mut raw = [0u8; 4];
+        Self::fallback_ex(Arch::AArch64, va, bytes, true, false)
+    }
+
+    pub fn fallback_ex(arch: Arch, va: u64, bytes: &[u8], is_le: bool, thumb: bool) -> Self {
+        let step = arch_fallback_step(arch, thumb).min(bytes.len()).max(1);
+        let len = step.min(16) as u8;
+        let mut raw = [0u8; 16];
         raw[..len as usize].copy_from_slice(&bytes[..len as usize]);
-        let word = if len == 4 {
-            u32::from_le_bytes(raw)
-        } else if len >= 2 {
-            u16::from_le_bytes([raw[0], raw[1]]) as u32
-        } else {
-            raw[0] as u32
-        };
+        let (mnemonic, operands) = format_raw_directive(&raw[..len as usize], is_le, true);
         DecodedInsn {
             va,
             len,
             raw,
-            mnemonic: if len == 4 { ".inst" } else { ".hword" }.to_string(),
-            operands: format!("0x{word:08X}"),
+            mnemonic: mnemonic.to_string(),
+            operands,
             branch_target: None,
             is_call: false,
             is_cond_branch: false,
             is_ret: false,
+            toggles_thumb: false,
+            adrp_reg: None,
+            add_imm_pair: None,
+            mem_base_imm: None,
+            literal_va: None,
+        }
+    }
+
+    pub fn data_item(va: u64, bytes: &[u8], is_le: bool, max_bytes: usize) -> Self {
+        let avail = bytes.len().min(max_bytes);
+        let step = if avail >= 4 && (va % 4) == 0 {
+            4
+        } else if avail >= 2 && (va % 2) == 0 {
+            2
+        } else {
+            avail.min(1)
+        };
+        let len = step.max(1).min(bytes.len()).min(16) as u8;
+        let mut raw = [0u8; 16];
+        raw[..len as usize].copy_from_slice(&bytes[..len as usize]);
+        let (mnemonic, operands) = format_raw_directive(&raw[..len as usize], is_le, false);
+        DecodedInsn {
+            va,
+            len,
+            raw,
+            mnemonic: mnemonic.to_string(),
+            operands,
+            branch_target: None,
+            is_call: false,
+            is_cond_branch: false,
+            is_ret: false,
+            toggles_thumb: false,
             adrp_reg: None,
             add_imm_pair: None,
             mem_base_imm: None,
@@ -64,33 +108,555 @@ impl DecodedInsn {
     }
 }
 
-pub fn decode_instruction(arch: Arch, va: u64, bytes: &[u8]) -> DecodedInsn {
+pub fn arch_fallback_step(arch: Arch, thumb: bool) -> usize {
     match arch {
-        Arch::AArch64 => {
-            if bytes.len() < 4 {
-                return DecodedInsn::fallback(va, bytes);
+        Arch::AArch64
+        | Arch::Mips32
+        | Arch::Mips64
+        | Arch::Ppc32
+        | Arch::Ppc64
+        | Arch::Sparc
+        | Arch::Sparc64 => 4,
+        Arch::Arm => {
+            if thumb {
+                2
+            } else {
+                4
             }
-            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            arm64::decode_a64(va, w)
         }
-        Arch::Arm32 => {
-            if bytes.len() < 4 {
-                return DecodedInsn::fallback(va, bytes);
-            }
-            let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            arm32::decode_a32(va, w)
-        }
-        _ => DecodedInsn::fallback(va, &bytes[..bytes.len().min(4)]),
+        Arch::RiscV32 | Arch::RiscV64 | Arch::SuperH | Arch::SystemZ | Arch::M68k => 2,
+        Arch::X86 | Arch::X86_64 => 1,
+        Arch::Bpf => 8,
+        Arch::Unknown(_) => 4,
     }
 }
 
-/// Trivial Capstone smoke helper used in Langkah 0 toolchain verification.
+fn format_raw_directive(slice: &[u8], is_le: bool, is_code_fallback: bool) -> (&'static str, String) {
+    match slice.len() {
+        8 => {
+            let v = if is_le {
+                u64::from_le_bytes(slice[..8].try_into().unwrap())
+            } else {
+                u64::from_be_bytes(slice[..8].try_into().unwrap())
+            };
+            (".quad", format!("0x{v:016X}"))
+        }
+        4 => {
+            let v = if is_le {
+                u32::from_le_bytes(slice[..4].try_into().unwrap())
+            } else {
+                u32::from_be_bytes(slice[..4].try_into().unwrap())
+            };
+            let mnem = if is_code_fallback { ".inst" } else { ".word" };
+            (mnem, format!("0x{v:08X}"))
+        }
+        2 => {
+            let v = if is_le {
+                u16::from_le_bytes([slice[0], slice[1]])
+            } else {
+                u16::from_be_bytes([slice[0], slice[1]])
+            };
+            let mnem = if is_code_fallback { ".hword" } else { ".short" };
+            (mnem, format!("0x{v:04X}"))
+        }
+        _ => {
+            let b = slice.first().copied().unwrap_or(0);
+            (".byte", format!("0x{b:02X}"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EngineKey {
+    arch: Arch,
+    is_le: bool,
+    thumb: bool,
+}
+
+thread_local! {
+    static ENGINE_CACHE: RefCell<HashMap<EngineKey, Option<Capstone>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn build_capstone(key: EngineKey) -> Option<Capstone> {
+    let endian = if key.is_le { Endian::Little } else { Endian::Big };
+    let res = match key.arch {
+        Arch::AArch64 => Capstone::new_raw(CsArch::ARM64, CsMode::Arm, NO_EXTRA_MODE, Some(endian)),
+        Arch::Arm => {
+            let mode = if key.thumb { CsMode::Thumb } else { CsMode::Arm };
+            Capstone::new_raw(CsArch::ARM, mode, [ExtraMode::V8].into_iter(), Some(endian))
+        }
+        Arch::X86 => Capstone::new_raw(CsArch::X86, CsMode::Mode32, NO_EXTRA_MODE, Some(Endian::Little)),
+        Arch::X86_64 => {
+            Capstone::new_raw(CsArch::X86, CsMode::Mode64, NO_EXTRA_MODE, Some(Endian::Little))
+        }
+        Arch::Mips32 => Capstone::new_raw(CsArch::MIPS, CsMode::Mips32, NO_EXTRA_MODE, Some(endian)),
+        Arch::Mips64 => Capstone::new_raw(CsArch::MIPS, CsMode::Mips64, NO_EXTRA_MODE, Some(endian)),
+        Arch::Ppc32 => Capstone::new_raw(CsArch::PPC, CsMode::Mode32, NO_EXTRA_MODE, Some(endian)),
+        Arch::Ppc64 => Capstone::new_raw(CsArch::PPC, CsMode::Mode64, NO_EXTRA_MODE, Some(endian)),
+        Arch::RiscV32 => Capstone::new_raw(
+            CsArch::RISCV,
+            CsMode::RiscV32,
+            [ExtraMode::RiscVC].into_iter(),
+            Some(endian),
+        ),
+        Arch::RiscV64 => Capstone::new_raw(
+            CsArch::RISCV,
+            CsMode::RiscV64,
+            [ExtraMode::RiscVC].into_iter(),
+            Some(endian),
+        ),
+        Arch::Sparc => {
+            Capstone::new_raw(CsArch::SPARC, CsMode::Default, NO_EXTRA_MODE, Some(Endian::Big))
+        }
+        Arch::Sparc64 => {
+            Capstone::new_raw(CsArch::SPARC, CsMode::V9, NO_EXTRA_MODE, Some(Endian::Big))
+        }
+        Arch::SystemZ => {
+            Capstone::new_raw(CsArch::SYSZ, CsMode::Default, NO_EXTRA_MODE, Some(Endian::Big))
+        }
+        Arch::SuperH => Capstone::new_raw(CsArch::SH, CsMode::Sh4a, NO_EXTRA_MODE, Some(endian)),
+        Arch::M68k => {
+            Capstone::new_raw(CsArch::M68K, CsMode::M68k040, NO_EXTRA_MODE, Some(Endian::Big))
+        }
+        Arch::Bpf => Capstone::new_raw(CsArch::BPF, CsMode::Ebpf, NO_EXTRA_MODE, Some(endian)),
+        Arch::Unknown(_) => return None,
+    };
+
+    let mut cs = res.ok()?;
+    cs.set_detail(true).ok()?;
+    Some(cs)
+}
+
+fn with_engine<R>(
+    arch: Arch,
+    is_le: bool,
+    thumb: bool,
+    f: impl FnOnce(Option<&Capstone>) -> R,
+) -> R {
+    let key = EngineKey {
+        arch,
+        is_le,
+        thumb: thumb && arch == Arch::Arm,
+    };
+    ENGINE_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&key) {
+            map.insert(key, build_capstone(key));
+        }
+        f(map.get(&key).and_then(|opt| opt.as_ref()))
+    })
+}
+
+pub fn decode_instruction(arch: Arch, va: u64, bytes: &[u8]) -> DecodedInsn {
+    decode_instruction_ex(arch, va, bytes, true, false)
+}
+
+pub fn decode_instruction_ex(
+    arch: Arch,
+    va: u64,
+    bytes: &[u8],
+    is_le: bool,
+    thumb: bool,
+) -> DecodedInsn {
+    if bytes.is_empty() {
+        return DecodedInsn::fallback_ex(arch, va, bytes, is_le, thumb);
+    }
+    let window = &bytes[..bytes.len().min(16)];
+    with_engine(arch, is_le, thumb, |opt_cs| {
+        let Some(cs) = opt_cs else {
+            return DecodedInsn::fallback_ex(arch, va, window, is_le, thumb);
+        };
+        let Ok(insns) = cs.disasm_count(window, va, 1) else {
+            return DecodedInsn::fallback_ex(arch, va, window, is_le, thumb);
+        };
+        let Some(insn) = insns.as_ref().first() else {
+            return DecodedInsn::fallback_ex(arch, va, window, is_le, thumb);
+        };
+        extract_decoded(cs, arch, insn, thumb)
+    })
+}
+
+/// Streams a contiguous code buffer with Capstone's zero-per-insn `disasm_iter`,
+/// stepping past invalid bytes using the architecture fallback step so scanning never stalls.
+pub fn scan_instructions<F>(
+    arch: Arch,
+    is_le: bool,
+    thumb: bool,
+    bytes: &[u8],
+    start_va: u64,
+    mut on_insn: F,
+) where
+    F: FnMut(&DecodedInsn) -> bool,
+{
+    if bytes.is_empty() {
+        return;
+    }
+    with_engine(arch, is_le, thumb, |opt_cs| {
+        let Some(cs) = opt_cs else {
+            return;
+        };
+        let Ok(mut iter) = cs.disasm_iter(bytes, start_va) else {
+            return;
+        };
+        loop {
+            while let Some(insn) = iter.next() {
+                let dec = extract_decoded(cs, arch, &insn, thumb);
+                if !on_insn(&dec) {
+                    return;
+                }
+            }
+            let rem = iter.code();
+            if rem.is_empty() {
+                break;
+            }
+            let step = arch_fallback_step(arch, thumb).min(rem.len()).max(1);
+            let next_va = iter.addr().wrapping_add(step as u64);
+            iter.reset(&rem[step..], next_va);
+        }
+    });
+}
+
+fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: bool) -> DecodedInsn {
+    let va = insn.address();
+    let raw_slice = insn.bytes();
+    let len = raw_slice.len().min(16) as u8;
+    let mut raw = [0u8; 16];
+    raw[..len as usize].copy_from_slice(&raw_slice[..len as usize]);
+
+    let mnemonic = insn.mnemonic().unwrap_or(".unknown").to_string();
+    let operands = insn.op_str().unwrap_or("").to_string();
+
+    let mut out = DecodedInsn {
+        va,
+        len,
+        raw,
+        mnemonic,
+        operands,
+        branch_target: None,
+        is_call: false,
+        is_cond_branch: false,
+        is_ret: false,
+        toggles_thumb: false,
+        adrp_reg: None,
+        add_imm_pair: None,
+        mem_base_imm: None,
+        literal_va: None,
+    };
+
+    let Ok(detail) = cs.insn_detail(insn) else {
+        return out;
+    };
+    let groups = detail.groups();
+    out.is_call = groups.iter().any(|g| g.0 == InsnGroupType::CS_GRP_CALL as u8);
+    out.is_ret = groups
+        .iter()
+        .any(|g| g.0 == InsnGroupType::CS_GRP_RET as u8 || g.0 == InsnGroupType::CS_GRP_IRET as u8);
+    let is_jump = groups.iter().any(|g| g.0 == InsnGroupType::CS_GRP_JUMP as u8);
+    let is_branch_rel = groups
+        .iter()
+        .any(|g| g.0 == InsnGroupType::CS_GRP_BRANCH_RELATIVE as u8);
+    let id = insn.id().0;
+    let is_branch = out.is_call || is_jump;
+
+    match detail.arch_detail() {
+        ArchDetail::Arm64Detail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                let cc_cond = !matches!(
+                    d.cc(),
+                    Arm64CC::ARM64_CC_INVALID | Arm64CC::ARM64_CC_AL | Arm64CC::ARM64_CC_NV
+                );
+                let cbz_cond = id == Arm64Insn::ARM64_INS_CBZ as u32
+                    || id == Arm64Insn::ARM64_INS_CBNZ as u32
+                    || id == Arm64Insn::ARM64_INS_TBZ as u32
+                    || id == Arm64Insn::ARM64_INS_TBNZ as u32;
+                out.is_cond_branch = cc_cond || cbz_cond;
+            }
+            let ops: Vec<capstone::arch::arm64::Arm64Operand> = d.operands().collect();
+            if is_branch {
+                out.branch_target = ops.iter().rev().find_map(|op| match op.op_type {
+                    Arm64OperandType::Imm(v) => Some(v as u64),
+                    _ => None,
+                });
+            }
+            if id == Arm64Insn::ARM64_INS_ADRP as u32 && ops.len() >= 2 {
+                if let (Arm64OperandType::Reg(rd), Arm64OperandType::Imm(page)) =
+                    (&ops[0].op_type, &ops[1].op_type)
+                {
+                    if let Some(rd_i) = a64_gpr_index(*rd) {
+                        out.adrp_reg = Some((rd_i, *page as u64));
+                    }
+                }
+            } else if id == Arm64Insn::ARM64_INS_ADD as u32 && ops.len() >= 3 {
+                if let (
+                    Arm64OperandType::Reg(rd),
+                    Arm64OperandType::Reg(rn),
+                    Arm64OperandType::Imm(imm),
+                ) = (&ops[0].op_type, &ops[1].op_type, &ops[2].op_type)
+                {
+                    if let (Some(rd_i), Some(rn_i)) = (a64_gpr_index(*rd), a64_gpr_index(*rn)) {
+                        let shifted = match ops[2].shift {
+                            Arm64Shift::Lsl(s) => imm.wrapping_shl(s),
+                            _ => *imm,
+                        };
+                        out.add_imm_pair = Some((rd_i, rn_i, shifted));
+                    }
+                }
+            } else if id == Arm64Insn::ARM64_INS_ADR as u32 && ops.len() >= 2 {
+                if let Arm64OperandType::Imm(target) = ops[1].op_type {
+                    out.literal_va = Some(target as u64);
+                }
+            }
+            for op in &ops {
+                if let Arm64OperandType::Mem(m) = op.op_type {
+                    if m.index().0 == 0 {
+                        if let Some(base) = a64_gpr_index(m.base()) {
+                            out.mem_base_imm = Some((base, m.disp() as i64));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ArchDetail::ArmDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                let cc_cond = !matches!(d.cc(), ArmCC::ARM_CC_INVALID | ArmCC::ARM_CC_AL);
+                let cbz_cond =
+                    id == ArmInsn::ARM_INS_CBZ as u32 || id == ArmInsn::ARM_INS_CBNZ as u32;
+                out.is_cond_branch = cc_cond || cbz_cond;
+            }
+            let ops: Vec<capstone::arch::arm::ArmOperand> = d.operands().collect();
+            if is_branch {
+                out.branch_target = ops.iter().rev().find_map(|op| match op.op_type {
+                    ArmOperandType::Imm(v) => Some(v as u32 as u64),
+                    _ => None,
+                });
+                if id == ArmInsn::ARM_INS_BLX as u32 && out.branch_target.is_some() {
+                    out.toggles_thumb = true;
+                }
+            }
+            if id == ArmInsn::ARM_INS_ADR as u32 && ops.len() >= 2 {
+                if let ArmOperandType::Imm(off) = ops[1].op_type {
+                    let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
+                    out.literal_va = Some((pc_base as i64).wrapping_add(off as i64) as u64);
+                }
+            }
+            if out.literal_va.is_none() {
+                for op in &ops {
+                    if let ArmOperandType::Mem(m) = op.op_type {
+                        if m.base().0 == ArmReg::ARM_REG_PC as u16 && m.index().0 == 0 {
+                            let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
+                            out.literal_va =
+                                Some((pc_base as i64).wrapping_add(m.disp() as i64) as u64);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ArchDetail::X86Detail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id != X86Insn::X86_INS_JMP as u32;
+            }
+            for op in d.operands() {
+                match op.op_type {
+                    X86OperandType::Imm(v) if is_branch && out.branch_target.is_none() => {
+                        out.branch_target = Some(if arch == Arch::X86 {
+                            v as u32 as u64
+                        } else {
+                            v as u64
+                        });
+                    }
+                    X86OperandType::Mem(m)
+                        if m.base().0 == X86Reg::X86_REG_RIP as u16
+                            && m.index().0 == 0
+                            && out.literal_va.is_none() =>
+                    {
+                        out.literal_va =
+                            Some(va.wrapping_add(len as u64).wrapping_add_signed(m.disp()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ArchDetail::MipsDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id != MipsInsn::MIPS_INS_B as u32
+                    && id != MipsInsn::MIPS_INS_J as u32
+                    && id != MipsInsn::MIPS_INS_JR as u32
+                    && id != MipsInsn::MIPS_INS_JAL as u32
+                    && id != MipsInsn::MIPS_INS_JALR as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let MipsOperand::Imm(v) = op {
+                        out.branch_target = Some(if arch == Arch::Mips32 {
+                            v as u32 as u64
+                        } else {
+                            v as u64
+                        });
+                    }
+                }
+            }
+        }
+        ArchDetail::PpcDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch =
+                    d.bc() != PpcBc::PPC_BC_INVALID || id == PpcInsn::PPC_INS_BC as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let PpcOperand::Imm(v) = op {
+                        out.branch_target = Some(if arch == Arch::Ppc32 {
+                            v as u32 as u64
+                        } else {
+                            v as u64
+                        });
+                    }
+                }
+            }
+        }
+        ArchDetail::RiscVDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id != RiscVInsn::RISCV_INS_JAL as u32
+                    && id != RiscVInsn::RISCV_INS_JALR as u32
+                    && id != RiscVInsn::RISCV_INS_C_J as u32
+                    && id != RiscVInsn::RISCV_INS_C_JR as u32
+                    && id != RiscVInsn::RISCV_INS_C_JAL as u32
+                    && id != RiscVInsn::RISCV_INS_C_JALR as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let RiscVOperand::Imm(v) = op {
+                        out.branch_target = Some(if is_branch_rel {
+                            va.wrapping_add_signed(v)
+                        } else {
+                            v as u64
+                        });
+                    }
+                }
+            }
+        }
+        ArchDetail::SparcDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = !matches!(
+                    d.cc(),
+                    SparcCC::SPARC_CC_INVALID | SparcCC::SPARC_CC_ICC_A | SparcCC::SPARC_CC_FCC_A
+                );
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let SparcOperand::Imm(v) = op {
+                        out.branch_target = Some(v as u64);
+                    }
+                }
+            }
+        }
+        ArchDetail::SysZDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id != SysZInsn::SYSZ_INS_J as u32
+                    && id != SysZInsn::SYSZ_INS_JG as u32
+                    && id != SysZInsn::SYSZ_INS_B as u32
+                    && id != SysZInsn::SYSZ_INS_BR as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let SysZOperand::Imm(v) = op {
+                        out.branch_target = Some(v as u64);
+                    }
+                }
+            }
+        }
+        ArchDetail::ShDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id == ShInsn::SH_INS_BF as u32
+                    || id == ShInsn::SH_INS_BF_S as u32
+                    || id == ShInsn::SH_INS_BT as u32
+                    || id == ShInsn::SH_INS_BT_S as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    if let ShOperand::Imm(v) = op {
+                        out.branch_target = Some(v);
+                    }
+                }
+            }
+        }
+        ArchDetail::M68kDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch =
+                    id != M68kInsn::M68K_INS_BRA as u32 && id != M68kInsn::M68K_INS_JMP as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    match op {
+                        M68kOperand::Displacement(disp) => {
+                            out.branch_target =
+                                Some(va.wrapping_add(2).wrapping_add_signed(disp.disp as i64));
+                        }
+                        M68kOperand::Mem(m) => {
+                            if let Some(addr) = m.imm() {
+                                out.branch_target = Some(addr as u64);
+                            }
+                        }
+                        M68kOperand::Imm(v) => {
+                            out.branch_target = Some(v as u64);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ArchDetail::BpfDetail(d) => {
+            if is_jump && !out.is_call && !out.is_ret {
+                out.is_cond_branch = id != BpfInsn::BPF_INS_JMP as u32;
+            }
+            if is_branch {
+                for op in d.operands() {
+                    match op {
+                        BpfOperand::Off(off) => {
+                            out.branch_target = Some(
+                                va.wrapping_add(len as u64)
+                                    .wrapping_add_signed((off as i16 as i64) * 8),
+                            );
+                        }
+                        BpfOperand::Imm(v) => {
+                            out.branch_target = Some(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+fn a64_gpr_index(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    if (Arm64Reg::ARM64_REG_X0..=Arm64Reg::ARM64_REG_X28).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_X0) as u8)
+    } else if r == Arm64Reg::ARM64_REG_FP {
+        Some(29)
+    } else if r == Arm64Reg::ARM64_REG_LR {
+        Some(30)
+    } else if (Arm64Reg::ARM64_REG_W0..=Arm64Reg::ARM64_REG_W30).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_W0) as u8)
+    } else if r == Arm64Reg::ARM64_REG_SP || r == Arm64Reg::ARM64_REG_WSP {
+        Some(31)
+    } else {
+        None
+    }
+}
+
+/// Trivial Capstone smoke helper kept from Langkah 0 toolchain verification.
 pub fn capstone_smoke_arm64_nop() -> Result<(String, (u32, u32)), String> {
-    use capstone::prelude::*;
     let ver = Capstone::lib_version();
     let cs = Capstone::new()
         .arm64()
-        .mode(arch::arm64::ArchMode::Arm)
+        .mode(capstone::arch::arm64::ArchMode::Arm)
         .build()
         .map_err(|e| format!("capstone build: {e}"))?;
     let insns = cs
@@ -106,13 +672,69 @@ pub fn capstone_smoke_arm64_nop() -> Result<(String, (u32, u32)), String> {
 }
 
 #[cfg(test)]
-mod capstone_smoke_tests {
-    use super::capstone_smoke_arm64_nop;
+mod tests {
+    use super::*;
 
     #[test]
-    fn capstone_decodes_arm64_nop() {
+    fn capstone_decodes_arm64_nop_and_branch() {
         let (mnem, (major, _minor)) = capstone_smoke_arm64_nop().expect("capstone smoke");
         assert_eq!(mnem, "nop");
-        assert!(major >= 4);
+        assert!(major >= 5);
+
+        let dec = decode_instruction(Arch::AArch64, 0x1004, &0x9400_0003u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "bl");
+        assert!(dec.is_call);
+        assert!(!dec.is_cond_branch);
+        assert_eq!(dec.branch_target, Some(0x1010));
+    }
+
+    #[test]
+    fn capstone_decodes_x86_64_rip_relative_and_branch() {
+        // 0x1000: lea rax, [rip + 0x20] -> 48 8d 05 20 00 00 00 (7 bytes -> 0x1027)
+        let lea = [0x48, 0x8D, 0x05, 0x20, 0x00, 0x00, 0x00];
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &lea, true, false);
+        assert_eq!(dec.mnemonic, "lea");
+        assert_eq!(dec.len, 7);
+        assert_eq!(dec.literal_va, Some(0x1027));
+
+        // 0x1000: jne 0x1010 -> 75 0e (2 bytes)
+        let jne = [0x75, 0x0E];
+        let j = decode_instruction_ex(Arch::X86_64, 0x1000, &jne, true, false);
+        assert!(j.is_cond_branch);
+        assert!(!j.is_call);
+        assert_eq!(j.branch_target, Some(0x1010));
+    }
+
+    #[test]
+    fn capstone_decodes_arm_thumb_blx_and_fallback() {
+        // Thumb-2 BLX 0x1010 from 0x1004: F000 E804
+        // In Thumb-2, Align(PC=1008,4) + 8 = 0x1010 -> op1=F000 op2=E804 => bytes 00 F0 04 E8
+        let blx = [0x00, 0xF0, 0x04, 0xE8];
+        let dec = decode_instruction_ex(Arch::Arm, 0x1004, &blx, true, true);
+        assert_eq!(dec.mnemonic, "blx");
+        assert!(dec.is_call);
+        assert!(dec.toggles_thumb);
+        assert_eq!(dec.branch_target, Some(0x1010));
+
+        // Invalid AArch64 opcode (0x00000000) falls back to 4-byte .inst cleanly.
+        let bad = decode_instruction_ex(Arch::AArch64, 0x2000, &[0, 0, 0, 0], true, false);
+        assert_eq!(bad.mnemonic, ".inst");
+        assert_eq!(bad.len, 4);
+    }
+
+    #[test]
+    fn capstone_decodes_big_endian_mips_and_riscv() {
+        // MIPS32 BE: jal 0x00401020 -> (0x0C00_0000 | (0x00401020 >> 2) & 0x03FF_FFFF)
+        let jal = 0x0C10_0408u32.to_be_bytes();
+        let mips = decode_instruction_ex(Arch::Mips32, 0x0040_1000, &jal, false, false);
+        assert_eq!(mips.mnemonic, "jal");
+        assert!(mips.is_call);
+        assert_eq!(mips.branch_target, Some(0x0040_1020));
+
+        // RISC-V64 LE: jal ra, +16 -> 0x0100_00EF
+        let rv_jal = 0x0100_00EFu32.to_le_bytes();
+        let rv = decode_instruction_ex(Arch::RiscV64, 0x2000, &rv_jal, true, false);
+        assert_eq!(rv.mnemonic, "jal");
+        assert_eq!(rv.branch_target, Some(0x2010));
     }
 }

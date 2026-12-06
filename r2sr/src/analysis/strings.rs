@@ -226,6 +226,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            arm_map: vec![],
         };
 
         let items = scan_strings(&blob, &elf);
