@@ -1454,9 +1454,9 @@ mod tests {
 
         let shstr = b"\0.shstrtab\0.relr.dyn\0";
         buf[320..320 + shstr.len()].copy_from_slice(shstr);
-        // .relr.dyn entry at off 352: base = 0x1100 (even) -> points to pointer stored at VA 0x1100 (off 0x100)
-        buf[352..360].copy_from_slice(&0x1100u64.to_le_bytes());
-        buf[0x100..0x108].copy_from_slice(&0x5000u64.to_le_bytes());
+        // .relr.dyn entry at off 352: base = 0x1180 (even) -> pointer stored at VA 0x1180 (off 0x180)
+        buf[352..360].copy_from_slice(&0x1180u64.to_le_bytes());
+        buf[0x180..0x188].copy_from_slice(&0x5000u64.to_le_bytes());
 
         let write_shdr64 = |b: &mut [u8], idx: usize, name: u32, ty: u32, off: u64, sz: u64, ent: u64| {
             let p = 128 + idx * 64;
@@ -1470,7 +1470,7 @@ mod tests {
         write_shdr64(&mut buf, 2, 11, SHT_RELR, 352, 8, 8);
 
         let elf = ElfBinary::parse(&buf).expect("parse RELR ELF64");
-        assert_eq!(elf.relocs_by_target.get(&0x5000), Some(&vec![0x1100]));
+        assert_eq!(elf.relocs_by_target.get(&0x5000), Some(&vec![0x1180]));
         assert_eq!(elf.va_to_offset(u64::MAX), None);
         assert!(read_u64(&buf, usize::MAX, true).is_err());
     }
