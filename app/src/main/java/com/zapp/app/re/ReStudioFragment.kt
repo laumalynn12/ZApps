@@ -41,6 +41,39 @@ class ReStudioFragment : Fragment() {
 
     private data class NavSpot(val va: Long, val highlightVa: Long, val label: String)
 
+    private data class TabListCache(
+        val rows: ArrayList<ReRowUi>,
+        val totalCount: Int,
+        var loadedCount: Int,
+        val query: String,
+        val filter: Int,
+        val xrefTargetVa: Long = 0L,
+        val xrefTargetLabel: String = "",
+        val emptyText: String = "",
+        var scrollPos: Int = 0,
+        var scrollOffset: Int = 0,
+    )
+
+    private data class DisasmCacheKey(val startVa: Long, val scopeFunc: Boolean)
+
+    private data class CachedFlowBundle(
+        val flow: FunctionFlowInfo,
+        var callers: List<XrefItem>?,
+    )
+
+    private data class DisasmSpotCache(
+        val startVa: Long,
+        val scopeFunc: Boolean,
+        val rows: ArrayList<DisasmRow>,
+        var hasMoreDisasm: Boolean,
+        val flow: FunctionFlowInfo?,
+        var callers: List<XrefItem>,
+        var callersLoaded: Boolean,
+        var highlightVa: Long = 0L,
+        var scrollPos: Int = 0,
+        var scrollOffset: Int = 0,
+    )
+
     private var _binding: FragmentReStudioBinding? = null
     private val binding get() = _binding!!
 
@@ -53,7 +86,14 @@ class ReStudioFragment : Fragment() {
     private var currentTab = Tab.SECTIONS
     private var functionFilter = 0
     private var symbolFilter = 0
-    private var searchQuery = ""
+    private val tabQueries = HashMap<Tab, String>()
+    private var isUpdatingSearchText = false
+
+    // Per-tab & per-VA in-memory caches so tab switches and Back/Forward revisits don't reload
+    private val tabListCache = HashMap<Tab, TabListCache>()
+    private val xrefHistoryCache = lruCache<Long, TabListCache>(16)
+    private val flowCache = lruCache<Long, CachedFlowBundle>(48)
+    private val disasmCache = lruCache<DisasmCacheKey, DisasmSpotCache>(24)
 
     // Seamless infinite-scroll state (no manual page 1/2/3 buttons)
     private var queryGeneration = 0
@@ -72,8 +112,6 @@ class ReStudioFragment : Fragment() {
     private var disasmScopeFunc = true
     private var currentFlow: FunctionFlowInfo? = null
     private var currentCallers: List<XrefItem> = emptyList()
-    private var cachedCallersVa = 0L
-    private var cachedCallers: List<XrefItem> = emptyList()
     private var activeFlowDrawer: FlowKind? = null
 
     // Library load timing indicator state
@@ -112,6 +150,7 @@ class ReStudioFragment : Fragment() {
     )
 
     private val searchRunnable = Runnable {
+        invalidateTabCache(currentTab)
         refreshActiveTab()
     }
 
@@ -202,8 +241,11 @@ class ReStudioFragment : Fragment() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                searchQuery = s?.toString().orEmpty()
-                binding.btnClearSearch.visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
+                val nextQuery = s?.toString().orEmpty()
+                binding.btnClearSearch.visibility = if (nextQuery.isEmpty()) View.GONE else View.VISIBLE
+                if (isUpdatingSearchText) return
+                if (nextQuery == currentSearchQuery()) return
+                tabQueries[currentTab] = nextQuery
                 mainHandler.removeCallbacks(searchRunnable)
                 mainHandler.postDelayed(searchRunnable, 220L)
             }
@@ -211,6 +253,11 @@ class ReStudioFragment : Fragment() {
         binding.etSearch.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 mainHandler.removeCallbacks(searchRunnable)
+                val q = binding.etSearch.text?.toString().orEmpty()
+                if (q != currentSearchQuery()) {
+                    tabQueries[currentTab] = q
+                }
+                invalidateTabCache(currentTab)
                 refreshActiveTab()
                 true
             } else false
@@ -220,13 +267,16 @@ class ReStudioFragment : Fragment() {
         }
 
         val selectFilter = { idx: Int ->
-            when (currentTab) {
-                Tab.FUNCTIONS -> functionFilter = idx
-                Tab.SYMBOLS -> symbolFilter = idx
-                else -> Unit
+            val changed = when (currentTab) {
+                Tab.FUNCTIONS -> (functionFilter != idx).also { functionFilter = idx }
+                Tab.SYMBOLS -> (symbolFilter != idx).also { symbolFilter = idx }
+                else -> false
             }
-            updateFilterButtons()
-            refreshActiveTab()
+            if (changed) {
+                updateFilterButtons()
+                invalidateTabCache(currentTab)
+                refreshActiveTab()
+            }
         }
         binding.btnFilter0.setOnClickListener { selectFilter(0) }
         binding.btnFilter1.setOnClickListener { selectFilter(1) }
@@ -255,11 +305,12 @@ class ReStudioFragment : Fragment() {
         }
         binding.btnGotoVa.setOnClickListener { showGotoDialog() }
         binding.btnDisasmScope.setOnClickListener {
+            saveActiveTabScrollState()
             disasmScopeFunc = !disasmScopeFunc
             updateDisasmScopeUi()
             if (currentTab == Tab.DISASM && disasmStartVa != 0L) {
                 queryGeneration++
-                loadDisasmInitial(disasmStartVa, disasmHighlightVa, queryGeneration)
+                restoreOrLoadDisasm(disasmStartVa, disasmHighlightVa, queryGeneration, restoreCachedScroll = false)
             }
         }
 
@@ -481,19 +532,26 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun resetSessionViewState() {
+        mainHandler.removeCallbacks(searchRunnable)
         queryGeneration++
         loadedCount = 0
         totalCount = 0
         isFetchingMore = false
         hasMoreDisasm = false
+        functionFilter = 0
+        symbolFilter = 0
+        tabQueries.clear()
+        tabListCache.clear()
+        xrefHistoryCache.clear()
+        flowCache.clear()
+        disasmCache.clear()
+        syncSearchInputForTab(currentTab)
         xrefTargetVa = 0L
         xrefTargetLabel = ""
         disasmStartVa = summary?.entryVa ?: 0L
         disasmHighlightVa = disasmStartVa
         currentFlow = null
         currentCallers = emptyList()
-        cachedCallersVa = 0L
-        cachedCallers = emptyList()
         disasmScopeFunc = true
         activeFlowDrawer = null
         navHistory.clear()
@@ -525,8 +583,115 @@ class ReStudioFragment : Fragment() {
 
     private fun switchTab(tab: Tab) {
         if (currentTab == tab) return
+        mainHandler.removeCallbacks(searchRunnable)
+        saveActiveTabScrollState()
+        queryGeneration++
+        isFetchingMore = false
+        setLoading(false)
         currentTab = tab
+        syncSearchInputForTab(tab)
         applyTabChrome()
+        restoreOrRefreshActiveTab()
+    }
+
+    private fun currentSearchQuery(tab: Tab = currentTab): String = tabQueries[tab].orEmpty()
+
+    private fun currentTabFilter(tab: Tab = currentTab): Int = when (tab) {
+        Tab.FUNCTIONS -> functionFilter
+        Tab.SYMBOLS -> symbolFilter
+        else -> 0
+    }
+
+    private fun syncSearchInputForTab(tab: Tab) {
+        val q = tabQueries[tab].orEmpty()
+        isUpdatingSearchText = true
+        if (binding.etSearch.text?.toString().orEmpty() != q) {
+            binding.etSearch.setText(q)
+            binding.etSearch.setSelection(q.length)
+        }
+        binding.btnClearSearch.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
+        isUpdatingSearchText = false
+    }
+
+    private fun invalidateTabCache(tab: Tab) {
+        tabListCache.remove(tab)
+    }
+
+    private fun captureContentScroll(): Pair<Int, Int> {
+        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return 0 to 0
+        val pos = lm.findFirstVisibleItemPosition()
+        if (pos == RecyclerView.NO_POSITION) return 0 to 0
+        val top = lm.findViewByPosition(pos)?.top ?: 0
+        return pos to top
+    }
+
+    private fun restoreContentScroll(pos: Int, topOffset: Int) {
+        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return
+        val clamped = pos.coerceAtLeast(0)
+        binding.rvContent.post {
+            if (_binding == null) return@post
+            lm.scrollToPositionWithOffset(clamped, topOffset)
+        }
+    }
+
+    private fun saveActiveTabScrollState() {
+        val (pos, top) = captureContentScroll()
+        if (currentTab == Tab.DISASM) {
+            val key = DisasmCacheKey(disasmStartVa, disasmScopeFunc)
+            disasmCache[key]?.let {
+                it.scrollPos = pos
+                it.scrollOffset = top
+            }
+        } else {
+            tabListCache[currentTab]?.let {
+                it.scrollPos = pos
+                it.scrollOffset = top
+            }
+        }
+    }
+
+    private fun restoreOrRefreshActiveTab() {
+        val activeSession = session
+        if (activeSession == null || !activeSession.isOpen) {
+            renderEmptyState()
+            return
+        }
+
+        if (currentTab == Tab.DISASM) {
+            val target = if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L)
+            disasmStartVa = target
+            restoreOrLoadDisasm(target, disasmHighlightVa, queryGeneration, restoreCachedScroll = true)
+            return
+        }
+
+        val cached = if (currentTab == Tab.XREFS) {
+            xrefHistoryCache[xrefTargetVa]?.also { tabListCache[Tab.XREFS] = it }
+        } else {
+            tabListCache[currentTab]?.takeIf {
+                it.query == currentSearchQuery(currentTab) && it.filter == currentTabFilter(currentTab)
+            }
+        }
+
+        if (cached != null) {
+            loadedCount = cached.loadedCount
+            totalCount = cached.totalCount
+            isFetchingMore = false
+            listAdapter.submitList(cached.rows)
+            restoreContentScroll(cached.scrollPos, cached.scrollOffset)
+
+            if (currentTab == Tab.XREFS) {
+                binding.tvXrefTarget.text = "Xrefs to ${cached.xrefTargetLabel} (${ReTsvParser.formatHex(cached.xrefTargetVa)})"
+                binding.btnJumpXrefTarget.visibility = if (cached.xrefTargetVa != 0L) View.VISIBLE else View.GONE
+            }
+
+            updateStatusLabel(currentTab, cached.totalCount)
+            binding.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
+            if (cached.rows.isEmpty()) {
+                binding.tvEmptyState.text = cached.emptyText
+            }
+            return
+        }
+
         refreshActiveTab()
     }
 
@@ -566,7 +731,10 @@ class ReStudioFragment : Fragment() {
         updateFilterButtons()
         updateDisasmScopeUi()
 
-        binding.rvContent.adapter = if (currentTab == Tab.DISASM) disasmAdapter else listAdapter
+        val targetAdapter = if (currentTab == Tab.DISASM) disasmAdapter else listAdapter
+        if (binding.rvContent.adapter !== targetAdapter) {
+            binding.rvContent.adapter = targetAdapter
+        }
     }
 
     private fun updateFilterButtons() {
@@ -622,10 +790,12 @@ class ReStudioFragment : Fragment() {
         }
 
         val tabSnapshot = currentTab
-        val qSnapshot = searchQuery
+        val qSnapshot = currentSearchQuery(tabSnapshot)
         val fFilter = functionFilter
         val sFilter = symbolFilter
+        val filterForTab = currentTabFilter(tabSnapshot)
         val xTargetSnapshot = xrefTargetVa
+        val xLabelSnapshot = xrefTargetLabel
 
         setLoading(true)
         worker.execute {
@@ -633,7 +803,7 @@ class ReStudioFragment : Fragment() {
                 activeSession, tabSnapshot, qSnapshot, fFilter, sFilter, xTargetSnapshot, 0
             )
             mainHandler.post {
-                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                if (!isAdded || _binding == null || session !== activeSession || queryGeneration != genSnapshot) return@post
                 setLoading(false)
                 totalCount = total
                 loadedCount = rows.size
@@ -641,18 +811,38 @@ class ReStudioFragment : Fragment() {
                 binding.rvContent.scrollToPosition(0)
 
                 if (tabSnapshot == Tab.XREFS) {
-                    binding.tvXrefTarget.text = "Xrefs to $xrefTargetLabel (${ReTsvParser.formatHex(xTargetSnapshot)})"
+                    binding.tvXrefTarget.text = "Xrefs to $xLabelSnapshot (${ReTsvParser.formatHex(xTargetSnapshot)})"
                     binding.btnJumpXrefTarget.visibility = View.VISIBLE
                 }
 
                 updateStatusLabel(tabSnapshot, total)
-                binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-                if (rows.isEmpty()) {
-                    binding.tvEmptyState.text = if (tabSnapshot == Tab.XREFS) {
+                val emptyText = if (rows.isEmpty()) {
+                    if (tabSnapshot == Tab.XREFS) {
                         "No code cross-references found for ${ReTsvParser.formatHex(xTargetSnapshot)}"
                     } else {
                         "No matching entries found."
                     }
+                } else {
+                    ""
+                }
+                binding.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                if (rows.isEmpty()) {
+                    binding.tvEmptyState.text = emptyText
+                }
+
+                val entry = TabListCache(
+                    rows = ArrayList(rows),
+                    totalCount = total,
+                    loadedCount = rows.size,
+                    query = qSnapshot,
+                    filter = filterForTab,
+                    xrefTargetVa = xTargetSnapshot,
+                    xrefTargetLabel = xLabelSnapshot,
+                    emptyText = emptyText,
+                )
+                tabListCache[tabSnapshot] = entry
+                if (tabSnapshot == Tab.XREFS && xTargetSnapshot != 0L) {
+                    xrefHistoryCache[xTargetSnapshot] = entry
                 }
             }
         }
@@ -662,7 +852,7 @@ class ReStudioFragment : Fragment() {
         val activeSession = session ?: return
         val genSnapshot = queryGeneration
         val tabSnapshot = currentTab
-        val qSnapshot = searchQuery
+        val qSnapshot = currentSearchQuery(tabSnapshot)
         val fFilter = functionFilter
         val sFilter = symbolFilter
         val offsetSnapshot = loadedCount
@@ -673,11 +863,18 @@ class ReStudioFragment : Fragment() {
                 activeSession, tabSnapshot, qSnapshot, fFilter, sFilter, xrefTargetVa, offsetSnapshot
             )
             mainHandler.post {
-                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                if (!isAdded || _binding == null || session !== activeSession || queryGeneration != genSnapshot) return@post
                 isFetchingMore = false
                 if (moreRows.isNotEmpty()) {
                     loadedCount += moreRows.size
                     listAdapter.appendList(moreRows)
+                    tabListCache[tabSnapshot]?.let { cached ->
+                        cached.rows.addAll(moreRows)
+                        cached.loadedCount = loadedCount
+                        if (tabSnapshot == Tab.XREFS && cached.xrefTargetVa != 0L) {
+                            xrefHistoryCache[cached.xrefTargetVa] = cached
+                        }
+                    }
                 }
             }
         }
@@ -850,15 +1047,29 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun openXrefsForTarget(targetVa: Long, label: String) {
+        mainHandler.removeCallbacks(searchRunnable)
+        saveActiveTabScrollState()
+        val sameTarget = xrefTargetVa == targetVa && tabListCache[Tab.XREFS]?.xrefTargetVa == targetVa
         xrefTargetVa = targetVa
         xrefTargetLabel = label
+        queryGeneration++
+        isFetchingMore = false
+        setLoading(false)
         currentTab = Tab.XREFS
         applyTabChrome()
-        refreshActiveTab()
+        if (sameTarget || xrefHistoryCache.containsKey(targetVa)) {
+            restoreOrRefreshActiveTab()
+        } else {
+            invalidateTabCache(Tab.XREFS)
+            refreshActiveTab()
+        }
     }
 
     private fun navigateToDisasm(startVa: Long, highlightVa: Long, label: String, pushHistory: Boolean) {
         if (startVa == 0L) return
+        mainHandler.removeCallbacks(searchRunnable)
+        saveActiveTabScrollState()
+        val isBackForward = !pushHistory
         if (pushHistory) {
             while (navHistory.size > navIndex + 1) {
                 navHistory.removeAt(navHistory.lastIndex)
@@ -875,29 +1086,146 @@ class ReStudioFragment : Fragment() {
         applyTabChrome()
         updateNavButtonsUi()
         queryGeneration++
-        loadDisasmInitial(startVa, highlightVa, queryGeneration)
+        restoreOrLoadDisasm(startVa, highlightVa, queryGeneration, restoreCachedScroll = isBackForward)
+    }
+
+    private fun restoreOrLoadDisasm(
+        startVa: Long,
+        highlightVa: Long,
+        genSnapshot: Int,
+        restoreCachedScroll: Boolean,
+    ) {
+        val key = DisasmCacheKey(startVa, disasmScopeFunc)
+        val cached = disasmCache[key]
+        if (cached != null) {
+            applyDisasmFromCache(cached, highlightVa, genSnapshot, restoreCachedScroll)
+            return
+        }
+        loadDisasmInitial(startVa, highlightVa, genSnapshot)
+    }
+
+    private fun applyDisasmFromCache(
+        cached: DisasmSpotCache,
+        highlightVa: Long,
+        genSnapshot: Int,
+        restoreCachedScroll: Boolean,
+    ) {
+        val activeSession = session ?: return
+        setLoading(false)
+        isFetchingMore = false
+
+        val flowBundle = cached.flow?.let { flowCache[it.startVa] }
+        val resolvedCallers = flowBundle?.callers ?: cached.callers
+        val callersReady = flowBundle?.callers != null || cached.callersLoaded
+
+        currentFlow = cached.flow
+        currentCallers = resolvedCallers
+        hasMoreDisasm = cached.hasMoreDisasm
+        cached.callers = resolvedCallers
+        cached.callersLoaded = callersReady
+
+        disasmAdapter.submitWindow(cached.rows, highlightVa)
+        if (restoreCachedScroll && (highlightVa == cached.highlightVa || cached.scrollPos > 0)) {
+            restoreContentScroll(cached.scrollPos, cached.scrollOffset)
+        } else {
+            val hlIdx = cached.rows.indexOfFirst { it.va == highlightVa }
+            if (hlIdx > 0) {
+                restoreContentScroll(hlIdx, 0)
+            } else {
+                binding.rvContent.scrollToPosition(0)
+            }
+        }
+        cached.highlightVa = highlightVa
+
+        val funcTitle = cached.flow?.let {
+            "${it.funcName}  (${it.startVaHex}..${it.endVaHex})"
+        } ?: ReTsvParser.formatHex(cached.startVa)
+        binding.tvDisasmFuncTitle.text = funcTitle
+
+        val calleeCount = cached.flow?.calleesCount ?: 0
+        val dataCount = cached.flow?.dataRefsCount ?: 0
+        binding.btnFlowCallers.text = if (cached.flow == null) {
+            getString(R.string.re_flow_callers, 0)
+        } else if (callersReady) {
+            getString(R.string.re_flow_callers, resolvedCallers.size)
+        } else {
+            getString(R.string.re_flow_callers_loading)
+        }
+        binding.btnFlowCallees.text = getString(R.string.re_flow_callees, calleeCount)
+        binding.btnFlowData.text = getString(R.string.re_flow_data, dataCount)
+
+        if (activeFlowDrawer != null) {
+            populateFlowDrawer(activeFlowDrawer!!)
+        }
+
+        updateStatusLabel(Tab.DISASM, cached.rows.size)
+        binding.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
+        if (cached.rows.isEmpty()) {
+            binding.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
+        }
+        updateNavButtonsUi()
+
+        val flowStart = cached.flow?.startVa ?: 0L
+        if (cached.flow != null && flowStart != 0L && !callersReady) {
+            worker.execute {
+                val callers = activeSession.findXrefsTo(flowStart).items
+                mainHandler.post {
+                    if (!isAdded || _binding == null || session !== activeSession) return@post
+                    flowCache.getOrPut(flowStart) { CachedFlowBundle(cached.flow, callers) }.callers = callers
+                    cached.callers = callers
+                    cached.callersLoaded = true
+                    if (queryGeneration == genSnapshot) {
+                        currentCallers = callers
+                        binding.btnFlowCallers.text = getString(R.string.re_flow_callers, callers.size)
+                        if (activeFlowDrawer == FlowKind.CALLERS) {
+                            populateFlowDrawer(FlowKind.CALLERS)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findCachedFlowContaining(va: Long): CachedFlowBundle? {
+        for (bundle in flowCache.values) {
+            val f = bundle.flow
+            if (f.endVa > f.startVa && va in f.startVa until f.endVa) {
+                return bundle
+            }
+            if (f.startVa == va) {
+                return bundle
+            }
+        }
+        return null
     }
 
     private fun loadDisasmInitial(startVa: Long, highlightVa: Long, genSnapshot: Int) {
         val activeSession = session ?: return
+        val scopeSnapshot = disasmScopeFunc
+        val existingBundle = findCachedFlowContaining(startVa)
         setLoading(true)
         isFetchingMore = true
         worker.execute {
             val window = activeSession.disasmWindow(startVa, DISASM_CHUNK_INSNS)
-            val flow = activeSession.inspectFunction(startVa)
+            val flow = existingBundle?.flow ?: activeSession.inspectFunction(startVa)
             val flowStart = flow?.startVa ?: 0L
-            val callersCached = flow != null && flowStart != 0L && cachedCallersVa == flowStart
-            val initialCallers = if (callersCached) cachedCallers else emptyList()
+            val cachedCallersList = existingBundle?.callers ?: if (flowStart != 0L) flowCache[flowStart]?.callers else null
+            val callersReady = cachedCallersList != null
+            val initialCallers = cachedCallersList ?: emptyList()
 
             mainHandler.post {
-                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
-                setLoading(false)
-                isFetchingMore = false
-                currentFlow = flow
-                currentCallers = initialCallers
+                if (!isAdded || _binding == null || session !== activeSession) return@post
+                if (flow != null && flowStart != 0L) {
+                    val b = flowCache[flowStart]
+                    if (b == null) {
+                        flowCache[flowStart] = CachedFlowBundle(flow, cachedCallersList)
+                    } else if (b.callers == null && cachedCallersList != null) {
+                        b.callers = cachedCallersList
+                    }
+                }
 
                 val scopedEnd = if (
-                    disasmScopeFunc && flow != null && flow.endVa > flow.startVa &&
+                    scopeSnapshot && flow != null && flow.endVa > flow.startVa &&
                     startVa in flow.startVa until flow.endVa
                 ) {
                     flow.endVa
@@ -909,7 +1237,7 @@ class ReStudioFragment : Fragment() {
                 } else {
                     window.items
                 }
-                hasMoreDisasm = if (scopedEnd != 0L) {
+                val moreAvailable = if (scopedEnd != 0L) {
                     val last = rows.lastOrNull()
                     if (last != null) {
                         val lastLen = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
@@ -920,6 +1248,26 @@ class ReStudioFragment : Fragment() {
                 } else {
                     rows.size >= DISASM_CHUNK_INSNS
                 }
+
+                val spotCache = DisasmSpotCache(
+                    startVa = startVa,
+                    scopeFunc = scopeSnapshot,
+                    rows = ArrayList(rows),
+                    hasMoreDisasm = moreAvailable,
+                    flow = flow,
+                    callers = initialCallers,
+                    callersLoaded = callersReady,
+                    highlightVa = highlightVa,
+                )
+                disasmCache[DisasmCacheKey(startVa, scopeSnapshot)] = spotCache
+
+                if (queryGeneration != genSnapshot) return@post
+
+                setLoading(false)
+                isFetchingMore = false
+                currentFlow = flow
+                currentCallers = initialCallers
+                hasMoreDisasm = moreAvailable
                 disasmAdapter.submitWindow(rows, highlightVa)
                 binding.rvContent.scrollToPosition(0)
 
@@ -932,7 +1280,7 @@ class ReStudioFragment : Fragment() {
                 val dataCount = flow?.dataRefsCount ?: 0
                 binding.btnFlowCallers.text = if (flow == null) {
                     getString(R.string.re_flow_callers, 0)
-                } else if (callersCached) {
+                } else if (callersReady) {
                     getString(R.string.re_flow_callers, initialCallers.size)
                 } else {
                     getString(R.string.re_flow_callers_loading)
@@ -952,12 +1300,16 @@ class ReStudioFragment : Fragment() {
                 updateNavButtonsUi()
             }
 
-            if (flow != null && flowStart != 0L && !callersCached) {
+            if (flow != null && flowStart != 0L && !callersReady) {
                 val callers = activeSession.findXrefsTo(flowStart).items
                 mainHandler.post {
-                    if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
-                    cachedCallersVa = flowStart
-                    cachedCallers = callers
+                    if (!isAdded || _binding == null || session !== activeSession) return@post
+                    flowCache.getOrPut(flowStart) { CachedFlowBundle(flow, callers) }.callers = callers
+                    disasmCache[DisasmCacheKey(startVa, scopeSnapshot)]?.let {
+                        it.callers = callers
+                        it.callersLoaded = true
+                    }
+                    if (queryGeneration != genSnapshot) return@post
                     currentCallers = callers
                     binding.btnFlowCallers.text = getString(R.string.re_flow_callers, callers.size)
                     if (activeFlowDrawer == FlowKind.CALLERS) {
@@ -974,9 +1326,11 @@ class ReStudioFragment : Fragment() {
         val insnBytes = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
         val nextVa = last.va + insnBytes
         val flow = currentFlow
+        val scopeSnapshot = disasmScopeFunc
+        val startSnapshot = disasmStartVa
         val scopedEnd = if (
-            disasmScopeFunc && flow != null && flow.endVa > flow.startVa &&
-            disasmStartVa in flow.startVa until flow.endVa
+            scopeSnapshot && flow != null && flow.endVa > flow.startVa &&
+            startSnapshot in flow.startVa until flow.endVa
         ) {
             flow.endVa
         } else {
@@ -984,6 +1338,7 @@ class ReStudioFragment : Fragment() {
         }
         if (scopedEnd != 0L && nextVa >= scopedEnd) {
             hasMoreDisasm = false
+            disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.hasMoreDisasm = false
             return
         }
         val genSnapshot = queryGeneration
@@ -992,7 +1347,7 @@ class ReStudioFragment : Fragment() {
         worker.execute {
             val window = activeSession.disasmWindow(nextVa, DISASM_CHUNK_INSNS)
             mainHandler.post {
-                if (!isAdded || _binding == null || queryGeneration != genSnapshot) return@post
+                if (!isAdded || _binding == null || session !== activeSession || queryGeneration != genSnapshot) return@post
                 isFetchingMore = false
                 val moreRows = if (scopedEnd != 0L) {
                     window.items.filter { it.va in flow!!.startVa until scopedEnd }
@@ -1012,6 +1367,10 @@ class ReStudioFragment : Fragment() {
                 }
                 if (moreRows.isNotEmpty()) {
                     disasmAdapter.appendWindow(moreRows)
+                }
+                disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.let { cached ->
+                    cached.rows.addAll(moreRows)
+                    cached.hasMoreDisasm = hasMoreDisasm
                 }
             }
         }
@@ -1270,6 +1629,12 @@ class ReStudioFragment : Fragment() {
         private const val LIST_CHUNK_SIZE = 200
         private const val DISASM_CHUNK_INSNS = 160
         private const val SCROLL_PREFETCH_THRESHOLD = 30
+
+        private fun <K, V> lruCache(maxEntries: Int): MutableMap<K, V> =
+            object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
+                    size > maxEntries
+            }
 
         private const val TAG_EXEC_SECTION = 1
         private const val TAG_DATA_SECTION = 2
