@@ -1,6 +1,7 @@
 //! Custom zero-copy ELF32 & ELF64 parser (sections, segments, symbols, PLT imports, unwind bounds).
 
-use crate::binary::demangle::demangle_symbol;
+use crate::binary::demangle::{demangle_symbol, demangle_symbol_with_scratch, DemangleScratch};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +155,51 @@ pub struct UnwindFunc {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RelocTable {
+    entries: Vec<(u64, u64)>,
+}
+
+impl RelocTable {
+    pub fn from_pairs(mut entries: Vec<(u64, u64)>) -> Self {
+        entries.sort_unstable();
+        Self { entries }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn slots(&self, target_va: u64) -> impl Iterator<Item = u64> + '_ {
+        let start = self.entries.partition_point(|&(t, _)| t < target_va);
+        self.entries[start..]
+            .iter()
+            .take_while(move |&&(t, _)| t == target_va)
+            .map(|&(_, slot)| slot)
+    }
+
+    pub fn get_vec(&self, target_va: u64) -> Vec<u64> {
+        self.slots(target_va).collect()
+    }
+}
+
+impl From<HashMap<u64, Vec<u64>>> for RelocTable {
+    fn from(map: HashMap<u64, Vec<u64>>) -> Self {
+        let cap: usize = map.values().map(|v| v.len()).sum();
+        let mut pairs = Vec::with_capacity(cap);
+        for (target, slots) in map {
+            for s in slots {
+                pairs.push((target, s));
+            }
+        }
+        Self::from_pairs(pairs)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ElfBinary {
     pub is_64: bool,
@@ -169,7 +215,7 @@ pub struct ElfBinary {
     pub unwind_funcs: Vec<UnwindFunc>,
     pub arm_map: Vec<ArmMapEntry>,
     pub file_len: usize,
-    pub relocs_by_target: HashMap<u64, Vec<u64>>,
+    pub relocs_by_target: RelocTable,
 }
 
 const PT_LOAD: u32 = 1;
@@ -337,7 +383,8 @@ impl ElfBinary {
 
         let has_symtab = sections.iter().any(|s| s.sh_type == SHT_SYMTAB);
         let mut symbols = Vec::new();
-        let mut dynsym_names: Vec<String> = Vec::new();
+        let mut dynsym_str_bytes: &[u8] = &[];
+        let mut dynsym_name_offs: Vec<u32> = Vec::new();
         let mut dynsym_vals: Vec<u64> = Vec::new();
 
         for sec in &sections {
@@ -357,73 +404,76 @@ impl ElfBinary {
             }
 
             let count = sym_bytes.len() / entsize;
-            for idx in 0..count {
-                let base = idx * entsize;
-                let (st_name, info, shndx, value, size) = if is_64 {
-                    (
-                        read_u32(sym_bytes, base, is_le)?,
-                        sym_bytes[base + 4],
-                        read_u16(sym_bytes, base + 6, is_le)?,
-                        read_u64(sym_bytes, base + 8, is_le)?,
-                        read_u64(sym_bytes, base + 16, is_le)?,
-                    )
-                } else {
-                    (
-                        read_u32(sym_bytes, base, is_le)?,
-                        sym_bytes[base + 12],
-                        read_u16(sym_bytes, base + 14, is_le)?,
-                        read_u32(sym_bytes, base + 4, is_le)? as u64,
-                        read_u32(sym_bytes, base + 8, is_le)? as u64,
-                    )
-                };
+            let is_dynsym = sec.sh_type == SHT_DYNSYM;
+            if is_dynsym {
+                dynsym_str_bytes = str_bytes;
+                dynsym_name_offs.reserve(count);
+                dynsym_vals.reserve(count);
+            }
+            symbols.reserve(count);
 
-                let raw = read_cstr(str_bytes, st_name as usize);
-                if sec.sh_type == SHT_DYNSYM {
-                    dynsym_names.push(raw.clone());
-                    let rel_val = if arch == Arch::Arm && (info & 0x0F) == 2 { value & !1 } else { value };
-                    dynsym_vals.push(if shndx != 0 { rel_val } else { 0 });
+            let n_threads = if count >= 4096 {
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 6)).unwrap_or(1)
+            } else {
+                1
+            };
+
+            if n_threads <= 1 {
+                let mut scratch = DemangleScratch::default();
+                let chunk = parse_symbol_chunk(
+                    sym_bytes,
+                    str_bytes,
+                    0,
+                    count,
+                    entsize,
+                    is_64,
+                    is_le,
+                    arch,
+                    is_dynsym,
+                    &mut scratch,
+                );
+                symbols.extend(chunk.0);
+                arm_map.extend(chunk.1);
+                if is_dynsym {
+                    dynsym_name_offs.extend(chunk.2);
+                    dynsym_vals.extend(chunk.3);
                 }
-                if raw.is_empty() {
-                    continue;
-                }
-                if let Some(mode) = mapping_symbol_mode(arch, &raw) {
-                    if shndx != 0 && value != 0 {
-                        arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 3 });
+            } else {
+                let per = count.div_ceil(n_threads);
+                let chunks: Vec<_> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for tid in 0..n_threads {
+                        let start_idx = tid * per;
+                        if start_idx >= count {
+                            break;
+                        }
+                        let end_idx = ((tid + 1) * per).min(count);
+                        handles.push(scope.spawn(move || {
+                            let mut scratch = DemangleScratch::default();
+                            parse_symbol_chunk(
+                                sym_bytes,
+                                str_bytes,
+                                start_idx,
+                                end_idx,
+                                entsize,
+                                is_64,
+                                is_le,
+                                arch,
+                                is_dynsym,
+                                &mut scratch,
+                            )
+                        }));
                     }
-                    continue;
-                }
-                let sym_type = info & 0x0F;
-                let bind = info >> 4;
-                // Skip pure file/section markers.
-                if sym_type == 3 || sym_type == 4 {
-                    continue;
-                }
-
-                let kind = if sec.sh_type == SHT_DYNSYM && shndx == 0 {
-                    SymbolKind::Import
-                } else if bind == 0 {
-                    SymbolKind::Local
-                } else {
-                    SymbolKind::Export
-                };
-
-                let norm_va = if arch == Arch::Arm && matches!(sym_type, 2 | 10) && shndx != 0 && value != 0 {
-                    let mode = if (value & 1) != 0 { ArmMode::Thumb } else { ArmMode::Arm };
-                    arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 2 });
-                    value & !1
-                } else {
-                    value
-                };
-
-                symbols.push(SymbolInfo {
-                    display_name: demangle_symbol(&raw),
-                    raw_name: raw,
-                    va: norm_va,
-                    size,
-                    sym_type,
-                    bind,
-                    kind,
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
                 });
+                for chunk in chunks {
+                    symbols.extend(chunk.0);
+                    arm_map.extend(chunk.1);
+                    if is_dynsym {
+                        dynsym_name_offs.extend(chunk.2);
+                        dynsym_vals.extend(chunk.3);
+                    }
+                }
             }
         }
 
@@ -451,12 +501,22 @@ impl ElfBinary {
             unwind_funcs: Vec::new(),
             arm_map,
             file_len: data.len(),
-            relocs_by_target: HashMap::new(),
+            relocs_by_target: RelocTable::default(),
         };
 
-        bin.resolve_plt_stubs(data, &dynsym_names);
-        bin.parse_data_relocations(data, &dynsym_vals);
-        bin.parse_unwind_tables(data);
+        let (plt_map, plt_syms, relocs, unwinds) = std::thread::scope(|scope| {
+            let b = &bin;
+            let dv = &dynsym_vals;
+            let doffs = &dynsym_name_offs;
+            let rel_h = scope.spawn(move || b.collect_data_relocations(data, dv));
+            let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
+            let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, doffs);
+            (plt_res.0, plt_res.1, rel_h.join().unwrap(), unw_h.join().unwrap())
+        });
+        bin.plt_by_va = plt_map;
+        bin.symbols.extend(plt_syms);
+        bin.relocs_by_target = relocs;
+        bin.unwind_funcs = unwinds;
         Ok(bin)
     }
 
@@ -588,9 +648,19 @@ impl ElfBinary {
         None
     }
 
-    fn parse_data_relocations(&mut self, data: &[u8], dynsym_vals: &[u64]) {
-        let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
-        for sec in self.sections.clone() {
+    fn collect_data_relocations(&self, data: &[u8], dynsym_vals: &[u64]) -> RelocTable {
+        let mut approx = 0usize;
+        for sec in &self.sections {
+            match sec.sh_type {
+                SHT_REL | SHT_RELA => {
+                    let div = if sec.entsize > 0 { sec.entsize } else if self.is_64 { 24 } else { 12 };
+                    approx += (sec.size / div.max(1)) as usize;
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(approx);
+        for sec in &self.sections {
             let Some(bytes) = slice_range(data, sec.offset, sec.size) else {
                 continue;
             };
@@ -636,7 +706,7 @@ impl ElfBinary {
                             r_addend,
                         ) {
                             if target != 0 {
-                                out.entry(target).or_default().push(r_offset);
+                                out.push((target, r_offset));
                             }
                         }
                         off = off.saturating_add(stride);
@@ -657,7 +727,7 @@ impl ElfBinary {
                             where_va = entry;
                             if let Some(target) = self.read_ptr_at_va(data, where_va) {
                                 if target != 0 {
-                                    out.entry(target).or_default().push(where_va);
+                                    out.push((target, where_va));
                                 }
                             }
                             where_va = where_va.wrapping_add(word_size);
@@ -669,7 +739,7 @@ impl ElfBinary {
                                     let slot = where_va.wrapping_add(bit * word_size);
                                     if let Some(target) = self.read_ptr_at_va(data, slot) {
                                         if target != 0 {
-                                            out.entry(target).or_default().push(slot);
+                                            out.push((target, slot));
                                         }
                                     }
                                 }
@@ -688,7 +758,7 @@ impl ElfBinary {
                 _ => {}
             }
         }
-        self.relocs_by_target = out;
+        RelocTable::from_pairs(out)
     }
 
     fn read_ptr_at_va(&self, data: &[u8], va: u64) -> Option<u64> {
@@ -753,7 +823,7 @@ impl ElfBinary {
         bytes: &[u8],
         is_rela: bool,
         dynsym_vals: &[u64],
-        out: &mut HashMap<u64, Vec<u64>>,
+        out: &mut Vec<(u64, u64)>,
     ) {
         if bytes.len() < 4 || &bytes[0..4] != b"APS2" {
             return;
@@ -850,7 +920,7 @@ impl ElfBinary {
                     if has_addend { r_addend } else { 0 },
                 ) {
                     if target != 0 {
-                        out.entry(target).or_default().push(r_offset);
+                        out.push((target, r_offset));
                     }
                 }
                 processed += 1;
@@ -858,11 +928,69 @@ impl ElfBinary {
         }
     }
 
-    fn resolve_plt_stubs(&mut self, data: &[u8], dynsym_names: &[String]) {
-        if dynsym_names.is_empty() {
-            return;
+    fn collect_plt_stubs(
+        &self,
+        data: &[u8],
+        dynsym_str_bytes: &[u8],
+        dynsym_name_offs: &[u32],
+    ) -> (HashMap<u64, String>, Vec<SymbolInfo>) {
+        let mut plt_by_va = HashMap::new();
+        let mut plt_syms = Vec::new();
+        if dynsym_name_offs.is_empty() {
+            return (plt_by_va, plt_syms);
         }
-        let mut got_to_name: HashMap<u64, String> = HashMap::new();
+
+        let Some(plt) = self.section_by_name(".plt") else {
+            return (plt_by_va, plt_syms);
+        };
+        let Some(plt_bytes) = slice_range(data, plt.offset, plt.size) else {
+            return (plt_by_va, plt_syms);
+        };
+
+        // Scan `.plt` first (usually a few KB) to find exact GOT VAs before scanning relocation tables.
+        let mut got_to_stub: HashMap<u64, (u64, u64)> = HashMap::new();
+        match self.arch {
+            Arch::AArch64 => {
+                let mut pos = 0usize;
+                while pos + 12 <= plt_bytes.len() {
+                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
+                    if let Some(page) = decode_a64_adrp(plt.addr + pos as u64, w0, 16) {
+                        if let Some(lo12) = decode_a64_ldr_uimm64(w1, 16) {
+                            got_to_stub.insert(page.wrapping_add(lo12), (plt.addr + pos as u64, 16));
+                        }
+                    }
+                    pos += 4;
+                }
+            }
+            Arch::Arm => {
+                let mut pos = 0usize;
+                while pos + 12 <= plt_bytes.len() {
+                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
+                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
+                    let w2 = read_u32(plt_bytes, pos + 8, self.is_le).unwrap_or(0);
+                    if let (Some(imm0), Some(imm1), Some(imm2)) = (
+                        decode_arm32_add_pc_ip(w0),
+                        decode_arm32_add_ip_ip(w1),
+                        decode_arm32_ldr_pc_ip(w2),
+                    ) {
+                        let got_va = (plt.addr + pos as u64 + 8)
+                            .wrapping_add(imm0)
+                            .wrapping_add(imm1)
+                            .wrapping_add(imm2);
+                        got_to_stub.insert(got_va, (plt.addr + pos as u64, 12));
+                    }
+                    pos += 4;
+                }
+            }
+            _ => {}
+        }
+
+        if got_to_stub.is_empty() {
+            return (plt_by_va, plt_syms);
+        }
+
+        let mut scratch = DemangleScratch::default();
         for sec in &self.sections {
             if sec.sh_type != SHT_RELA && sec.sh_type != SHT_REL {
                 continue;
@@ -886,103 +1014,49 @@ impl ElfBinary {
                 let off = i * stride;
                 let (r_offset, sym_idx) = if self.is_64 {
                     let ro = read_u64(rel_bytes, off, self.is_le).unwrap_or(0);
+                    if !got_to_stub.contains_key(&ro) {
+                        continue;
+                    }
                     let info = read_u64(rel_bytes, off + 8, self.is_le).unwrap_or(0);
                     (ro, (info >> 32) as usize)
                 } else {
                     let ro = read_u32(rel_bytes, off, self.is_le).unwrap_or(0) as u64;
+                    if !got_to_stub.contains_key(&ro) {
+                        continue;
+                    }
                     let info = read_u32(rel_bytes, off + 4, self.is_le).unwrap_or(0);
                     (ro, (info >> 8) as usize)
                 };
-                if let Some(name) = dynsym_names.get(sym_idx) {
-                    if !name.is_empty() {
-                        got_to_name.insert(r_offset, name.clone());
-                    }
-                }
-            }
-        }
-
-        if got_to_name.is_empty() {
-            return;
-        }
-
-        let plt = match self.section_by_name(".plt") {
-            Some(s) => s.clone(),
-            None => return,
-        };
-        let plt_bytes = match slice_range(data, plt.offset, plt.size) {
-            Some(b) => b,
-            None => return,
-        };
-
-        match self.arch {
-            Arch::AArch64 => {
-                // Match AArch64 PLT stub pattern: ADRP X16, page; LDR X17, [X16, #off].
-                let mut pos = 0usize;
-                while pos + 12 <= plt_bytes.len() {
-                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
-                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
-                    if let Some(page) = decode_a64_adrp(plt.addr + pos as u64, w0, 16) {
-                        if let Some(lo12) = decode_a64_ldr_uimm64(w1, 16) {
-                            let got_va = page.wrapping_add(lo12);
-                            if let Some(sym_name) = got_to_name.get(&got_va) {
-                                let stub_va = plt.addr + pos as u64;
-                                let label = format!("{sym_name}@plt");
-                                self.plt_by_va.insert(stub_va, label.clone());
-                                self.symbols.push(SymbolInfo {
-                                    raw_name: label.clone(),
-                                    display_name: format!("{}@plt", demangle_symbol(sym_name)),
-                                    va: stub_va,
-                                    size: 16,
-                                    sym_type: 2,
-                                    bind: 1,
-                                    kind: SymbolKind::PltStub,
-                                });
-                            }
-                        }
-                    }
-                    pos += 4;
-                }
-            }
-            Arch::Arm => {
-                // Match classic ARM PLT stub: ADD ip, pc, #imm1; ADD ip, ip, #imm2; LDR pc, [ip, #imm3]!
-                let mut pos = 0usize;
-                while pos + 12 <= plt_bytes.len() {
-                    let w0 = read_u32(plt_bytes, pos, self.is_le).unwrap_or(0);
-                    let w1 = read_u32(plt_bytes, pos + 4, self.is_le).unwrap_or(0);
-                    let w2 = read_u32(plt_bytes, pos + 8, self.is_le).unwrap_or(0);
-                    if let (Some(imm0), Some(imm1), Some(imm2)) = (
-                        decode_arm32_add_pc_ip(w0),
-                        decode_arm32_add_ip_ip(w1),
-                        decode_arm32_ldr_pc_ip(w2),
-                    ) {
-                        let got_va = (plt.addr + pos as u64 + 8)
-                            .wrapping_add(imm0)
-                            .wrapping_add(imm1)
-                            .wrapping_add(imm2);
-                        if let Some(sym_name) = got_to_name.get(&got_va) {
-                            let stub_va = plt.addr + pos as u64;
+                if let Some(&(stub_va, stub_size)) = got_to_stub.get(&r_offset) {
+                    if let Some(&str_off) = dynsym_name_offs.get(sym_idx) {
+                        let sym_name = read_cstr_cow(dynsym_str_bytes, str_off as usize);
+                        if !sym_name.is_empty() {
                             let label = format!("{sym_name}@plt");
-                            self.plt_by_va.insert(stub_va, label.clone());
-                            self.symbols.push(SymbolInfo {
-                                raw_name: label.clone(),
-                                display_name: format!("{}@plt", demangle_symbol(sym_name)),
+                            let disp = format!(
+                                "{}@plt",
+                                demangle_symbol_with_scratch(&sym_name, &mut scratch)
+                            );
+                            plt_by_va.insert(stub_va, label.clone());
+                            plt_syms.push(SymbolInfo {
+                                raw_name: label,
+                                display_name: disp,
                                 va: stub_va,
-                                size: 12,
+                                size: stub_size,
                                 sym_type: 2,
                                 bind: 1,
                                 kind: SymbolKind::PltStub,
                             });
                         }
                     }
-                    pos += 4;
                 }
             }
-            _ => {}
         }
+        (plt_by_va, plt_syms)
     }
 
-    fn parse_unwind_tables(&mut self, data: &[u8]) {
-        if let Some(exidx) = self.section_by_name(".ARM.exidx").cloned() {
+    fn collect_unwind_tables(&self, data: &[u8]) -> Vec<UnwindFunc> {
+        let mut out = Vec::new();
+        if let Some(exidx) = self.section_by_name(".ARM.exidx") {
             if let Some(bytes) = slice_range(data, exidx.offset, exidx.size) {
                 let mut items = Vec::with_capacity(bytes.len() / 8);
                 let mut off = 0usize;
@@ -1001,19 +1075,20 @@ impl ElfBinary {
                         .get(i + 1)
                         .map(|next| next.saturating_sub(start))
                         .unwrap_or(0);
-                    self.unwind_funcs.push(UnwindFunc { va: start, size });
+                    out.push(UnwindFunc { va: start, size });
                 }
             }
         }
 
-        if let Some(eh) = self.section_by_name(".eh_frame").cloned() {
+        if let Some(eh) = self.section_by_name(".eh_frame") {
             if let Some(bytes) = slice_range(data, eh.offset, eh.size) {
-                self.parse_eh_frame(eh.addr, bytes);
+                self.parse_eh_frame(eh.addr, bytes, &mut out);
             }
         }
+        out
     }
 
-    fn parse_eh_frame(&mut self, sec_va: u64, bytes: &[u8]) {
+    fn parse_eh_frame(&self, sec_va: u64, bytes: &[u8], out: &mut Vec<UnwindFunc>) {
         let mut cie_ptr_encs: HashMap<usize, u8> = HashMap::new();
         let mut pos = 0usize;
         while pos + 4 <= bytes.len() {
@@ -1049,7 +1124,7 @@ impl ElfBinary {
                     decode_eh_ptr_pair(bytes, field_off, sec_va, ptr_enc, self.is_64, self.is_le)
                 {
                     if start_va > 0 {
-                        self.unwind_funcs.push(UnwindFunc { va: start_va, size: fde_size });
+                        out.push(UnwindFunc { va: start_va, size: fde_size });
                     }
                 }
             }
@@ -1077,12 +1152,108 @@ fn slice_range(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
 }
 
 fn read_cstr(bytes: &[u8], off: usize) -> String {
+    read_cstr_cow(bytes, off).into_owned()
+}
+
+#[inline]
+fn read_cstr_cow(bytes: &[u8], off: usize) -> Cow<'_, str> {
     if off >= bytes.len() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let slice = &bytes[off..];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    String::from_utf8_lossy(&slice[..end])
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn parse_symbol_chunk(
+    sym_bytes: &[u8],
+    str_bytes: &[u8],
+    start_idx: usize,
+    end_idx: usize,
+    entsize: usize,
+    is_64: bool,
+    is_le: bool,
+    arch: Arch,
+    is_dynsym: bool,
+    scratch: &mut DemangleScratch,
+) -> (Vec<SymbolInfo>, Vec<ArmMapEntry>, Vec<u32>, Vec<u64>) {
+    let chunk_len = end_idx.saturating_sub(start_idx);
+    let mut syms = Vec::with_capacity(chunk_len);
+    let mut arm_map = Vec::new();
+    let mut dyn_offs = if is_dynsym { Vec::with_capacity(chunk_len) } else { Vec::new() };
+    let mut dyn_vals = if is_dynsym { Vec::with_capacity(chunk_len) } else { Vec::new() };
+
+    for idx in start_idx..end_idx {
+        let base = idx * entsize;
+        let (st_name, info, shndx, value, size) = if is_64 {
+            (
+                read_u32(sym_bytes, base, is_le).unwrap_or(0),
+                sym_bytes[base + 4],
+                read_u16(sym_bytes, base + 6, is_le).unwrap_or(0),
+                read_u64(sym_bytes, base + 8, is_le).unwrap_or(0),
+                read_u64(sym_bytes, base + 16, is_le).unwrap_or(0),
+            )
+        } else {
+            (
+                read_u32(sym_bytes, base, is_le).unwrap_or(0),
+                sym_bytes[base + 12],
+                read_u16(sym_bytes, base + 14, is_le).unwrap_or(0),
+                read_u32(sym_bytes, base + 4, is_le).unwrap_or(0) as u64,
+                read_u32(sym_bytes, base + 8, is_le).unwrap_or(0) as u64,
+            )
+        };
+
+        let raw_cow = read_cstr_cow(str_bytes, st_name as usize);
+        if is_dynsym {
+            dyn_offs.push(st_name);
+            let rel_val = if arch == Arch::Arm && (info & 0x0F) == 2 { value & !1 } else { value };
+            dyn_vals.push(if shndx != 0 { rel_val } else { 0 });
+        }
+        if raw_cow.is_empty() {
+            continue;
+        }
+        if let Some(mode) = mapping_symbol_mode(arch, &raw_cow) {
+            if shndx != 0 && value != 0 {
+                arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 3 });
+            }
+            continue;
+        }
+        let sym_type = info & 0x0F;
+        let bind = info >> 4;
+        if sym_type == 3 || sym_type == 4 {
+            continue;
+        }
+
+        let kind = if is_dynsym && shndx == 0 {
+            SymbolKind::Import
+        } else if bind == 0 {
+            SymbolKind::Local
+        } else {
+            SymbolKind::Export
+        };
+
+        let norm_va = if arch == Arch::Arm && matches!(sym_type, 2 | 10) && shndx != 0 && value != 0 {
+            let mode = if (value & 1) != 0 { ArmMode::Thumb } else { ArmMode::Arm };
+            arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 2 });
+            value & !1
+        } else {
+            value
+        };
+
+        let display_name = demangle_symbol_with_scratch(&raw_cow, scratch);
+        syms.push(SymbolInfo {
+            raw_name: raw_cow.into_owned(),
+            display_name,
+            va: norm_va,
+            size,
+            sym_type,
+            bind,
+            kind,
+        });
+    }
+
+    (syms, arm_map, dyn_offs, dyn_vals)
 }
 
 fn mapping_symbol_mode(arch: Arch, name: &str) -> Option<ArmMode> {
@@ -1470,7 +1641,7 @@ mod tests {
         write_shdr64(&mut buf, 2, 11, SHT_RELR, 352, 8, 8);
 
         let elf = ElfBinary::parse(&buf).expect("parse RELR ELF64");
-        assert_eq!(elf.relocs_by_target.get(&0x5000), Some(&vec![0x1180]));
+        assert_eq!(elf.relocs_by_target.get_vec(0x5000), vec![0x1180]);
         assert_eq!(elf.va_to_offset(u64::MAX), None);
         assert!(read_u64(&buf, usize::MAX, true).is_err());
     }

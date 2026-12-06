@@ -253,7 +253,7 @@ mod tests {
             unwind_funcs: vec![],
             arm_map: vec![],
             file_len: blob.len(),
-            relocs_by_target: HashMap::new(),
+            relocs_by_target: Default::default(),
         };
 
         let items = scan_strings(&blob, &elf);
@@ -293,7 +293,7 @@ mod tests {
             unwind_funcs: vec![],
             arm_map: vec![],
             file_len: blob.len(),
-            relocs_by_target: HashMap::new(),
+            relocs_by_target: Default::default(),
         };
 
         let items = scan_strings(&blob, &elf);

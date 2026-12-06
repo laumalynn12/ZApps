@@ -1,10 +1,9 @@
 //! 3-layer ELF function discovery (symbols/PLT, unwind tables, call targets & prologues).
 
-use crate::arch::{
-    decode_instruction_ex, fast_a64_branch_target, is_prologue_bytes, scan_raw_insns,
-};
+use crate::arch::{decode_instruction_ex, is_prologue_bytes, scan_raw_insns};
 use crate::binary::elf::{read_u16, read_u32, Arch, ElfBinary, SymbolKind};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionSource {
@@ -47,7 +46,8 @@ pub struct FunctionEntry {
 }
 
 pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
-    let mut map: BTreeMap<u64, FunctionEntry> = BTreeMap::new();
+    let mut entries: Vec<FunctionEntry> =
+        Vec::with_capacity(elf.symbols.len() + elf.unwind_funcs.len());
 
     // Layer 1: Named symbols (STT_FUNC) and PLT stubs.
     for sym in &elf.symbols {
@@ -64,16 +64,13 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
             FunctionSource::Symbol
         };
         let norm_va = if elf.arch == Arch::Arm { sym.va & !1 } else { sym.va };
-        insert_candidate(
-            &mut map,
-            FunctionEntry {
-                va: norm_va,
-                size: sym.size,
-                name: sym.display_name.clone(),
-                source,
-                is_named: true,
-            },
-        );
+        entries.push(FunctionEntry {
+            va: norm_va,
+            size: sym.size,
+            name: sym.display_name.clone(),
+            source,
+            is_named: true,
+        });
     }
 
     // Layer 2: Compiler unwind tables (.eh_frame / .ARM.exidx).
@@ -81,234 +78,285 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
         if unw.va == 0 {
             continue;
         }
-        insert_candidate(
-            &mut map,
-            FunctionEntry {
-                va: unw.va,
-                size: unw.size,
-                name: format!("sub_{:X}", unw.va),
-                source: FunctionSource::Unwind,
-                is_named: false,
-            },
-        );
+        entries.push(FunctionEntry {
+            va: unw.va,
+            size: unw.size,
+            name: format!("sub_{:X}", unw.va),
+            source: FunctionSource::Unwind,
+            is_named: false,
+        });
+    }
+
+    entries.sort_unstable_by(|a, b| {
+        a.va.cmp(&b.va)
+            .then(b.source.priority().cmp(&a.source.priority()))
+            .then(b.size.cmp(&a.size))
+    });
+    let mut list: Vec<FunctionEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        if let Some(last) = list.last_mut() {
+            if last.va == e.va {
+                if last.size == 0 && e.size > 0 {
+                    last.size = e.size;
+                }
+                continue;
+            }
+        }
+        list.push(e);
     }
 
     // Merge covered intervals [va, va + size) from higher-priority Layer 1/2 entries
     // so Layer 3 never fabricates fake sub_XXXX functions inside known functions (bug a).
-    let covered = build_covered_intervals(&map);
+    let covered = build_covered_intervals(&list);
+    let known_count = list.len();
+    let mut l3_extra: HashMap<u64, FunctionEntry> = HashMap::new();
 
     // Layer 3: Linear sweep over executable .text for BL targets & standard prologues.
     let mut text_end_va = 0u64;
     if let Some((text_va, start_off, len)) = elf.text_range() {
         let end_off = start_off.saturating_add(len).min(data.len());
         text_end_va = text_va.saturating_add((end_off - start_off) as u64);
-        for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
-            let slice = &data[s_off..e_off];
-            match elf.arch {
-                Arch::AArch64 => {
-                    let mut off = 0usize;
-                    while off.checked_add(4).map(|e| e <= slice.len()).unwrap_or(false) {
-                        let va = reg_va.wrapping_add(off as u64);
-                        if let Ok(w) = read_u32(slice, off, elf.is_le) {
-                            if let Some((target, true)) = fast_a64_branch_target(va, w) {
-                                if target >= text_va
-                                    && target < text_end_va
-                                    && !is_inside_covered(&covered, target)
-                                {
-                                    insert_candidate(
-                                        &mut map,
-                                        FunctionEntry {
-                                            va: target,
-                                            size: 0,
-                                            name: format!("sub_{target:X}"),
-                                            source: FunctionSource::CallTarget,
-                                            is_named: false,
-                                        },
-                                    );
-                                }
+
+        if elf.arch == Arch::AArch64 {
+            let total_words = end_off.saturating_sub(start_off) / 4;
+            let bitset_len = total_words.div_ceil(64);
+            let call_bits: Vec<AtomicU64> = (0..bitset_len).map(|_| AtomicU64::new(0)).collect();
+            let mut pro_vas: Vec<u64> = Vec::new();
+            let is_le = elf.is_le;
+            let n_threads = if end_off.saturating_sub(start_off) >= 512 * 1024 {
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 6)).unwrap_or(1)
+            } else {
+                1
+            };
+
+            for (reg_va, s_off, e_off, _) in elf.code_regions(text_va, start_off, end_off) {
+                let slice = &data[s_off..e_off];
+                let reg_words = slice.len() / 4;
+                if reg_words == 0 {
+                    continue;
+                }
+                if n_threads <= 1 || slice.len() < 512 * 1024 {
+                    scan_a64_l3_chunk(
+                        slice,
+                        reg_va,
+                        text_va,
+                        text_end_va,
+                        is_le,
+                        &covered,
+                        &call_bits,
+                        &mut pro_vas,
+                    );
+                } else {
+                    let per_words = reg_words.div_ceil(n_threads);
+                    let chunk_pros: Vec<Vec<u64>> = std::thread::scope(|scope| {
+                        let cb = &call_bits;
+                        let cov = &covered;
+                        let mut handles = Vec::with_capacity(n_threads);
+                        for tid in 0..n_threads {
+                            let ws = tid * per_words;
+                            if ws >= reg_words {
+                                break;
                             }
-                            if !is_inside_covered(&covered, va)
-                                && is_prologue_bytes(Arch::AArch64, elf.is_le, false, &slice[off..off + 4])
-                            {
-                                insert_candidate(
-                                    &mut map,
-                                    FunctionEntry {
-                                        va,
-                                        size: 0,
-                                        name: format!("sub_{va:X}"),
-                                        source: FunctionSource::Prologue,
-                                        is_named: false,
-                                    },
+                            let we = ((tid + 1) * per_words).min(reg_words);
+                            let sub_slice = &slice[ws * 4..we * 4];
+                            let sub_va = reg_va.wrapping_add((ws * 4) as u64);
+                            handles.push(scope.spawn(move || {
+                                let mut local_pro = Vec::new();
+                                scan_a64_l3_chunk(
+                                    sub_slice,
+                                    sub_va,
+                                    text_va,
+                                    text_end_va,
+                                    is_le,
+                                    cov,
+                                    cb,
+                                    &mut local_pro,
                                 );
-                            }
+                                local_pro
+                            }));
                         }
-                        off += 4;
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for p in chunk_pros {
+                        pro_vas.extend(p);
                     }
                 }
-                Arch::Arm if !is_thumb => {
-                    let mut off = 0usize;
-                    while off.checked_add(4).map(|e| e <= slice.len()).unwrap_or(false) {
-                        let va = reg_va.wrapping_add(off as u64);
-                        if let Ok(w) = read_u32(slice, off, elf.is_le) {
-                            if let Some(target) = fast_arm_a32_bl(va, w) {
-                                let norm = target & !1;
-                                if norm >= text_va
-                                    && norm < text_end_va
-                                    && !is_inside_covered(&covered, norm)
-                                {
-                                    insert_candidate(
-                                        &mut map,
-                                        FunctionEntry {
-                                            va: norm,
-                                            size: 0,
-                                            name: format!("sub_{norm:X}"),
-                                            source: FunctionSource::CallTarget,
-                                            is_named: false,
-                                        },
-                                    );
-                                }
-                            }
-                            if !is_inside_covered(&covered, va)
-                                && is_prologue_bytes(Arch::Arm, elf.is_le, false, &slice[off..off + 4])
-                            {
-                                insert_candidate(
-                                    &mut map,
-                                    FunctionEntry {
-                                        va,
-                                        size: 0,
-                                        name: format!("sub_{va:X}"),
-                                        source: FunctionSource::Prologue,
-                                        is_named: false,
-                                    },
-                                );
-                            }
-                        }
-                        off += 4;
+            }
+
+            let mut call_vas = Vec::new();
+            for (w_idx, atom) in call_bits.into_iter().enumerate() {
+                let mut w = atom.into_inner();
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let va = text_va.wrapping_add(((w_idx * 64 + bit) * 4) as u64);
+                    if !is_inside_covered(&covered, va)
+                        && list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                    {
+                        call_vas.push(va);
+                        list.push(FunctionEntry {
+                            va,
+                            size: 0,
+                            name: format!("sub_{va:X}"),
+                            source: FunctionSource::CallTarget,
+                            is_named: false,
+                        });
                     }
                 }
-                Arch::Arm => {
-                    // Thumb mode (2B & 4B mixed instructions): prefilter BL/BLX & PUSH.
-                    let mut off = 0usize;
-                    while off.checked_add(2).map(|e| e <= slice.len()).unwrap_or(false) {
-                        let va = reg_va.wrapping_add(off as u64);
-                        let h0 = read_u16(slice, off, elf.is_le).unwrap_or(0);
-                        let is_32bit = (h0 & 0xF800) == 0xE800
-                            || (h0 & 0xF800) == 0xF000
-                            || (h0 & 0xF800) == 0xF800;
-                        if is_32bit && off + 4 <= slice.len() {
-                            if (h0 & 0xF800) == 0xF000 {
-                                let h1 = read_u16(slice, off + 2, elf.is_le).unwrap_or(0);
-                                if (h1 & 0xC000) == 0xC000 {
-                                    let dec = decode_instruction_ex(
-                                        Arch::Arm,
-                                        va,
-                                        &slice[off..],
-                                        elf.is_le,
-                                        true,
-                                    );
-                                    if dec.is_call {
-                                        if let Some(target) = dec.branch_target {
-                                            let norm = target & !1;
-                                            if norm >= text_va
-                                                && norm < text_end_va
-                                                && !is_inside_covered(&covered, norm)
-                                            {
-                                                insert_candidate(
-                                                    &mut map,
-                                                    FunctionEntry {
-                                                        va: norm,
-                                                        size: 0,
-                                                        name: format!("sub_{norm:X}"),
-                                                        source: FunctionSource::CallTarget,
-                                                        is_named: false,
-                                                    },
-                                                );
+            }
+
+            pro_vas.sort_unstable();
+            pro_vas.dedup();
+            for va in pro_vas {
+                if list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                    && call_vas.binary_search(&va).is_err()
+                {
+                    list.push(FunctionEntry {
+                        va,
+                        size: 0,
+                        name: format!("sub_{va:X}"),
+                        source: FunctionSource::Prologue,
+                        is_named: false,
+                    });
+                }
+            }
+            if list.len() > known_count {
+                list.sort_unstable_by(|a, b| {
+                    a.va.cmp(&b.va)
+                        .then(b.source.priority().cmp(&a.source.priority()))
+                });
+                list.dedup_by_key(|f| f.va);
+            }
+        } else {
+            for (reg_va, s_off, e_off, is_thumb) in elf.code_regions(text_va, start_off, end_off) {
+                let slice = &data[s_off..e_off];
+                match elf.arch {
+                    Arch::Arm if !is_thumb => {
+                        let mut off = 0usize;
+                        while off.checked_add(4).map(|e| e <= slice.len()).unwrap_or(false) {
+                            let va = reg_va.wrapping_add(off as u64);
+                            if let Ok(w) = read_u32(slice, off, elf.is_le) {
+                                if let Some(target) = fast_arm_a32_bl(va, w) {
+                                    let norm = target & !1;
+                                    if norm >= text_va
+                                        && norm < text_end_va
+                                        && !is_inside_covered(&covered, norm)
+                                        && list[..known_count].binary_search_by_key(&norm, |f| f.va).is_err()
+                                    {
+                                        insert_l3(
+                                            &mut l3_extra,
+                                            norm,
+                                            FunctionSource::CallTarget,
+                                        );
+                                    }
+                                }
+                                if is_prologue_bytes(Arch::Arm, elf.is_le, false, &slice[off..off + 4])
+                                    && !is_inside_covered(&covered, va)
+                                    && list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                                {
+                                    insert_l3(&mut l3_extra, va, FunctionSource::Prologue);
+                                }
+                            }
+                            off += 4;
+                        }
+                    }
+                    Arch::Arm => {
+                        let mut off = 0usize;
+                        while off.checked_add(2).map(|e| e <= slice.len()).unwrap_or(false) {
+                            let va = reg_va.wrapping_add(off as u64);
+                            let h0 = read_u16(slice, off, elf.is_le).unwrap_or(0);
+                            let is_32bit = (h0 & 0xF800) == 0xE800
+                                || (h0 & 0xF800) == 0xF000
+                                || (h0 & 0xF800) == 0xF800;
+                            if is_32bit && off + 4 <= slice.len() {
+                                if (h0 & 0xF800) == 0xF000 {
+                                    let h1 = read_u16(slice, off + 2, elf.is_le).unwrap_or(0);
+                                    if (h1 & 0xC000) == 0xC000 {
+                                        let dec = decode_instruction_ex(
+                                            Arch::Arm,
+                                            va,
+                                            &slice[off..],
+                                            elf.is_le,
+                                            true,
+                                        );
+                                        if dec.is_call {
+                                            if let Some(target) = dec.branch_target {
+                                                let norm = target & !1;
+                                                if norm >= text_va
+                                                    && norm < text_end_va
+                                                    && !is_inside_covered(&covered, norm)
+                                                    && list[..known_count]
+                                                        .binary_search_by_key(&norm, |f| f.va)
+                                                        .is_err()
+                                                {
+                                                    insert_l3(
+                                                        &mut l3_extra,
+                                                        norm,
+                                                        FunctionSource::CallTarget,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                if is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 4])
+                                    && !is_inside_covered(&covered, va)
+                                    && list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                                {
+                                    insert_l3(&mut l3_extra, va, FunctionSource::Prologue);
+                                }
+                                off += 4;
+                            } else {
+                                if is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 2])
+                                    && !is_inside_covered(&covered, va)
+                                    && list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                                {
+                                    insert_l3(&mut l3_extra, va, FunctionSource::Prologue);
+                                }
+                                off += 2;
                             }
-                            if !is_inside_covered(&covered, va)
-                                && is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 4])
-                            {
-                                insert_candidate(
-                                    &mut map,
-                                    FunctionEntry {
-                                        va,
-                                        size: 0,
-                                        name: format!("sub_{va:X}"),
-                                        source: FunctionSource::Prologue,
-                                        is_named: false,
-                                    },
-                                );
-                            }
-                            off += 4;
-                        } else {
-                            if !is_inside_covered(&covered, va)
-                                && is_prologue_bytes(Arch::Arm, elf.is_le, true, &slice[off..off + 2])
-                            {
-                                insert_candidate(
-                                    &mut map,
-                                    FunctionEntry {
-                                        va,
-                                        size: 0,
-                                        name: format!("sub_{va:X}"),
-                                        source: FunctionSource::Prologue,
-                                        is_named: false,
-                                    },
-                                );
-                            }
-                            off += 2;
                         }
                     }
-                }
-                _ => {
-                    // Other architectures: zero-String-alloc Capstone `detail=false` scan.
-                    scan_raw_insns(elf.arch, elf.is_le, is_thumb, slice, reg_va, |va, insn_id, raw| {
-                        if !is_inside_covered(&covered, va)
-                            && is_prologue_bytes(elf.arch, elf.is_le, is_thumb, raw)
-                        {
-                            insert_candidate(
-                                &mut map,
-                                FunctionEntry {
-                                    va,
-                                    size: 0,
-                                    name: format!("sub_{va:X}"),
-                                    source: FunctionSource::Prologue,
-                                    is_named: false,
-                                },
-                            );
-                        }
-                        if is_potential_call_id(elf.arch, insn_id) {
-                            let dec = decode_instruction_ex(elf.arch, va, raw, elf.is_le, is_thumb);
-                            if dec.is_call {
-                                if let Some(target) = dec.branch_target {
-                                    if target >= text_va
-                                        && target < text_end_va
-                                        && !is_inside_covered(&covered, target)
-                                    {
-                                        insert_candidate(
-                                            &mut map,
-                                            FunctionEntry {
-                                                va: target,
-                                                size: 0,
-                                                name: format!("sub_{target:X}"),
-                                                source: FunctionSource::CallTarget,
-                                                is_named: false,
-                                            },
-                                        );
+                    _ => {
+                        scan_raw_insns(elf.arch, elf.is_le, is_thumb, slice, reg_va, |va, insn_id, raw| {
+                            if is_prologue_bytes(elf.arch, elf.is_le, is_thumb, raw)
+                                && !is_inside_covered(&covered, va)
+                                && list[..known_count].binary_search_by_key(&va, |f| f.va).is_err()
+                            {
+                                insert_l3(&mut l3_extra, va, FunctionSource::Prologue);
+                            }
+                            if is_potential_call_id(elf.arch, insn_id) {
+                                let dec = decode_instruction_ex(elf.arch, va, raw, elf.is_le, is_thumb);
+                                if dec.is_call {
+                                    if let Some(target) = dec.branch_target {
+                                        if target >= text_va
+                                            && target < text_end_va
+                                            && !is_inside_covered(&covered, target)
+                                            && list[..known_count]
+                                                .binary_search_by_key(&target, |f| f.va)
+                                                .is_err()
+                                        {
+                                            insert_l3(
+                                                &mut l3_extra,
+                                                target,
+                                                FunctionSource::CallTarget,
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                        true
-                    });
+                            true
+                        });
+                    }
                 }
+            }
+            if !l3_extra.is_empty() {
+                list.extend(l3_extra.into_values());
+                list.sort_unstable_by_key(|f| f.va);
             }
         }
     }
 
-    let mut list: Vec<FunctionEntry> = map.into_values().collect();
     // Fill missing function sizes using the next function boundary inside .text.
     for i in 0..list.len() {
         if list[i].size == 0 {
@@ -324,9 +372,85 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     list
 }
 
-fn build_covered_intervals(map: &BTreeMap<u64, FunctionEntry>) -> Vec<(u64, u64)> {
-    let mut intervals: Vec<(u64, u64)> = map
-        .values()
+#[allow(clippy::too_many_arguments)]
+fn scan_a64_l3_chunk(
+    slice: &[u8],
+    reg_va: u64,
+    text_va: u64,
+    text_end_va: u64,
+    is_le: bool,
+    covered: &[(u64, u64)],
+    call_bits: &[AtomicU64],
+    pro_vas: &mut Vec<u64>,
+) {
+    for (idx, chunk) in slice.chunks_exact(4).enumerate() {
+        let w = if is_le {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let va = reg_va.wrapping_add((idx * 4) as u64);
+
+        if (w >> 26) == 0x25 {
+            let imm26 = (((w & 0x03FF_FFFF) as i32) << 6) >> 6;
+            let target = (va as i64).wrapping_add((imm26 as i64) * 4) as u64;
+            if target >= text_va && target < text_end_va {
+                let delta = target - text_va;
+                if (delta & 3) == 0 {
+                    let bit_idx = (delta >> 2) as usize;
+                    let word_idx = bit_idx >> 6;
+                    if let Some(slot) = call_bits.get(word_idx) {
+                        let mask = 1u64 << (bit_idx & 63);
+                        if (slot.load(Ordering::Relaxed) & mask) == 0 {
+                            slot.fetch_or(mask, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check fast bitwise prologue FIRST before binary search on `covered`.
+        if is_a64_prologue_word(w) && !is_inside_covered(covered, va) {
+            pro_vas.push(va);
+        }
+    }
+}
+
+#[inline]
+fn is_a64_prologue_word(w: u32) -> bool {
+    (w & 0xFFC0_7FFF) == 0xA980_7BFD
+        || w == 0xD503_233F
+        || w == 0xD503_237F
+        || w == 0xD503_245F
+        || w == 0xD503_24DF
+        || (w & 0xFF80_03FF) == 0xD100_03FF
+}
+
+fn insert_l3(extra: &mut HashMap<u64, FunctionEntry>, va: u64, source: FunctionSource) {
+    match extra.get_mut(&va) {
+        Some(existing) => {
+            if source.priority() > existing.source.priority() {
+                existing.source = source;
+            }
+        }
+        None => {
+            extra.insert(
+                va,
+                FunctionEntry {
+                    va,
+                    size: 0,
+                    name: format!("sub_{va:X}"),
+                    source,
+                    is_named: false,
+                },
+            );
+        }
+    }
+}
+
+fn build_covered_intervals(list: &[FunctionEntry]) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = list
+        .iter()
         .filter(|f| f.size > 0 && f.source.priority() >= FunctionSource::Unwind.priority())
         .map(|f| (f.va, f.va.saturating_add(f.size)))
         .collect();
@@ -389,24 +513,6 @@ fn is_potential_call_id(arch: Arch, insn_id: u32) -> bool {
     }
 }
 
-fn insert_candidate(map: &mut BTreeMap<u64, FunctionEntry>, candidate: FunctionEntry) {
-    match map.get_mut(&candidate.va) {
-        Some(existing) => {
-            if candidate.source.priority() > existing.source.priority() {
-                let preserved_size = if candidate.size > 0 { candidate.size } else { existing.size };
-                *existing = FunctionEntry {
-                    size: preserved_size,
-                    ..candidate
-                };
-            } else if existing.size == 0 && candidate.size > 0 {
-                existing.size = candidate.size;
-            }
-        }
-        None => {
-            map.insert(candidate.va, candidate);
-        }
-    }
-}
 
 pub fn find_containing_function(funcs: &[FunctionEntry], va: u64) -> Option<&FunctionEntry> {
     if funcs.is_empty() {
@@ -427,7 +533,7 @@ pub fn find_containing_function(funcs: &[FunctionEntry], va: u64) -> Option<&Fun
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::elf::{Arch, ElfBinary, SectionInfo};
+    use crate::binary::elf::{Arch, ElfBinary, RelocTable, SectionInfo};
     use std::collections::HashMap;
 
     #[test]
@@ -466,7 +572,7 @@ mod tests {
             unwind_funcs: vec![],
             arm_map: vec![],
             file_len: bytes.len(),
-            relocs_by_target: HashMap::new(),
+            relocs_by_target: RelocTable::default(),
         };
 
         let funcs = discover_functions(&bytes, &elf);
@@ -517,7 +623,7 @@ mod tests {
             unwind_funcs: vec![],
             arm_map: vec![],
             file_len: bytes.len(),
-            relocs_by_target: HashMap::new(),
+            relocs_by_target: RelocTable::default(),
         };
         let funcs = discover_functions(&bytes, &elf);
         assert_eq!(funcs.len(), 1);

@@ -4,15 +4,26 @@ const MAX_OUTPUT_BYTES: usize = 4096;
 const MAX_SUBS: usize = 256;
 const MAX_DEPTH: u8 = 16;
 
+#[derive(Default)]
+pub struct DemangleScratch {
+    subs: Vec<String>,
+}
+
 pub fn demangle_symbol(name: &str) -> String {
+    let mut scratch = DemangleScratch::default();
+    demangle_symbol_with_scratch(name, &mut scratch)
+}
+
+pub fn demangle_symbol_with_scratch(name: &str, scratch: &mut DemangleScratch) -> String {
     if !name.starts_with("_Z") {
         return name.to_string();
     }
+    scratch.subs.clear();
     let bytes = name.as_bytes();
     let mut parser = Parser {
         buf: bytes,
         pos: 2,
-        subs: Vec::new(),
+        subs: &mut scratch.subs,
         depth: 0,
     };
     let Some(demangled) = parser.parse_encoding() else {
@@ -31,14 +42,14 @@ pub fn demangle_symbol(name: &str) -> String {
     demangled
 }
 
-struct Parser<'a> {
+struct Parser<'a, 'b> {
     buf: &'a [u8],
     pos: usize,
-    subs: Vec<String>,
+    subs: &'b mut Vec<String>,
     depth: u8,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     fn peek(&self) -> Option<u8> {
         self.buf.get(self.pos).copied()
     }

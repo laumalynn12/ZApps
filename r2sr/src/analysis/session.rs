@@ -1,9 +1,10 @@
 //! Stateful mmap-backed RE analysis session with windowed TSV serialization.
 
 use crate::analysis::functions::{discover_functions, find_containing_function, FunctionEntry};
-use crate::analysis::strings::{scan_strings, StringEntry};
+use crate::analysis::strings::{scan_strings, StringEncoding, StringEntry};
 use crate::analysis::xrefs::{
-    describe_data_target, find_xrefs_to, inspect_function_flow, step_adrp_state, ArmPicState,
+    describe_data_target_with, find_xrefs_to, inspect_function_flow_with, step_adrp_state,
+    ArmPicState,
 };
 use crate::arch::{decode_instruction_ex, DecodedInsn};
 use crate::binary::elf::{Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind};
@@ -30,20 +31,33 @@ impl AnalysisSession {
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
 
         let elf = ElfBinary::parse(&mmap)?;
-        let strings = scan_strings(&mmap, &elf);
-        let functions = discover_functions(&mmap, &elf);
+        let (strings, functions) = std::thread::scope(|scope| {
+            let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
+            let f_handle = scope.spawn(|| discover_functions(&mmap, &elf));
+            (s_handle.join().unwrap(), f_handle.join().unwrap())
+        });
 
-        let mut string_index_by_va = HashMap::with_capacity(strings.len());
-        for (i, s) in strings.iter().enumerate() {
-            string_index_by_va.entry(s.va).or_insert(i);
-        }
-
-        let mut symbol_by_va = HashMap::with_capacity(elf.symbols.len());
-        for (i, sym) in elf.symbols.iter().enumerate() {
-            if sym.va != 0 {
-                symbol_by_va.entry(sym.va).or_insert(i);
-            }
-        }
+        let (string_index_by_va, symbol_by_va) = std::thread::scope(|scope| {
+            let s_ref = &strings;
+            let sym_ref = &elf.symbols;
+            let sh = scope.spawn(move || {
+                let mut map = HashMap::with_capacity(s_ref.len());
+                for (i, s) in s_ref.iter().enumerate() {
+                    map.entry(s.va).or_insert(i);
+                }
+                map
+            });
+            let syh = scope.spawn(move || {
+                let mut map = HashMap::with_capacity(sym_ref.len());
+                for (i, sym) in sym_ref.iter().enumerate() {
+                    if sym.va != 0 {
+                        map.entry(sym.va).or_insert(i);
+                    }
+                }
+                map
+            });
+            (sh.join().unwrap(), syh.join().unwrap())
+        });
 
         Ok(Self {
             mmap,
@@ -100,20 +114,30 @@ impl AnalysisSession {
     }
 
     pub fn query_strings_tsv(&self, query: &str, offset: usize, limit: usize) -> String {
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim().to_ascii_lowercase();
+        let needle_bytes = needle.as_bytes();
+        let check_hex = is_hex_query(needle_bytes);
         let mut matched: Vec<(&StringEntry, String)> = Vec::new();
         let mut total = 0usize;
 
         for entry in &self.strings {
-            let preview = entry.read_preview(&self.mmap, 120);
-            if !needle.is_empty() {
-                let va_hex = format!("0x{:x}", entry.va);
-                if !preview.to_lowercase().contains(&needle) && !va_hex.contains(&needle) {
-                    continue;
-                }
+            let need_match = if needle_bytes.is_empty() {
+                true
+            } else if check_hex && va_contains_hex_lower(entry.va, needle_bytes) {
+                true
+            } else if entry.encoding == StringEncoding::Ascii {
+                let start = entry.file_offset as usize;
+                let end = start.saturating_add(entry.byte_len as usize).min(self.mmap.len());
+                start < end && contains_ascii_icase(&self.mmap[start..end], needle_bytes)
+            } else {
+                let preview = entry.read_preview(&self.mmap, 120);
+                contains_ascii_icase(preview.as_bytes(), needle_bytes)
+            };
+            if !need_match {
+                continue;
             }
             if total >= offset && matched.len() < limit {
-                matched.push((entry, preview));
+                matched.push((entry, entry.read_preview(&self.mmap, 120)));
             }
             total += 1;
         }
@@ -142,7 +166,9 @@ impl AnalysisSession {
 
     // filter: 0 = All, 1 = Named only, 2 = sub_* only
     pub fn query_functions_tsv(&self, query: &str, filter: i32, offset: usize, limit: usize) -> String {
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim().to_ascii_lowercase();
+        let needle_bytes = needle.as_bytes();
+        let check_hex = is_hex_query(needle_bytes);
         let mut matched: Vec<&FunctionEntry> = Vec::new();
         let mut total = 0usize;
 
@@ -152,9 +178,9 @@ impl AnalysisSession {
                 2 if func.is_named => continue,
                 _ => {}
             }
-            if !needle.is_empty() {
-                let va_hex = format!("0x{:x}", func.va);
-                if !func.name.to_lowercase().contains(&needle) && !va_hex.contains(&needle) {
+            if !needle_bytes.is_empty() {
+                let name_hit = contains_ascii_icase(func.name.as_bytes(), needle_bytes);
+                if !name_hit && !(check_hex && va_contains_hex_lower(func.va, needle_bytes)) {
                     continue;
                 }
             }
@@ -183,7 +209,9 @@ impl AnalysisSession {
 
     // filter: 0 = All, 1 = Imports/PLT, 2 = Exports
     pub fn query_symbols_tsv(&self, query: &str, filter: i32, offset: usize, limit: usize) -> String {
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim().to_ascii_lowercase();
+        let needle_bytes = needle.as_bytes();
+        let check_hex = is_hex_query(needle_bytes);
         let mut matched: Vec<&SymbolInfo> = Vec::new();
         let mut total = 0usize;
 
@@ -193,12 +221,10 @@ impl AnalysisSession {
                 2 if sym.kind != SymbolKind::Export => continue,
                 _ => {}
             }
-            if !needle.is_empty() {
-                let va_hex = format!("0x{:x}", sym.va);
-                if !sym.display_name.to_lowercase().contains(&needle)
-                    && !sym.raw_name.to_lowercase().contains(&needle)
-                    && !va_hex.contains(&needle)
-                {
+            if !needle_bytes.is_empty() {
+                let name_hit = contains_ascii_icase(sym.display_name.as_bytes(), needle_bytes)
+                    || contains_ascii_icase(sym.raw_name.as_bytes(), needle_bytes);
+                if !name_hit && !(check_hex && va_contains_hex_lower(sym.va, needle_bytes)) {
                     continue;
                 }
             }
@@ -243,17 +269,16 @@ impl AnalysisSession {
     }
 
     pub fn inspect_function_tsv(&self, target_va: u64) -> String {
-        let strings_map = self.string_va_map();
-        let syms_map = self.symbol_va_map();
-        let flow = inspect_function_flow(
+        let flow = inspect_function_flow_with(
             &self.mmap,
             &self.elf,
             &self.functions,
-            &strings_map,
-            &syms_map,
+            |va| self.lookup_string(va),
+            |va| self.lookup_symbol(va),
             target_va,
         );
-        let (_, callers_total) = find_xrefs_to(&self.mmap, &self.elf, &self.functions, flow.start_va);
+        // Callers are fetched asynchronously by UI via find_xrefs_to_tsv so opening Disasm is instant.
+        let callers_total = 0usize;
 
         let mut out = String::new();
         let file_off = self.elf.va_to_offset(flow.start_va).unwrap_or(0);
@@ -296,8 +321,6 @@ impl AnalysisSession {
         let Some(start_off) = self.elf.va_to_offset(cur_va) else {
             return "0\n".to_string();
         };
-        let strings_map = self.string_va_map();
-        let syms_map = self.symbol_va_map();
 
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
         let mut arm_pic = ArmPicState::new();
@@ -345,10 +368,10 @@ impl AnalysisSession {
 
             if let Some(bt) = dec.branch_target {
                 let norm_bt = if self.elf.arch == Arch::Arm { bt & !1 } else { bt };
-                if let Some(lbl) = syms_map
-                    .get(&bt)
-                    .or_else(|| syms_map.get(&norm_bt))
-                    .map(|s| (*s).to_string())
+                if let Some(lbl) = self
+                    .lookup_symbol(bt)
+                    .or_else(|| self.lookup_symbol(norm_bt))
+                    .map(|s| s.to_string())
                     .or_else(|| self.elf.plt_by_va.get(&bt).or_else(|| self.elf.plt_by_va.get(&norm_bt)).cloned())
                     .or_else(|| {
                         find_containing_function(&self.functions, norm_bt)
@@ -361,8 +384,16 @@ impl AnalysisSession {
             } else {
                 let mut eff_data = step_adrp_state(&mut adrp_pages, idx, &dec).map(|(va, _)| va);
                 if eff_data.is_none() && self.elf.arch == Arch::Arm {
-                    for (va, _) in arm_pic.step(&self.mmap, &self.elf, is_thumb, idx, &dec) {
-                        if describe_data_target(&self.mmap, &self.elf, &strings_map, &syms_map, va).is_some() {
+                    for (va, _) in arm_pic.step(&self.mmap, &self.elf, is_thumb, idx, &dec).into_iter().flatten() {
+                        if describe_data_target_with(
+                            &self.mmap,
+                            &self.elf,
+                            |v| self.lookup_string(v),
+                            |v| self.lookup_symbol(v),
+                            va,
+                        )
+                        .is_some()
+                        {
                             eff_data = Some(va);
                             break;
                         }
@@ -373,7 +404,13 @@ impl AnalysisSession {
                 }
 
                 if let Some(dva) = eff_data {
-                    if let Some(desc) = describe_data_target(&self.mmap, &self.elf, &strings_map, &syms_map, dva) {
+                    if let Some(desc) = describe_data_target_with(
+                        &self.mmap,
+                        &self.elf,
+                        |v| self.lookup_string(v),
+                        |v| self.lookup_symbol(v),
+                        dva,
+                    ) {
                         target_va = dva;
                         comment = desc;
                         row_kind = 4;
@@ -415,25 +452,80 @@ impl AnalysisSession {
         out
     }
 
-    fn string_va_map(&self) -> HashMap<u64, &StringEntry> {
-        let mut map = HashMap::with_capacity(self.string_index_by_va.len());
-        for (&va, &idx) in &self.string_index_by_va {
-            if let Some(se) = self.strings.get(idx) {
-                map.insert(va, se);
-            }
-        }
-        map
+    #[inline]
+    fn lookup_string(&self, va: u64) -> Option<&StringEntry> {
+        self.string_index_by_va.get(&va).and_then(|&idx| self.strings.get(idx))
     }
 
-    fn symbol_va_map(&self) -> HashMap<u64, &str> {
-        let mut map = HashMap::with_capacity(self.symbol_by_va.len());
-        for (&va, &idx) in &self.symbol_by_va {
-            if let Some(sym) = self.elf.symbols.get(idx) {
-                map.insert(va, sym.display_name.as_str());
+    #[inline]
+    fn lookup_symbol(&self, va: u64) -> Option<&str> {
+        self.symbol_by_va
+            .get(&va)
+            .and_then(|&idx| self.elf.symbols.get(idx))
+            .map(|sym| sym.display_name.as_str())
+    }
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let nlen = needle_lower.len();
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut j = 1usize;
+            while j < nlen && haystack[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
             }
         }
-        map
+        i += 1;
     }
+    false
+}
+
+#[inline]
+fn is_hex_query(needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let s = needle_lower.strip_prefix(b"0x").unwrap_or(needle_lower);
+    !s.is_empty() && s.len() <= 16 && s.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+#[inline]
+fn va_contains_hex_lower(va: u64, needle_lower: &[u8]) -> bool {
+    let mut buf = [0u8; 20];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut v = va;
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while v != 0 {
+            tmp[len] = HEX[(v & 0xF) as usize];
+            len += 1;
+            v >>= 4;
+        }
+    }
+    for k in 0..len {
+        buf[2 + k] = tmp[len - 1 - k];
+    }
+    let hex_slice = &buf[..2 + len];
+    contains_ascii_icase(hex_slice, needle_lower)
 }
 
 fn sanitize(s: &str) -> String {
