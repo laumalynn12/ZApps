@@ -49,4 +49,21 @@
     <string name="re_next_page">Next</string>
     <string name="re_copied">Copied %1$s</string>
     <string name="re_pick_error">Failed to open library: %1$s</string>
+    <string name="re_close">Close</string>
+    <string name="re_mcp_btn">MCP</string>
+    <string name="re_mcp_btn_on">MCP ON</string>
+    <string name="re_mcp_dialog_title">RE Studio MCP Server</string>
+    <string name="re_mcp_dialog_sub">Expose live r2sr tools over SSE &amp; Streamable HTTP</string>
+    <string name="re_mcp_stopped">STOPPED</string>
+    <string name="re_mcp_running">RUNNING</string>
+    <string name="re_mcp_mode_local">Localhost (ADB)</string>
+    <string name="re_mcp_mode_lan">Wi-Fi LAN</string>
+    <string name="re_mcp_token_label">Bearer Token Auth</string>
+    <string name="re_mcp_token_off">Disabled (open local access)</string>
+    <string name="re_mcp_auth_btn">Toggle</string>
+    <string name="re_mcp_sse_label">SSE Endpoint (tap to copy)</string>
+    <string name="re_mcp_http_label">Streamable HTTP Endpoint (tap to copy)</string>
+    <string name="re_mcp_copy_config">Copy mcp.json Config + adb forward</string>
+    <string name="re_mcp_start">Start Server</string>
+    <string name="re_mcp_stop">Stop Server</string>
 </resources>

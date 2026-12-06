@@ -66,6 +66,22 @@
                 android:textSize="11.5sp" />
         </LinearLayout>
 
+        <TextView
+            android:id="@+id/btnMcpToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_re_tab_inactive"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:minWidth="56dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:text="@string/re_mcp_btn"
+            android:textColor="@color/text_secondary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
         <ImageButton
             android:id="@+id/btnPickLibrary"
             android:layout_width="44dp"
