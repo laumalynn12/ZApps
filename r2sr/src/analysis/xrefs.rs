@@ -695,6 +695,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            init_funcs: vec![],
             arm_map: vec![],
             file_len: bytes.len(),
             relocs_by_target: Default::default(),
@@ -755,6 +756,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            init_funcs: vec![],
             arm_map: vec![
                 ArmMapEntry { va: 0x1000, mode: ArmMode::Arm, priority: 3 },
                 ArmMapEntry { va: 0x1008, mode: ArmMode::Data, priority: 3 },
@@ -815,6 +817,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            init_funcs: vec![],
             arm_map: vec![],
             file_len: bytes.len(),
             relocs_by_target: Default::default(),
@@ -868,6 +871,7 @@ mod tests {
             symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
+            init_funcs: vec![],
             arm_map: vec![
                 ArmMapEntry { va: 0x1000, mode: ArmMode::Arm, priority: 3 },
                 ArmMapEntry { va: 0x100C, mode: ArmMode::Data, priority: 3 },
