@@ -38,8 +38,20 @@ pub enum AbsVal {
     GotLoad(u64),
     StackOff(i64),
     ArgReg(u8),
-    FieldPtr { base_arg: u8, off: i64 },
-    VtableLoad { base_arg: u8, vptr_off: i64, slot_off: i64 },
+    /// 32-bit float, stored as the `f32` bit pattern (`fmov sN, #imm`,
+    /// FP spill/reload). Bit patterns (not `f32`) so `AbsVal` stays `Eq`.
+    FloatConst32(u32),
+    /// 64-bit float, stored as the `f64` bit pattern (`fmov dN, #imm`).
+    FloatConst64(u64),
+    FieldPtr {
+        base_arg: u8,
+        off: i64,
+    },
+    VtableLoad {
+        base_arg: u8,
+        vptr_off: i64,
+        slot_off: i64,
+    },
 }
 
 impl AbsVal {
@@ -52,11 +64,36 @@ impl AbsVal {
     }
 }
 
+/// Abstract spill-stack capacity (audit #39/F-2.4): the old 16-slot model
+/// silently evicted the oldest spill in any function with more than 16
+/// live `[sp, #off]` slots. 64 slots covers every function measured on the
+/// ground-truth libUE4.so (see `measures_max_stack_slots_on_fixture`); an
+/// eviction past this bound still sets `stack_evicted` and is reported via
+/// `FunctionDataflow::truncated`, never silently dropped.
+const ABS_STACK_SLOTS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AbsState {
     regs: [AbsVal; 32],
-    stack: [(i64, AbsVal); 16],
+    /// FP/SIMD scalar registers s0..s31 / d0..d31 (index = v-register
+    /// number). Only float constants are modelled; anything else is
+    /// `Unknown`.
+    fp_regs: [AbsVal; 32],
+    /// Bit i set when `regs[i]` was written since function entry or since
+    /// the last call (a "prepared" argument); clear at entry and on call
+    /// clobber. A register holding a passthrough `ArgReg` value has its
+    /// bit clear, so callers can tell prepared arguments apart from
+    /// values merely carried in from the caller.
+    prepared_gpr: u32,
+    /// Same as `prepared_gpr`, for `fp_regs`.
+    prepared_fp: u32,
+    stack: [(i64, AbsVal); ABS_STACK_SLOTS],
     stack_used: usize,
+    /// Set when a `stack_store` had to evict the oldest slot (more than
+    /// [`ABS_STACK_SLOTS`] live spill slots): the abstract stack is
+    /// incomplete past that point, and the analysis is reported as
+    /// `truncated`.
+    stack_evicted: bool,
     arm_lo16: [Option<u16>; 16],
 }
 
@@ -64,20 +101,24 @@ impl AbsState {
     fn entry(arch: Arch) -> Self {
         let mut s = Self {
             regs: [AbsVal::Unknown; 32],
-            stack: [(0, AbsVal::Unknown); 16],
+            fp_regs: [AbsVal::Unknown; 32],
+            prepared_gpr: 0,
+            prepared_fp: 0,
+            stack: [(0, AbsVal::Unknown); ABS_STACK_SLOTS],
             stack_used: 0,
+            stack_evicted: false,
             arm_lo16: [None; 16],
         };
         match arch {
             Arch::AArch64 => {
-                for r in 0..8 {
-                    s.regs[r] = AbsVal::ArgReg(r as u8);
+                for (r, slot) in s.regs.iter_mut().enumerate().take(8) {
+                    *slot = AbsVal::ArgReg(r as u8);
                 }
                 s.regs[31] = AbsVal::StackOff(0);
             }
             Arch::Arm => {
-                for r in 0..4 {
-                    s.regs[r] = AbsVal::ArgReg(r as u8);
+                for (r, slot) in s.regs.iter_mut().enumerate().take(4) {
+                    *slot = AbsVal::ArgReg(r as u8);
                 }
                 s.regs[13] = AbsVal::StackOff(0);
             }
@@ -93,6 +134,60 @@ impl AbsState {
         s
     }
 
+    /// Writes a GPR value and maintains its prepared bit: a known value
+    /// counts as prepared, `Unknown` clears the bit (the register was
+    /// overwritten with an unmodelled value).
+    fn set_reg(&mut self, idx: usize, val: AbsVal) {
+        if idx >= 32 {
+            return;
+        }
+        self.regs[idx] = val;
+        if val == AbsVal::Unknown {
+            self.prepared_gpr &= !(1u32 << idx);
+        } else {
+            self.prepared_gpr |= 1u32 << idx;
+        }
+    }
+
+    /// Overwrites a GPR with `Unknown` and clears its prepared bit.
+    fn clear_reg(&mut self, idx: usize) {
+        if idx >= 32 {
+            return;
+        }
+        self.regs[idx] = AbsVal::Unknown;
+        self.prepared_gpr &= !(1u32 << idx);
+    }
+
+    /// Writes an FP register value, maintaining its prepared bit.
+    fn set_fp(&mut self, idx: usize, val: AbsVal) {
+        if idx >= 32 {
+            return;
+        }
+        self.fp_regs[idx] = val;
+        if val == AbsVal::Unknown {
+            self.prepared_fp &= !(1u32 << idx);
+        } else {
+            self.prepared_fp |= 1u32 << idx;
+        }
+    }
+
+    /// Overwrites an FP register with `Unknown` and clears its prepared bit.
+    fn clear_fp(&mut self, idx: usize) {
+        if idx >= 32 {
+            return;
+        }
+        self.fp_regs[idx] = AbsVal::Unknown;
+        self.prepared_fp &= !(1u32 << idx);
+    }
+
+    fn is_prepared(&self, idx: usize) -> bool {
+        idx < 32 && (self.prepared_gpr >> idx) & 1 == 1
+    }
+
+    fn is_fp_prepared(&self, idx: usize) -> bool {
+        idx < 32 && (self.prepared_fp >> idx) & 1 == 1
+    }
+
     fn join_from(&mut self, other: &AbsState) -> bool {
         let mut changed = false;
         for i in 0..32 {
@@ -101,6 +196,27 @@ impl AbsState {
                 self.regs[i] = joined;
                 changed = true;
             }
+            let joined_fp = self.fp_regs[i].join(other.fp_regs[i]);
+            if joined_fp != self.fp_regs[i] {
+                self.fp_regs[i] = joined_fp;
+                changed = true;
+            }
+        }
+        // "Prepared" only survives a join when the register was prepared
+        // on every incoming path.
+        let prepared = self.prepared_gpr & other.prepared_gpr;
+        if prepared != self.prepared_gpr {
+            self.prepared_gpr = prepared;
+            changed = true;
+        }
+        let prepared_fp = self.prepared_fp & other.prepared_fp;
+        if prepared_fp != self.prepared_fp {
+            self.prepared_fp = prepared_fp;
+            changed = true;
+        }
+        if other.stack_evicted && !self.stack_evicted {
+            self.stack_evicted = true;
+            changed = true;
         }
         for i in 0..self.stack_used {
             let (off, val) = self.stack[i];
@@ -133,13 +249,14 @@ impl AbsState {
         } else {
             self.stack.copy_within(1.., 0);
             self.stack[self.stack.len() - 1] = (off, val);
+            self.stack_evicted = true;
         }
     }
 
     fn stack_load(&self, off: i64) -> AbsVal {
-        for i in 0..self.stack_used {
-            if self.stack[i].0 == off {
-                return self.stack[i].1;
+        for &(o, v) in self.stack.iter().take(self.stack_used) {
+            if o == off {
+                return v;
             }
         }
         AbsVal::Unknown
@@ -156,6 +273,11 @@ pub struct CallSiteAnalysis {
     pub is_indirect: bool,
     pub confidence: Confidence,
     pub args: Vec<String>,
+    /// Parallel to `args`: `true` when the argument register was written
+    /// since function entry or since the last call ("prepared" by this
+    /// function), `false` when the value is merely passed through from
+    /// the caller (`argN` with no intervening write).
+    pub args_prepared: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +297,18 @@ pub struct FunctionDataflow {
     pub block_count: usize,
     pub edge_count: usize,
     pub switch_tables: usize,
+    /// Set when the analysis is known-incomplete: a block hit the
+    /// per-block visit cap (`max_visits_per_block`) before its state
+    /// converged, or the 64-slot abstract stack evicted a spill slot.
+    /// Call sites and struct accesses below may then be missing or
+    /// widened to `Unknown`. The session layer surfaces this flag in TSV
+    /// so partial results are never mistaken for complete ones.
+    pub truncated: bool,
+    /// Most abstract spill-stack slots simultaneously live in any block
+    /// state of this function (audit #39: proves the [`ABS_STACK_SLOTS`]
+    /// bound against real code; see
+    /// `measures_max_stack_slots_on_fixture`).
+    pub max_stack_slots: usize,
     pub call_sites: Vec<CallSiteAnalysis>,
     pub struct_accesses: Vec<StructAccess>,
     pub return_val: Option<String>,
@@ -214,10 +348,18 @@ where
     let mut call_map: BTreeMap<u64, CallSiteAnalysis> = BTreeMap::new();
     let mut access_map: BTreeMap<u64, StructAccess> = BTreeMap::new();
     let mut ret_vals: Vec<AbsVal> = Vec::new();
+    let mut max_stack_slots = 0usize;
     let max_visits_per_block = 6usize;
+    let mut hit_visit_cap = false;
+    let mut evicted_any = false;
+    // The vtable of the containing class, for resolving `this` virtual
+    // calls (`blr`/`br` through the object's own vptr). `None` when the
+    // function has no class (free function / `sub_XXX`).
+    let this_vtable = vtable_va_for_this(data, elf, &cfg.func_name);
 
     while let Some(bid) = queue.pop_front() {
         if visits[bid] >= max_visits_per_block {
+            hit_visit_cap = true;
             continue;
         }
         visits[bid] += 1;
@@ -226,7 +368,10 @@ where
         };
 
         let blk = &cfg.blocks[bid];
-        for insn in &blk.insns {
+        for (idx, insn) in blk.insns.iter().enumerate() {
+            // The switch `br` is the last instruction of a `SwitchJump`
+            // block: it jumps to a case block, it is not a tail call.
+            let is_switch_br = blk.tail == BlockTailKind::SwitchJump && idx + 1 == blk.insns.len();
             let calls_here = step_instruction(
                 data,
                 elf,
@@ -237,6 +382,8 @@ where
                 &get_str,
                 &get_sym,
                 &mut access_map,
+                this_vtable,
+                is_switch_br,
             );
             if let Some(cs) = calls_here {
                 call_map.insert(cs.site_va, cs);
@@ -250,6 +397,15 @@ where
                     ret_vals.push(state.regs[r_idx]);
                 }
             }
+        }
+        if state.stack_evicted {
+            evicted_any = true;
+        }
+        // `stack_used` only grows inside a block, so the block-end state
+        // holds that path's high-water mark; taking the max over all
+        // visited block-end states is the function's high-water mark.
+        if state.stack_used > max_stack_slots {
+            max_stack_slots = state.stack_used;
         }
 
         for &sb in &succs[bid] {
@@ -288,10 +444,29 @@ where
         block_count: cfg.blocks.len(),
         edge_count: cfg.edges.len(),
         switch_tables: cfg.switch_tables,
+        truncated: hit_visit_cap || evicted_any,
+        max_stack_slots,
         call_sites: call_map.into_values().collect(),
         struct_accesses: access_map.into_values().collect(),
         return_val,
     }
+}
+
+/// The vtable address (`_ZTV...`) of the class a (member) function belongs
+/// to, derived from its demangled name (`AMan::AddMoney(int)` -> `AMan`).
+/// Used to resolve virtual calls through the object's own vptr: the static
+/// type of `this` is the containing class, so its vptr is that class's
+/// `_ZTV` (a derived-class object may override the slot, which is why such
+/// resolutions are reported as `Resolved`, never `Exact`).
+fn vtable_va_for_this(data: &[u8], elf: &ElfBinary, func_name: &str) -> Option<u64> {
+    let class = func_name.split("::").next()?;
+    if class.is_empty() || class.starts_with("sub_") {
+        return None;
+    }
+    // Cached once-per-binary map over the `_ZTV*` symbols (see
+    // `ElfBinary::vtable_va_for_class`); the old linear scan + demangle
+    // fallback cost ~28 ms per call for vtable-less classes.
+    elf.vtable_va_for_class(data, class)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,11 +480,17 @@ fn step_instruction<'a, FStr, FSym>(
     get_str: &FStr,
     get_sym: &FSym,
     access_map: &mut BTreeMap<u64, StructAccess>,
+    this_vtable: Option<u64>,
+    is_switch_br: bool,
 ) -> Option<CallSiteAnalysis>
 where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
     FSym: Fn(u64) -> Option<Cow<'a, str>>,
 {
+    // A direct tail call (`b`/`bl`-less jump outside the function) or an
+    // indirect tail call (`br xN` / `b xN`: no branch target, but a target
+    // register — ~99% of `br` in this binary). A switch `br` (last insn
+    // of a `SwitchJump` block) jumps to a case block, not a callee.
     let is_tail_call = insn.is_jump
         && !insn.is_call
         && !insn.is_ret
@@ -322,26 +503,45 @@ where
                     .map(|f| norm < f.va || norm >= f.va.saturating_add(f.size.max(4)))
                     .unwrap_or(true)
             })
-            .unwrap_or(false));
+            .unwrap_or(false)
+            || (insn.branch_target.is_none() && insn.indirect_reg.is_some() && !is_switch_br));
 
     if insn.is_call || is_tail_call {
-        let cs = build_call_site(data, elf, funcs, block_id, insn, state, get_str, get_sym);
+        let cs = build_call_site(
+            data,
+            elf,
+            funcs,
+            block_id,
+            insn,
+            state,
+            get_str,
+            get_sym,
+            this_vtable,
+        );
         if insn.is_call {
             match elf.arch {
                 Arch::AArch64 => {
                     for r in 0..=18 {
-                        state.regs[r] = AbsVal::Unknown;
+                        state.clear_reg(r);
                     }
-                    state.regs[30] = AbsVal::Unknown;
+                    state.clear_reg(30);
+                    // AAPCS64 caller-saved FP: s0..s7 / d0..d7 (v0..v7).
+                    for r in 0..8 {
+                        state.clear_fp(r);
+                    }
                 }
                 Arch::Arm => {
                     for r in [0usize, 1, 2, 3, 12, 14] {
-                        state.regs[r] = AbsVal::Unknown;
+                        state.clear_reg(r);
+                    }
+                    // VFP caller-saved FP: s0..s15.
+                    for r in 0..16 {
+                        state.clear_fp(r);
                     }
                 }
                 Arch::X86_64 => {
                     for r in [0usize, 1, 2, 6, 7, 8, 9, 10, 11] {
-                        state.regs[r] = AbsVal::Unknown;
+                        state.clear_reg(r);
                     }
                 }
                 _ => {}
@@ -351,48 +551,105 @@ where
     }
 
     if let Some((rd, page)) = insn.adrp_reg {
-        state.regs[(rd & 31) as usize] = AbsVal::Page(page);
+        state.set_reg((rd & 31) as usize, AbsVal::Page(page));
         return None;
     }
 
     if let Some((rd, rn, imm)) = insn.add_imm_pair {
         let src = state.regs[(rn & 31) as usize];
-        state.regs[(rd & 31) as usize] = match src {
-            AbsVal::Page(p) => AbsVal::Addr((p as i64).wrapping_add(imm) as u64),
-            AbsVal::Addr(a) => AbsVal::Addr((a as i64).wrapping_add(imm) as u64),
-            AbsVal::Const(c) => AbsVal::Const((c as i64).wrapping_add(imm) as u64),
-            AbsVal::StackOff(s) => AbsVal::StackOff(s.wrapping_add(imm)),
-            AbsVal::ArgReg(a) => AbsVal::FieldPtr { base_arg: a, off: imm },
-            AbsVal::FieldPtr { base_arg, off } => AbsVal::FieldPtr {
-                base_arg,
-                off: off.wrapping_add(imm),
+        state.set_reg(
+            (rd & 31) as usize,
+            match src {
+                AbsVal::Page(p) => AbsVal::Addr((p as i64).wrapping_add(imm) as u64),
+                AbsVal::Addr(a) => AbsVal::Addr((a as i64).wrapping_add(imm) as u64),
+                AbsVal::Const(c) => AbsVal::Const((c as i64).wrapping_add(imm) as u64),
+                AbsVal::StackOff(s) => AbsVal::StackOff(s.wrapping_add(imm)),
+                AbsVal::ArgReg(a) => AbsVal::FieldPtr {
+                    base_arg: a,
+                    off: imm,
+                },
+                AbsVal::FieldPtr { base_arg, off } => AbsVal::FieldPtr {
+                    base_arg,
+                    off: off.wrapping_add(imm),
+                },
+                _ => AbsVal::Unknown,
             },
-            _ => AbsVal::Unknown,
-        };
+        );
         return None;
     }
 
     if let Some((rd, rn, imm)) = insn.sub_imm_pair {
         let src = state.regs[(rn & 31) as usize];
-        state.regs[(rd & 31) as usize] = match src {
-            AbsVal::Const(c) => AbsVal::Const((c as i64).wrapping_sub(imm) as u64),
-            AbsVal::StackOff(s) => AbsVal::StackOff(s.wrapping_sub(imm)),
-            _ => AbsVal::Unknown,
-        };
+        state.set_reg(
+            (rd & 31) as usize,
+            match src {
+                AbsVal::Const(c) => AbsVal::Const((c as i64).wrapping_sub(imm) as u64),
+                AbsVal::StackOff(s) => AbsVal::StackOff(s.wrapping_sub(imm)),
+                _ => AbsVal::Unknown,
+            },
+        );
         return None;
     }
 
     if let Some((rd, rn)) = insn.mov_pair {
-        state.regs[(rd & 31) as usize] = state.regs[(rn & 31) as usize];
+        let v = state.regs[(rn & 31) as usize];
+        state.set_reg((rd & 31) as usize, v);
         return None;
     }
 
     if let Some((rd, val)) = insn.mov_imm {
-        state.regs[(rd & 31) as usize] = if elf.va_to_offset(val).is_some() {
-            AbsVal::Addr(val)
+        state.set_reg(
+            (rd & 31) as usize,
+            // VA 0 is "mappable" (the first PT_LOAD covers the ELF header
+            // page) but is never a real data pointer: `mov rd, #0` /
+            // `mov rd, wzr` must stay Const(0), not Addr(0).
+            if val != 0 && elf.va_to_offset(val).is_some() {
+                AbsVal::Addr(val)
+            } else {
+                AbsVal::Const(val)
+            },
+        );
+        return None;
+    }
+
+    if let Some((rd, width, val)) = insn.fp_mov_imm {
+        let v = if width == 4 {
+            AbsVal::FloatConst32((val as f32).to_bits())
         } else {
-            AbsVal::Const(val)
+            AbsVal::FloatConst64(val.to_bits())
         };
+        state.set_fp((rd & 31) as usize, v);
+        return None;
+    }
+
+    if let Some((rd, rs)) = insn.fp_mov_pair {
+        let v = state.fp_regs[(rs & 31) as usize];
+        state.set_fp((rd & 31) as usize, v);
+        return None;
+    }
+
+    if let Some((rd, rs, width)) = insn.fp_mov_gpr {
+        // `fmov sN/dN, wM/xM`: reinterpret the GPR bit pattern as a float
+        // when it is a known constant; `wzr`/`xzr` read as 0.0.
+        let v = if rs == 31 {
+            if width == 4 {
+                AbsVal::FloatConst32(0.0f32.to_bits())
+            } else {
+                AbsVal::FloatConst64(0.0f64.to_bits())
+            }
+        } else {
+            match state.regs[(rs & 31) as usize] {
+                AbsVal::Const(c) => {
+                    if width == 4 {
+                        AbsVal::FloatConst32(c as u32)
+                    } else {
+                        AbsVal::FloatConst64(c)
+                    }
+                }
+                _ => AbsVal::Unknown,
+            }
+        };
+        state.set_fp((rd & 31) as usize, v);
         return None;
     }
 
@@ -402,23 +659,26 @@ where
                 .va_to_offset(pool_va)
                 .and_then(|o| read_u32(data, o, elf.is_le).ok())
                 .map(|u| u as u64);
-            state.regs[(rd & 15) as usize] = match v {
-                Some(x) => AbsVal::Const(x),
-                None => AbsVal::Unknown,
-            };
+            state.set_reg(
+                (rd & 15) as usize,
+                match v {
+                    Some(x) => AbsVal::Const(x),
+                    None => AbsVal::Unknown,
+                },
+            );
             return None;
         }
         if let Some((rd, lo)) = insn.arm_movw {
             state.arm_lo16[(rd & 15) as usize] = Some(lo);
-            state.regs[(rd & 15) as usize] = AbsVal::Const(lo as u64);
+            state.set_reg((rd & 15) as usize, AbsVal::Const(lo as u64));
             return None;
         }
         if let Some((rd, hi)) = insn.arm_movt {
             if let Some(lo) = state.arm_lo16[(rd & 15) as usize] {
                 let full = (((hi as u32) << 16) | (lo as u32)) as u64;
-                state.regs[(rd & 15) as usize] = AbsVal::Const(full);
+                state.set_reg((rd & 15) as usize, AbsVal::Const(full));
             } else {
-                state.regs[(rd & 15) as usize] = AbsVal::Unknown;
+                state.set_reg((rd & 15) as usize, AbsVal::Unknown);
             }
             return None;
         }
@@ -430,21 +690,35 @@ where
                     insn.va.wrapping_add(8)
                 };
                 let pic = (pc_base as i64).wrapping_add(c as i32 as i64) as u64 & 0xFFFF_FFFF;
-                state.regs[(rd & 15) as usize] = AbsVal::Addr(pic);
+                state.set_reg((rd & 15) as usize, AbsVal::Addr(pic));
             } else {
-                state.regs[(rd & 15) as usize] = AbsVal::Unknown;
+                state.set_reg((rd & 15) as usize, AbsVal::Unknown);
             }
             return None;
         }
     }
 
     if let Some(m) = insn.mem_op {
+        // Post-index (`[base], #imm`): the displacement is the writeback
+        // amount, not part of the address — the access itself is at
+        // [base]. Pre-index (`[base, #imm]!`) and plain offsets use it.
+        let eff_disp = if m.writeback && !m.pre_index {
+            0
+        } else {
+            m.disp
+        };
         let base_val = state.regs[(m.base & 31) as usize];
         if m.is_write {
+            let stored = if m.is_fp {
+                m.fp_reg
+                    .map(|fr| state.fp_regs[(fr & 31) as usize])
+                    .unwrap_or(AbsVal::Unknown)
+            } else {
+                state.regs[(m.reg & 31) as usize]
+            };
             match base_val {
                 AbsVal::StackOff(s) => {
-                    let stored = state.regs[(m.reg & 31) as usize];
-                    state.stack_store(s.wrapping_add(m.disp), stored);
+                    state.stack_store(s.wrapping_add(eff_disp), stored);
                 }
                 AbsVal::ArgReg(a) => {
                     access_map.insert(
@@ -452,7 +726,7 @@ where
                         StructAccess {
                             site_va: insn.va,
                             base_arg: a,
-                            offset: m.disp,
+                            offset: eff_disp,
                             width_bytes: m.width_bytes,
                             is_write: true,
                         },
@@ -464,7 +738,7 @@ where
                         StructAccess {
                             site_va: insn.va,
                             base_arg,
-                            offset: off.wrapping_add(m.disp),
+                            offset: off.wrapping_add(eff_disp),
                             width_bytes: m.width_bytes,
                             is_write: true,
                         },
@@ -475,14 +749,22 @@ where
             return None;
         } else {
             let loaded = match base_val {
-                AbsVal::StackOff(s) => state.stack_load(s.wrapping_add(m.disp)),
+                AbsVal::StackOff(s) => state.stack_load(s.wrapping_add(eff_disp)),
                 AbsVal::Page(p) => {
-                    let slot = (p as i64).wrapping_add(m.disp) as u64;
-                    resolve_slot_load(data, elf, slot)
+                    let slot = (p as i64).wrapping_add(eff_disp) as u64;
+                    if m.is_fp {
+                        read_fp_bits(data, elf, slot, m.width_bytes)
+                    } else {
+                        resolve_slot_load(data, elf, slot)
+                    }
                 }
                 AbsVal::Addr(a) => {
-                    let slot = (a as i64).wrapping_add(m.disp) as u64;
-                    resolve_slot_load(data, elf, slot)
+                    let slot = (a as i64).wrapping_add(eff_disp) as u64;
+                    if m.is_fp {
+                        read_fp_bits(data, elf, slot, m.width_bytes)
+                    } else {
+                        resolve_slot_load(data, elf, slot)
+                    }
                 }
                 AbsVal::ArgReg(a) => {
                     access_map.insert(
@@ -490,25 +772,91 @@ where
                         StructAccess {
                             site_va: insn.va,
                             base_arg: a,
-                            offset: m.disp,
+                            offset: eff_disp,
                             width_bytes: m.width_bytes,
                             is_write: false,
                         },
                     );
                     AbsVal::FieldPtr {
                         base_arg: a,
-                        off: m.disp,
+                        off: eff_disp,
                     }
                 }
-                AbsVal::FieldPtr { base_arg, off } => AbsVal::VtableLoad {
+                AbsVal::FieldPtr { base_arg, off } => {
+                    if eff_disp == 0 {
+                        // Dereferencing the pointed-to object at offset 0
+                        // loads its vptr (UE4 objects carry the vptr
+                        // first): the value IS the vtable pointer.
+                        AbsVal::VtableLoad {
+                            base_arg,
+                            vptr_off: off,
+                            slot_off: 0,
+                        }
+                    } else if off == 0 {
+                        // This FieldPtr IS `this`'s vptr (loaded from
+                        // [arg] at offset 0), so [vptr + off] is a
+                        // vtable slot.
+                        AbsVal::VtableLoad {
+                            base_arg,
+                            vptr_off: 0,
+                            slot_off: eff_disp,
+                        }
+                    } else {
+                        // An ordinary nested field load: keep walking the
+                        // field chain instead of mistaking it for a vptr.
+                        access_map.insert(
+                            insn.va,
+                            StructAccess {
+                                site_va: insn.va,
+                                base_arg,
+                                offset: off.wrapping_add(eff_disp),
+                                width_bytes: m.width_bytes,
+                                is_write: false,
+                            },
+                        );
+                        AbsVal::FieldPtr {
+                            base_arg,
+                            off: off.wrapping_add(eff_disp),
+                        }
+                    }
+                }
+                AbsVal::VtableLoad {
                     base_arg,
-                    vptr_off: off,
-                    slot_off: m.disp,
-                },
+                    vptr_off,
+                    slot_off: _,
+                } => {
+                    // Loading a slot out of a vtable yields the slot's
+                    // function pointer (same vtable, new slot).
+                    AbsVal::VtableLoad {
+                        base_arg,
+                        vptr_off,
+                        slot_off: eff_disp,
+                    }
+                }
                 _ => AbsVal::Unknown,
             };
+            if m.is_fp {
+                // Keep the float typing: a float spilled to the stack and
+                // reloaded, raw bits from a known address, or a bit-cast
+                // of a known constant. Anything else is unknown.
+                let val = match loaded {
+                    AbsVal::FloatConst32(_) | AbsVal::FloatConst64(_) => loaded,
+                    AbsVal::Const(c) => {
+                        if m.width_bytes == 4 {
+                            AbsVal::FloatConst32(c as u32)
+                        } else {
+                            AbsVal::FloatConst64(c)
+                        }
+                    }
+                    _ => AbsVal::Unknown,
+                };
+                if let Some(fr) = m.fp_reg {
+                    state.set_fp((fr & 31) as usize, val);
+                }
+                return None;
+            }
             if (m.reg as usize) < 31 {
-                state.regs[m.reg as usize] = loaded;
+                state.set_reg(m.reg as usize, loaded);
             }
             return None;
         }
@@ -520,16 +868,22 @@ where
         while w != 0 {
             let b = w.trailing_zeros() as usize;
             if b < 31 {
-                state.regs[b] = AbsVal::Unknown;
+                state.clear_reg(b);
             }
             w &= w - 1;
+        }
+        // FP arithmetic writes a float result we do not model: invalidate
+        // the destination FP register instead of leaving a stale value
+        // behind for a later call to report as an argument.
+        if let Some(fp) = fp_arith_dest(insn) {
+            state.clear_fp(fp);
         }
     } else if elf.arch == Arch::Arm {
         let mut w = insn.arm_regs_written;
         while w != 0 {
             let b = w.trailing_zeros() as usize;
             if b < 15 {
-                state.regs[b] = AbsVal::Unknown;
+                state.clear_reg(b);
             }
             w &= w - 1;
         }
@@ -538,9 +892,61 @@ where
     None
 }
 
+/// Destination FP register of an unhandled FP-arithmetic instruction
+/// (`fadd s0, ...`, `fcvt d2, ...`, ...), parsed from the operand string.
+/// `fcmp`/`fccmp` write no register and are excluded, as is `fmov`
+/// (handled structurally above). Used to invalidate stale float values.
+fn fp_arith_dest(insn: &DecodedInsn) -> Option<usize> {
+    const FP_WRITERS: &[&str] = &[
+        "fadd", "fsub", "fmul", "fdiv", "fneg", "fabs", "fcvt", "fcvtzs", "fcvtzu", "fcvtns",
+        "fcvtnu", "fcvtps", "fcvtpu", "fcvtms", "fcvtmu", "fcvtas", "fcvtau", "scvtf", "ucvtf",
+        "fcsel", "fmadd", "fmsub", "fnmadd", "fnmsub", "fmax", "fmin", "fmaxnm", "fminnm",
+        "frinta", "frinti", "frintm", "frintn", "frintp", "frintx", "frintz", "fsqrt", "frecpe",
+        "frsqrte", "frecps", "frsqrts", "fmov",
+    ];
+    if !FP_WRITERS.contains(&insn.mnemonic.as_str()) {
+        return None;
+    }
+    let first = insn.operands.split(',').next()?.trim();
+    let num = first
+        .strip_prefix('s')
+        .or_else(|| first.strip_prefix('d'))
+        .or_else(|| first.strip_prefix('q'))
+        .or_else(|| first.strip_prefix('h'))
+        .or_else(|| first.strip_prefix('b'))?;
+    num.parse::<usize>().ok()
+}
+
+/// Raw float bits at a known file address (for `ldr sN/dN` from a resolved
+/// address): the value is the float stored there, not a pointer, so it must
+/// not go through `resolve_slot_load`.
+fn read_fp_bits(data: &[u8], elf: &ElfBinary, slot_va: u64, width_bytes: u8) -> AbsVal {
+    let Some(off) = elf.va_to_offset(slot_va) else {
+        return AbsVal::Unknown;
+    };
+    if width_bytes == 4 {
+        read_u32(data, off, elf.is_le)
+            .map(AbsVal::FloatConst32)
+            .unwrap_or(AbsVal::Unknown)
+    } else {
+        read_u64(data, off, elf.is_le)
+            .map(AbsVal::FloatConst64)
+            .unwrap_or(AbsVal::Unknown)
+    }
+}
+
 fn resolve_slot_load(data: &[u8], elf: &ElfBinary, slot_va: u64) -> AbsVal {
     if elf.lookup_got_import(data, slot_va).is_some() {
         return AbsVal::GotLoad(slot_va);
+    }
+    // `.data.rel.ro` slots read as 0 in the file: the real pointer is the
+    // `R_AARCH64_RELATIVE` addend, so consult the relocation table BEFORE
+    // reading raw bytes (a raw 0 used to end the chain here).
+    if let Some(v) = elf.relocs(data).relocated_value(slot_va) {
+        if elf.va_to_offset(v).is_some() {
+            return AbsVal::Addr(v);
+        }
+        return AbsVal::Const(v);
     }
     if let Some(off) = elf.va_to_offset(slot_va) {
         let ptr = if elf.is_64 {
@@ -565,6 +971,7 @@ fn build_call_site<'a, FStr, FSym>(
     state: &AbsState,
     get_str: &FStr,
     get_sym: &FSym,
+    this_vtable: Option<u64>,
 ) -> CallSiteAnalysis
 where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
@@ -589,7 +996,12 @@ where
             let dem = demangle_raw_with_scratch(&imp, &mut scratch);
             (Some(lit), format!("{dem}@got"), true, Confidence::Resolved)
         } else {
-            (Some(lit), format!("[0x{lit:X}]"), true, Confidence::Heuristic)
+            (
+                Some(lit),
+                format!("[0x{lit:X}]"),
+                true,
+                Confidence::Heuristic,
+            )
         }
     } else if let Some(reg_idx) = insn.indirect_reg {
         let v = state.regs[(reg_idx & 31) as usize];
@@ -599,7 +1011,12 @@ where
                     let dem = demangle_raw_with_scratch(&imp, &mut scratch);
                     (Some(slot), format!("{dem}@got"), true, Confidence::Resolved)
                 } else {
-                    (Some(slot), format!("got[0x{slot:X}]"), true, Confidence::Heuristic)
+                    (
+                        Some(slot),
+                        format!("got[0x{slot:X}]"),
+                        true,
+                        Confidence::Heuristic,
+                    )
                 }
             }
             AbsVal::Addr(va) => {
@@ -612,12 +1029,31 @@ where
                 vptr_off,
                 slot_off,
             } => {
-                let lbl = if vptr_off == 0 {
-                    format!("vcall arg{base_arg}->vtable[+0x{slot_off:X}]")
+                // A virtual call through `this`'s own vptr: the object's
+                // static type is the containing class, so the vptr is that
+                // class's `_ZTV` and the slot resolves through the
+                // RELATIVE relocations (whose addends are the only copy of
+                // the values — the raw `.data.rel.ro` qwords are 0).
+                let resolved = if base_arg == 0 && vptr_off == 0 {
+                    this_vtable.and_then(|zvt| {
+                        let slot_va = zvt.wrapping_add(slot_off as u64);
+                        elf.relocs(data).relocated_value(slot_va)
+                    })
                 } else {
-                    format!("vcall (arg{base_arg}+0x{vptr_off:X})->vtable[+0x{slot_off:X}]")
+                    None
                 };
-                (None, lbl, true, Confidence::Heuristic)
+                if let Some(target) = resolved {
+                    let lbl = resolve_va_name(data, elf, funcs, get_str, get_sym, target)
+                        .unwrap_or_else(|| format!("0x{target:X}"));
+                    (Some(target), lbl, true, Confidence::Resolved)
+                } else {
+                    let lbl = if vptr_off == 0 {
+                        format!("vcall arg{base_arg}->vtable[+0x{slot_off:X}]")
+                    } else {
+                        format!("vcall (arg{base_arg}+0x{vptr_off:X})->vtable[+0x{slot_off:X}]")
+                    };
+                    (None, lbl, true, Confidence::Heuristic)
+                }
             }
             AbsVal::FieldPtr { base_arg, off } => (
                 None,
@@ -643,17 +1079,35 @@ where
     };
 
     let arg_regs: &[u8] = match elf.arch {
-        Arch::AArch64 | Arch::Arm => &[0, 1, 2, 3],
-        Arch::X86_64 => &[7, 6, 2, 1],
+        Arch::AArch64 => &[0, 1, 2, 3, 4, 5, 6, 7],
+        Arch::Arm => &[0, 1, 2, 3],
+        Arch::X86_64 => &[7, 6, 2, 1, 8, 9],
         _ => &[],
     };
     let mut args = Vec::new();
+    let mut args_prepared = Vec::new();
     for (slot_i, &r) in arg_regs.iter().enumerate() {
         let val = state.regs[r as usize];
         if val != AbsVal::Unknown {
             let txt = format_abs_val(data, elf, funcs, get_str, get_sym, val);
             let rname = arg_reg_label(elf.arch, slot_i, r);
             args.push(format!("{rname}={txt}"));
+            args_prepared.push(state.is_prepared(r as usize));
+        }
+    }
+    if elf.arch == Arch::AArch64 {
+        for i in 0..8u8 {
+            let val = state.fp_regs[i as usize];
+            if val != AbsVal::Unknown {
+                let txt = format_abs_val(data, elf, funcs, get_str, get_sym, val);
+                let rname = match val {
+                    AbsVal::FloatConst32(_) => format!("s{i}"),
+                    AbsVal::FloatConst64(_) => format!("d{i}"),
+                    _ => format!("v{i}"),
+                };
+                args.push(format!("{rname}={txt}"));
+                args_prepared.push(state.is_fp_prepared(i as usize));
+            }
         }
     }
 
@@ -666,6 +1120,7 @@ where
         is_indirect,
         confidence,
         args,
+        args_prepared,
     }
 }
 
@@ -676,6 +1131,10 @@ fn arg_reg_label(arch: Arch, arg_pos: usize, reg_idx: u8) -> &'static str {
             1 => "x1",
             2 => "x2",
             3 => "x3",
+            4 => "x4",
+            5 => "x5",
+            6 => "x6",
+            7 => "x7",
             _ => "xn",
         },
         Arch::Arm => match reg_idx {
@@ -690,6 +1149,8 @@ fn arg_reg_label(arch: Arch, arg_pos: usize, reg_idx: u8) -> &'static str {
             1 => "rsi",
             2 => "rdx",
             3 => "rcx",
+            4 => "r8",
+            5 => "r9",
             _ => "reg",
         },
         _ => "arg",
@@ -708,6 +1169,13 @@ where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
     FSym: Fn(u64) -> Option<Cow<'a, str>>,
 {
+    // VA 0 is the null pointer / the ELF header page (the first PT_LOAD
+    // covers it, so it looks "mappable"): it is never a real symbol,
+    // string, or function, and resolving it follows the header bytes as
+    // a bogus pointer (e.g. Const(0) once formatted as "strtod").
+    if va == 0 {
+        return None;
+    }
     if let Some(desc) = describe_data_target_with(data, elf, get_str, get_sym, va) {
         return Some(desc);
     }
@@ -718,6 +1186,16 @@ where
             let mut scratch = DemangleScratch::default();
             f.display_name(data, elf, &mut scratch)
         })
+}
+
+/// Formats a float argument value: integral values keep one decimal so
+/// they still read as floats (`1.0`, not `1`).
+fn format_float(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
 }
 
 fn format_abs_val<'a, FStr, FSym>(
@@ -750,6 +1228,8 @@ where
             .lookup_got_import(data, slot)
             .map(|s| format!("{s}@got"))
             .unwrap_or_else(|| format!("got[0x{slot:X}]")),
+        AbsVal::FloatConst32(bits) => format_float(f32::from_bits(bits) as f64),
+        AbsVal::FloatConst64(bits) => format_float(f64::from_bits(bits)),
         AbsVal::StackOff(s) => format!("[sp{s:+}]"),
         AbsVal::ArgReg(a) => format!("arg{a}"),
         AbsVal::FieldPtr { base_arg, off } => {
@@ -859,19 +1339,428 @@ mod tests {
             &elf,
             &funcs,
             &cfg,
-            |va| strings.binary_search_by_key(&va, |s| s.va).ok().map(|i| &strings[i]),
+            |va| {
+                strings
+                    .binary_search_by_key(&va, |s| s.va)
+                    .ok()
+                    .map(|i| &strings[i])
+            },
             |_| None,
         );
 
         assert_eq!(df.call_sites.len(), 1);
         let cs = &df.call_sites[0];
         assert!(cs.is_indirect);
-        assert!(cs.target_label.contains("vtable[+0x48]"), "got {}", cs.target_label);
-        assert!(cs.args.iter().any(|a| a == "x0=arg0"), "args: {:?}", cs.args);
-        assert!(cs.args.iter().any(|a| a == "x1=\"hello_vcall\""), "args: {:?}", cs.args);
+        assert!(
+            cs.target_label.contains("vtable[+0x48]"),
+            "got {}",
+            cs.target_label
+        );
+        assert!(
+            cs.args.iter().any(|a| a == "x0=arg0"),
+            "args: {:?}",
+            cs.args
+        );
+        assert!(
+            cs.args.iter().any(|a| a == "x1=\"hello_vcall\""),
+            "args: {:?}",
+            cs.args
+        );
         assert!(cs.args.iter().any(|a| a == "x2=7"), "args: {:?}", cs.args);
         assert_eq!(df.struct_accesses.len(), 1);
         assert_eq!(df.struct_accesses[0].base_arg, 0);
         assert_eq!(df.struct_accesses[0].offset, 0);
+        assert!(!df.truncated, "small synthetic function must not truncate");
+    }
+
+    /// The ground-truth fixture, parsed with real layer-1 functions.
+    /// Returns `None` (and skips the test) when the fixture is absent.
+    fn fixture() -> Option<(Vec<u8>, ElfBinary, Vec<FunctionEntry>)> {
+        let path = "/home/hatch/workspace/fixtures/libUE4.so";
+        let Ok(data) = std::fs::read(path) else {
+            eprintln!("skipping: fixture {path} not present");
+            return None;
+        };
+        let elf = ElfBinary::parse(&data).expect("parse libUE4.so");
+        let funcs = crate::analysis::functions::discover_layer1_functions(&elf);
+        Some((data, elf, funcs))
+    }
+
+    /// Runs the full cfg + dataflow pipeline on the fixture for one
+    /// function. Strings/symbols come from the real ELF (demangled).
+    fn analyze_fixture(target_va: u64) -> Option<FunctionDataflow> {
+        let (data, elf, funcs) = fixture()?;
+        let cfg = crate::analysis::cfg::build_function_cfg(&data, &elf, &funcs, target_va);
+        let strings = crate::analysis::strings::scan_strings(&data, &elf);
+        let df = analyze_function_dataflow(
+            &data,
+            &elf,
+            &funcs,
+            &cfg,
+            |va| {
+                strings
+                    .binary_search_by_key(&va, |s| s.va)
+                    .ok()
+                    .map(|i| &strings[i])
+            },
+            |va| {
+                elf.symbols.iter().find(|s| s.va == va).map(|s| {
+                    let raw = elf.sym_raw_bytes(&data, s);
+                    let raw_str = std::str::from_utf8(raw).unwrap_or("");
+                    Cow::Owned(
+                        demangle_raw_with_scratch(raw_str, &mut DemangleScratch::default())
+                            .into_owned(),
+                    )
+                })
+            },
+        );
+        Some(df)
+    }
+
+    #[test]
+    fn resolves_slot_load_from_relative_reloc() {
+        // _ZTV4AMan+0x208 (0x6e27210) lives in .data.rel.ro: the raw file
+        // bytes there are 0, so only the RELATIVE reloc yields the real
+        // value 0x2fa4e28 (UObject::GetConfigOverridePlatform() const).
+        let Some((data, elf, _funcs)) = fixture() else {
+            return;
+        };
+        assert_eq!(
+            resolve_slot_load(&data, &elf, 0x6e27210),
+            AbsVal::Addr(0x2fa4e28)
+        );
+    }
+
+    #[test]
+    fn resolves_add_money_vtable_slot_to_real_function() {
+        // AMan::AddMoney (0x334d700): `ldr x8, [x19]; ldr x20, [x8, #520];
+        // bl FindFunctionChecked; blr x20` — the blr must resolve through
+        // this's vtable (class AMan) to 0x2fa4e28.
+        let Some(df) = analyze_fixture(0x334d700) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x334d738)
+            .expect("blr x20 call site at 0x334d738");
+        assert!(cs.is_indirect, "cs: {:?}", cs);
+        assert_eq!(cs.target_va, Some(0x2fa4e28), "cs: {:?}", cs);
+        assert!(
+            cs.target_label.contains("GetConfigOverridePlatform"),
+            "label: {}",
+            cs.target_label
+        );
+        assert_eq!(cs.confidence, Confidence::Resolved);
+    }
+
+    #[test]
+    fn resolves_three_level_field_ptr_chains_in_buy_ammo_pistol() {
+        // UHUDWidget::BuyAmmoPistol (0x32bb088): two chains that must
+        // survive the FieldPtr -> FieldPtr -> VtableLoad steps.
+        // (a) ldr x8, [x20] / ldr x8, [x8, #328] / blr x8
+        // (b) ldr x8, [x19, #648] / ldr x0, [x8, #1880] / ldr x8, [x0] /
+        //     ldr x8, [x8, #1656] / blr x8
+        let Some(df) = analyze_fixture(0x32bb088) else {
+            return;
+        };
+        let cs_a = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x32bb0e0)
+            .expect("blr x8 call site at 0x32bb0e0");
+        assert!(cs_a.is_indirect, "cs_a: {:?}", cs_a);
+        assert!(
+            cs_a.target_label.contains("vtable[+0x148]"),
+            "label: {}",
+            cs_a.target_label
+        );
+        let cs_b = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x32bb170)
+            .expect("blr x8 call site at 0x32bb170");
+        assert!(cs_b.is_indirect, "cs_b: {:?}", cs_b);
+        assert!(
+            cs_b.target_label.contains("vtable[+0x678]"),
+            "label: {}",
+            cs_b.target_label
+        );
+    }
+
+    #[test]
+    fn records_br_tail_calls_as_call_sites() {
+        // QueueWork (0x31a0b54): `br x1` at 0x31a0b68 after
+        // `ldr x1, [x8, #16]` through this's vptr.
+        let Some(df) = analyze_fixture(0x31a0b54) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x31a0b68)
+            .expect("br x1 call site at 0x31a0b68");
+        assert_eq!(cs.mnemonic, "br");
+        assert!(cs.is_indirect, "cs: {:?}", cs);
+        assert!(
+            cs.target_label.contains("vtable[+0x10]"),
+            "label: {}",
+            cs.target_label
+        );
+        // BeginPickupWeapon (0x3357968): the vtable pointer is spilled to
+        // [sp, #8] across a call and reloaded into x3 before `br x3`.
+        // The slot resolves through AMyPlayerController's own vtable to
+        // the real function, so the label is the resolved name, not the
+        // heuristic `vtable[+0x208]` form.
+        let Some(df) = analyze_fixture(0x3357968) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x33579ac)
+            .expect("br x3 call site at 0x33579ac");
+        assert_eq!(cs.mnemonic, "br");
+        assert!(cs.is_indirect, "cs: {:?}", cs);
+        assert_eq!(cs.target_va, Some(0x2fa4e28), "cs: {:?}", cs);
+        assert!(
+            cs.target_label.contains("GetConfigOverridePlatform"),
+            "label: {}",
+            cs.target_label
+        );
+        assert_eq!(cs.confidence, Confidence::Resolved);
+        // PauseRendering (0x2f7beb4): the chain goes through a .bss object
+        // whose runtime value is statically unknowable, so the site must
+        // exist as an indirect `br` with no resolved target.
+        let Some(df) = analyze_fixture(0x2f7beb4) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x2f7bf4c)
+            .expect("br x1 call site at 0x2f7bf4c");
+        assert_eq!(cs.mnemonic, "br");
+        assert!(cs.is_indirect, "cs: {:?}", cs);
+        assert_eq!(cs.target_va, None, "cs: {:?}", cs);
+    }
+
+    #[test]
+    fn reports_x4_and_float_call_args() {
+        // TransitionResource (0x3399ec8): ImagePipelineBarrier at
+        // 0x3399fac takes x4 = [sp+8] (written after the previous call).
+        // The dataflow's StackOff is relative to the *entry* SP, and the
+        // prologue does `sub sp, sp, #0x60`, so current sp+8 is entry
+        // sp-88 — the same address, expressed in entry-SP terms.
+        let Some(df) = analyze_fixture(0x3399ec8) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x3399fac)
+            .expect("call site at 0x3399fac");
+        assert!(
+            cs.args.iter().any(|a| a == "x0=(arg1+0x40)"),
+            "args: {:?}",
+            cs.args
+        );
+        assert!(
+            cs.args.iter().any(|a| a == "x1=(arg2+0x10)"),
+            "args: {:?}",
+            cs.args
+        );
+        assert!(cs.args.iter().any(|a| a == "x2=0"), "args: {:?}", cs.args);
+        assert!(
+            cs.args.iter().any(|a| a == "x3=arg3"),
+            "args: {:?}",
+            cs.args
+        );
+        let x4 = cs.args.iter().position(|a| a == "x4=[sp-88]");
+        assert!(x4.is_some(), "args: {:?}", cs.args);
+        assert!(
+            cs.args_prepared[x4.unwrap()],
+            "prepared: {:?}",
+            cs.args_prepared
+        );
+        // PlayWeaponAnimation3p (0x331aae4): the tail-call `b 0x32cda48`
+        // at 0x331aaf8 passes `fmov s0, #1.0`; x1 is a passthrough arg.
+        let Some(df) = analyze_fixture(0x331aae4) else {
+            return;
+        };
+        let cs = df
+            .call_sites
+            .iter()
+            .find(|c| c.site_va == 0x331aaf8)
+            .expect("call site at 0x331aaf8");
+        let s0 = cs.args.iter().position(|a| a == "s0=1.0");
+        assert!(s0.is_some(), "args: {:?}", cs.args);
+        assert!(
+            cs.args_prepared[s0.unwrap()],
+            "prepared: {:?}",
+            cs.args_prepared
+        );
+        let x1 = cs.args.iter().position(|a| a == "x1=arg1");
+        assert!(x1.is_some(), "args: {:?}", cs.args);
+        assert!(
+            !cs.args_prepared[x1.unwrap()],
+            "x1 is passthrough, prepared: {:?}",
+            cs.args_prepared
+        );
+    }
+
+    /// Minimal synthetic AArch64 ELF: the given words as `.text` at 0x1000.
+    fn make_a64_elf(words: &[u32]) -> (Vec<u8>, ElfBinary, Vec<FunctionEntry>) {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = ElfBinary {
+            is_64: true,
+            is_le: true,
+            arch: Arch::AArch64,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: true,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            init_funcs: vec![],
+            arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: RelocTable::default(),
+            owned_sym_names: vec![],
+            lazy: Default::default(),
+        };
+        let funcs = vec![FunctionEntry {
+            va: 0x1000,
+            size: bytes.len() as u64,
+            sym_idx: crate::analysis::functions::SYNTHETIC_SYM,
+            source: FunctionSource::Symbol,
+            is_named: true,
+        }];
+        (bytes, elf, funcs)
+    }
+
+    #[test]
+    fn const_zero_formats_as_zero_not_a_bogus_string() {
+        // Regression: Const(0) used to resolve VA 0 (the ELF header page,
+        // which looks "mappable") as a pointer and format as whatever
+        // string the header bytes landed on ("strtod").
+        let Some((data, elf, funcs)) = fixture() else {
+            return;
+        };
+        let s = format_abs_val(&data, &elf, &funcs, &|_| None, &|_| None, AbsVal::Const(0));
+        assert_eq!(s, "0");
+    }
+
+    #[test]
+    fn marks_truncated_on_stack_eviction() {
+        // 65 distinct stack stores overflow the 64-slot spill model
+        // (audit #39: the old 16-slot bound evicted at 17 stores).
+        let mut words = Vec::with_capacity(66);
+        for i in 0..65u32 {
+            // str x0, [sp, #(i*8)]: 0xF9000000 | ((i) << 10) | (31 << 5)
+            words.push(0xF900_0000u32 | (i << 10) | (31 << 5));
+        }
+        words.push(0xD65F_03C0); // ret
+        let (bytes, elf, funcs) = make_a64_elf(&words);
+        let cfg = crate::analysis::cfg::build_function_cfg(&bytes, &elf, &funcs, 0x1000);
+        let df = analyze_function_dataflow(&bytes, &elf, &funcs, &cfg, |_| None, |_| None);
+        assert!(
+            df.truncated,
+            "65 stack stores must overflow the spill model"
+        );
+    }
+
+    #[test]
+    fn sixty_four_stack_stores_do_not_truncate() {
+        // The 64-slot bound itself must hold without eviction.
+        let mut words = Vec::with_capacity(65);
+        for i in 0..64u32 {
+            words.push(0xF900_0000u32 | (i << 10) | (31 << 5));
+        }
+        words.push(0xD65F_03C0); // ret
+        let (bytes, elf, funcs) = make_a64_elf(&words);
+        let cfg = crate::analysis::cfg::build_function_cfg(&bytes, &elf, &funcs, 0x1000);
+        let df = analyze_function_dataflow(&bytes, &elf, &funcs, &cfg, |_| None, |_| None);
+        assert!(!df.truncated, "64 stack stores must fit the spill model");
+        assert_eq!(df.max_stack_slots, 64);
+    }
+
+    #[test]
+    fn measures_max_stack_slots_on_fixture() {
+        // Audit #39/F-2.4: prove the 64-slot bound against real code. Run
+        // cfg + dataflow over a spread sample of ground-truth libUE4.so
+        // layer-1 functions plus the big audit-example functions, and
+        // record the high-water mark of simultaneously live spill slots.
+        // The bound is safe only if no sampled function evicts (i.e. the
+        // max stays below the capacity with headroom to spare).
+        let Some((data, elf, funcs)) = fixture() else {
+            return;
+        };
+        let strings = crate::analysis::strings::scan_strings(&data, &elf);
+        let get_str = |va: u64| {
+            strings
+                .binary_search_by_key(&va, |s| s.va)
+                .ok()
+                .map(|i| &strings[i])
+        };
+        let get_sym = |va: u64| {
+            elf.symbols.iter().find(|s| s.va == va).map(|s| {
+                let raw = elf.sym_raw_bytes(&data, s);
+                let raw_str = std::str::from_utf8(raw).unwrap_or("");
+                Cow::Owned(
+                    demangle_raw_with_scratch(raw_str, &mut DemangleScratch::default())
+                        .into_owned(),
+                )
+            })
+        };
+        // Spread sample: every 113th layer-1 function (covers the whole
+        // file) + the audit-example functions, which are among the largest.
+        let mut sample: Vec<u64> = funcs.iter().step_by(113).take(250).map(|f| f.va).collect();
+        for va in [0x331aa94u64, 0x334d700, 0x32bb088, 0x3399ec8, 0x331aae4] {
+            sample.push(va);
+        }
+        let mut max_seen = 0usize;
+        let mut worst_va = 0u64;
+        let mut visit_cap_truncated = 0usize;
+        for va in &sample {
+            let cfg = crate::analysis::cfg::build_function_cfg(&data, &elf, &funcs, *va);
+            let df = analyze_function_dataflow(&data, &elf, &funcs, &cfg, get_str, get_sym);
+            if df.max_stack_slots > max_seen {
+                max_seen = df.max_stack_slots;
+                worst_va = *va;
+            }
+            if df.truncated {
+                // `truncated` also covers the per-block visit cap
+                // (audit #45, not the stack bound): with max_seen below
+                // the capacity no sampled function evicted a spill slot,
+                // so any truncation here is the visit cap, not the stack.
+                visit_cap_truncated += 1;
+            }
+        }
+        eprintln!(
+            "max live spill slots over {} fixture functions: {} (worst 0x{:X}); truncated (visit cap): {}",
+            sample.len(),
+            max_seen,
+            worst_va,
+            visit_cap_truncated
+        );
+        assert!(
+            max_seen < ABS_STACK_SLOTS,
+            "sampled max {max_seen} leaves no headroom under the {ABS_STACK_SLOTS}-slot bound"
+        );
     }
 }

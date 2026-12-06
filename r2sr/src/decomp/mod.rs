@@ -77,7 +77,9 @@ pub fn decompile(
 
     let total_insns: usize = cfg.blocks.iter().map(|b| b.insns.len()).sum();
     if total_insns == 0 {
-        return Ok(format!("// 0x{func_va:X}  {display_name}\n// skipped: empty function body\n"));
+        return Ok(format!(
+            "// 0x{func_va:X}  {display_name}\n// skipped: empty function body\n"
+        ));
     }
     if o.max_insns > 0 && total_insns > o.max_insns {
         return Ok(format!(
@@ -86,7 +88,9 @@ pub fn decompile(
         ));
     }
     if timed_out() {
-        return Ok(format!("// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"));
+        return Ok(format!(
+            "// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"
+        ));
     }
 
     let df = analyze_function_dataflow(
@@ -101,7 +105,9 @@ pub fn decompile(
         return Err("cancelled".to_string());
     }
     if timed_out() {
-        return Ok(format!("// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"));
+        return Ok(format!(
+            "// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"
+        ));
     }
 
     let lift_ctx = LiftCtx::new(
@@ -133,7 +139,9 @@ pub fn decompile(
         return Err("cancelled".to_string());
     }
     if timed_out() {
-        return Ok(format!("// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"));
+        return Ok(format!(
+            "// 0x{func_va:X}  {display_name}\n// skipped: decompile timeout\n"
+        ));
     }
 
     let structured = structure_cfg(&cfg, &lifted);
@@ -182,7 +190,11 @@ pub fn export_all<W: Write>(
             ExportFilter::All => true,
             ExportFilter::NamedOnly => f.is_named,
             ExportFilter::Range(start, end) => {
-                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
                 f.va >= lo && f.va <= hi
             }
         };

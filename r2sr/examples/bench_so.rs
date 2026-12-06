@@ -165,8 +165,7 @@ fn main() {
             flow_sum_ms += flow_ms;
 
             let tx = Instant::now();
-            let (_, callers_total) =
-                find_xrefs_to(&session.mmap, &session.elf, &funcs, f.va);
+            let (_, callers_total) = find_xrefs_to(&session.mmap, &session.elf, &funcs, f.va);
             let xref_ms = tx.elapsed().as_secs_f64() * 1000.0;
             xref_sum_ms += xref_ms;
 

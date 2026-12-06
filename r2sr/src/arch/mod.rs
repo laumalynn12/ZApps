@@ -2,12 +2,14 @@
 
 use crate::binary::elf::Arch;
 use capstone::arch::arm::{ArmCC, ArmInsn, ArmOperandType, ArmReg};
-use capstone::arch::arm64::{Arm64CC, Arm64Insn, Arm64OperandType, Arm64Reg, Arm64Shift};
+use capstone::arch::arm64::{
+    Arm64CC, Arm64Extender, Arm64Insn, Arm64OperandType, Arm64Reg, Arm64Shift,
+};
 use capstone::arch::bpf::{BpfInsn, BpfInsnGroup, BpfOperand};
 use capstone::arch::m68k::{M68kInsn, M68kOperand};
 use capstone::arch::mips::{MipsInsn, MipsOperand};
 use capstone::arch::ppc::{PpcBc, PpcInsn, PpcOperand};
-use capstone::arch::riscv::{RiscVInsn, RiscVOperand};
+use capstone::arch::riscv::{RiscVInsn, RiscVOperand, RiscVReg};
 use capstone::arch::sh::{ShInsn, ShOperand};
 use capstone::arch::sparc::{SparcCC, SparcInsn, SparcOperand};
 use capstone::arch::sysz::{SysZInsn, SysZOperand};
@@ -19,14 +21,65 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
 
+/// Summary of one AArch64/ARM load/store memory operand, decoded from
+/// Capstone detail (never from string parsing).
+///
+/// Field semantics (the decompiler lift worker depends on this exact
+/// interface — do not rename fields or silently change their meaning):
+/// - `reg`: index (0-31) of the first accessed register (load destination /
+///   store source) in the GPR file; 31 when the accessed register is not a
+///   GPR (e.g. an FP/SIMD register — see `fp_reg` / `is_fp`).
+/// - `reg2`: second register of `ldp` / `stp` / `ldpsw`, as an index into
+///   the same register file as `reg` / `fp_reg` (GPR index when `!is_fp`,
+///   FP index when `is_fp`); `None` for single-register loads/stores.
+/// - `base`: index (0-31) of the base register (31 = SP).
+/// - `index`: index register of a register-offset address, `None` for
+///   immediate-offset addresses.
+/// - `disp`: immediate displacement. For unsigned-offset and pre-index
+///   addresses this is the displacement inside the brackets (part of the
+///   effective address). For post-index (`writeback && !pre_index`)
+///   Capstone reports the Mem displacement as 0, so `disp` is filled from
+///   the trailing immediate operand instead and holds the writeback amount
+///   (the effective address is then just `[base]`).
+/// - `is_write`: true for stores (`st*`), false for loads.
+/// - `width_bytes`: access width in bytes, taken from the accessed register
+///   class (B=1, H=2, S/W=4, D/X=8, Q=16), with `ldrsw`/`ldursw` forced to
+///   4 and the `b`/`h` mnemonic suffix as fallback (so `ldrb w0` is 1 even
+///   though the destination register is 32-bit wide).
+/// - `writeback`: Capstone `writeback()` — the base register is updated by
+///   the instruction (pre-index `]!` or post-index `], #imm`).
+/// - `pre_index`: only meaningful when `writeback` is true: true for
+///   pre-index (`[base, #imm]!`, effective address is `base + disp`),
+///   false for post-index (`[base], #imm`, effective address is `[base]`).
+///   Capstone 5.0 exposes only a single `writeback` bit, so pre vs post is
+///   distinguished via `'!'` in the operand string.
+/// - `extend`: register-offset extend kind, from the operand's `ext`
+///   (Capstone `arm64_extender`): 0=none (includes plain `lsl`, which has
+///   no extend), 1=sxtw, 2=uxtw, 3=sxtx, 4=uxtx, 5=sxtb, 6=sxth, 7=uxtb,
+///   8=uxth.
+/// - `shift`: scale shift amount from the operand's `shift` (the `#n` in
+///   `[base, index, sxtw #n]` or `[base, index, lsl #n]`); 0 when no shift
+///   is present. The effective index contribution is
+///   `extend(index) << shift`.
+/// - `fp_reg`: index (0-31) of the accessed register when it is an FP/SIMD
+///   register (B/H/S/D/Q view of v0-v31); `None` for GPR accesses.
+/// - `is_fp`: true when the accessed register is FP/SIMD
+///   (`fp_reg.is_some()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemOpSummary {
     pub reg: u8,
+    pub reg2: Option<u8>,
     pub base: u8,
     pub index: Option<u8>,
     pub disp: i64,
     pub is_write: bool,
     pub width_bytes: u8,
+    pub writeback: bool,
+    pub pre_index: bool,
+    pub extend: u8,
+    pub shift: u32,
+    pub fp_reg: Option<u8>,
+    pub is_fp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,22 +108,61 @@ pub struct DecodedInsn {
     pub mov_pair: Option<(u8, u8)>,
     pub mov_imm: Option<(u8, u64)>,
     pub cmp_imm: Option<(u8, u64)>,
+    /// `cmp rn, rm` / `cmn rn, rm` (register-register compare): (rn, rm).
+    /// Used by the switch resolver as a bound source when the compared
+    /// register holds a known constant.
+    pub cmp_reg: Option<(u8, u8)>,
+    /// `add rd, rn, rm, <extend> #shift` (register-offset add, no load):
+    /// (rd, rn, rm, extend code as in `MemOpSummary::extend`, shift).
+    /// Used by the switch resolver for no-load branch tables.
+    pub add_reg_extend: Option<(u8, u8, u8, u8, u32)>,
+    /// `fmov sN/dN, #imm`: (fp reg index, width bytes 4/8, value).
+    pub fp_mov_imm: Option<(u8, u8, f64)>,
+    /// `fmov sN/dN, sM/dM`: (dst fp reg, src fp reg).
+    pub fp_mov_pair: Option<(u8, u8)>,
+    /// `fmov sN/dN, wM/xM` (GPR bit-pattern to FP): (dst fp reg, src gpr,
+    /// width bytes 4/8).
+    pub fp_mov_gpr: Option<(u8, u8, u8)>,
     pub literal_va: Option<u64>,
     pub arm_regs_written: u16,
     pub arm_ldr_pc: Option<(u8, u64)>,
     pub arm_add_pc: Option<(u8, u8)>,
     pub arm_movw: Option<(u8, u16)>,
     pub arm_movt: Option<(u8, u16)>,
+    /// Per-instruction condition code (ARM cond numbering: 0=EQ, 1=NE,
+    /// 2=HS/CS, 3=LO/CC, 4=MI, 5=PL, 6=VS, 7=VC, 8=HI, 9=LS, 10=GE,
+    /// 11=LT, 12=GT, 13=LE); `None` = unconditional (AL). Filled from
+    /// Capstone `d.cc()` for AArch64/ARM32 encodings that carry their own
+    /// condition. For Thumb IT blocks the condition comes from the
+    /// `scan_instructions` state machine (`apply_thumb_it_state`), which
+    /// is authoritative: Capstone's `d.cc()` does NOT reflect the IT
+    /// block in this build (verified: a streamed `moveq` reports AL),
+    /// and a lone `decode_instruction_ex` of an IT-block instruction
+    /// reports `None` because each call starts with a fresh IT state.
+    pub cond: Option<u8>,
+    /// True when no instruction could be decoded here: `insn_detail()`
+    /// failed, no Capstone engine exists for the arch (`Arch::Unknown`),
+    /// or the bytes contain no valid instruction (garbage). Consumers
+    /// must not treat such an entry as a real instruction; the
+    /// `.inst`/`.hword` fallback mnemonic is still filled so the bytes
+    /// stay visible. Deliberate data items (`data_item`) are NOT marked.
+    pub decode_failed: bool,
+    /// x86/x86-64 register masks, bit = `x86_gpr_index` (rax=0 .. r15=15):
+    /// written/read GPRs, including Mem-operand base/index reads and, for
+    /// calls, the System V caller-saved clobber (x86-64: rax, rcx, rdx,
+    /// rsi, rdi, r8-r11; x86-32: eax, ecx, edx).
+    pub x86_regs_written: u32,
+    pub x86_regs_read: u32,
 }
 
 impl DecodedInsn {
     pub fn raw_hex(&self) -> String {
         let mut s = String::with_capacity(self.len as usize * 3);
-        for i in 0..self.len as usize {
+        for (i, byte) in self.raw.iter().take(self.len as usize).enumerate() {
             if i > 0 {
                 s.push(' ');
             }
-            let _ = write!(&mut s, "{:02X}", self.raw[i]);
+            let _ = write!(&mut s, "{:02X}", byte);
         }
         s
     }
@@ -110,20 +202,29 @@ impl DecodedInsn {
             mov_pair: None,
             mov_imm: None,
             cmp_imm: None,
+            cmp_reg: None,
+            add_reg_extend: None,
+            fp_mov_imm: None,
+            fp_mov_pair: None,
+            fp_mov_gpr: None,
             literal_va: None,
             arm_regs_written: 0,
             arm_ldr_pc: None,
             arm_add_pc: None,
             arm_movw: None,
             arm_movt: None,
+            cond: None,
+            decode_failed: true,
+            x86_regs_written: 0,
+            x86_regs_read: 0,
         }
     }
 
     pub fn data_item(va: u64, bytes: &[u8], is_le: bool, max_bytes: usize) -> Self {
         let avail = bytes.len().min(max_bytes);
-        let step = if avail >= 4 && (va % 4) == 0 {
+        let step = if avail >= 4 && va.is_multiple_of(4) {
             4
-        } else if avail >= 2 && (va % 2) == 0 {
+        } else if avail >= 2 && va.is_multiple_of(2) {
             2
         } else {
             avail.min(1)
@@ -157,12 +258,21 @@ impl DecodedInsn {
             mov_pair: None,
             mov_imm: None,
             cmp_imm: None,
+            cmp_reg: None,
+            add_reg_extend: None,
+            fp_mov_imm: None,
+            fp_mov_pair: None,
+            fp_mov_gpr: None,
             literal_va: None,
             arm_regs_written: 0,
             arm_ldr_pc: None,
             arm_add_pc: None,
             arm_movw: None,
             arm_movt: None,
+            cond: None,
+            decode_failed: false,
+            x86_regs_written: 0,
+            x86_regs_read: 0,
         }
     }
 }
@@ -190,7 +300,11 @@ pub fn arch_fallback_step(arch: Arch, thumb: bool) -> usize {
     }
 }
 
-fn format_raw_directive(slice: &[u8], is_le: bool, is_code_fallback: bool) -> (&'static str, String) {
+fn format_raw_directive(
+    slice: &[u8],
+    is_le: bool,
+    is_code_fallback: bool,
+) -> (&'static str, String) {
     match slice.len() {
         8 => {
             let v = if is_le {
@@ -239,19 +353,39 @@ thread_local! {
 }
 
 fn build_capstone(key: EngineKey) -> Option<Capstone> {
-    let endian = if key.is_le { Endian::Little } else { Endian::Big };
+    let endian = if key.is_le {
+        Endian::Little
+    } else {
+        Endian::Big
+    };
     let res = match key.arch {
         Arch::AArch64 => Capstone::new_raw(CsArch::ARM64, CsMode::Arm, NO_EXTRA_MODE, Some(endian)),
         Arch::Arm => {
-            let mode = if key.thumb { CsMode::Thumb } else { CsMode::Arm };
+            let mode = if key.thumb {
+                CsMode::Thumb
+            } else {
+                CsMode::Arm
+            };
             Capstone::new_raw(CsArch::ARM, mode, [ExtraMode::V8].into_iter(), Some(endian))
         }
-        Arch::X86 => Capstone::new_raw(CsArch::X86, CsMode::Mode32, NO_EXTRA_MODE, Some(Endian::Little)),
-        Arch::X86_64 => {
-            Capstone::new_raw(CsArch::X86, CsMode::Mode64, NO_EXTRA_MODE, Some(Endian::Little))
+        Arch::X86 => Capstone::new_raw(
+            CsArch::X86,
+            CsMode::Mode32,
+            NO_EXTRA_MODE,
+            Some(Endian::Little),
+        ),
+        Arch::X86_64 => Capstone::new_raw(
+            CsArch::X86,
+            CsMode::Mode64,
+            NO_EXTRA_MODE,
+            Some(Endian::Little),
+        ),
+        Arch::Mips32 => {
+            Capstone::new_raw(CsArch::MIPS, CsMode::Mips32, NO_EXTRA_MODE, Some(endian))
         }
-        Arch::Mips32 => Capstone::new_raw(CsArch::MIPS, CsMode::Mips32, NO_EXTRA_MODE, Some(endian)),
-        Arch::Mips64 => Capstone::new_raw(CsArch::MIPS, CsMode::Mips64, NO_EXTRA_MODE, Some(endian)),
+        Arch::Mips64 => {
+            Capstone::new_raw(CsArch::MIPS, CsMode::Mips64, NO_EXTRA_MODE, Some(endian))
+        }
         Arch::Ppc32 => Capstone::new_raw(CsArch::PPC, CsMode::Mode32, NO_EXTRA_MODE, Some(endian)),
         Arch::Ppc64 => Capstone::new_raw(CsArch::PPC, CsMode::Mode64, NO_EXTRA_MODE, Some(endian)),
         Arch::RiscV32 => Capstone::new_raw(
@@ -266,19 +400,28 @@ fn build_capstone(key: EngineKey) -> Option<Capstone> {
             [ExtraMode::RiscVC].into_iter(),
             Some(endian),
         ),
-        Arch::Sparc => {
-            Capstone::new_raw(CsArch::SPARC, CsMode::Default, NO_EXTRA_MODE, Some(Endian::Big))
-        }
+        Arch::Sparc => Capstone::new_raw(
+            CsArch::SPARC,
+            CsMode::Default,
+            NO_EXTRA_MODE,
+            Some(Endian::Big),
+        ),
         Arch::Sparc64 => {
             Capstone::new_raw(CsArch::SPARC, CsMode::V9, NO_EXTRA_MODE, Some(Endian::Big))
         }
-        Arch::SystemZ => {
-            Capstone::new_raw(CsArch::SYSZ, CsMode::Default, NO_EXTRA_MODE, Some(Endian::Big))
-        }
+        Arch::SystemZ => Capstone::new_raw(
+            CsArch::SYSZ,
+            CsMode::Default,
+            NO_EXTRA_MODE,
+            Some(Endian::Big),
+        ),
         Arch::SuperH => Capstone::new_raw(CsArch::SH, CsMode::Sh4a, NO_EXTRA_MODE, Some(endian)),
-        Arch::M68k => {
-            Capstone::new_raw(CsArch::M68K, CsMode::M68k040, NO_EXTRA_MODE, Some(Endian::Big))
-        }
+        Arch::M68k => Capstone::new_raw(
+            CsArch::M68K,
+            CsMode::M68k040,
+            NO_EXTRA_MODE,
+            Some(Endian::Big),
+        ),
         Arch::Bpf => Capstone::new_raw(CsArch::BPF, CsMode::Ebpf, NO_EXTRA_MODE, Some(endian)),
         Arch::Unknown(_) => return None,
     };
@@ -303,9 +446,8 @@ fn with_engine_opt<R>(
     };
     let cs = ENGINE_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if !map.contains_key(&key) {
-            map.insert(key, build_capstone(key).map(Rc::new));
-        }
+        map.entry(key)
+            .or_insert_with(|| build_capstone(key).map(Rc::new));
         map.get(&key).and_then(|opt| opt.as_ref().cloned())
     });
     f(cs.as_deref())
@@ -352,7 +494,9 @@ pub fn scan_raw_insns<F>(
             if off >= bytes.len() {
                 break;
             }
-            let step = arch_fallback_step(arch, thumb).min(bytes.len() - off).max(1);
+            let step = arch_fallback_step(arch, thumb)
+                .min(bytes.len() - off)
+                .max(1);
             let next_off = off + step;
             if next_off >= bytes.len() {
                 break;
@@ -476,9 +620,7 @@ pub fn is_prologue_bytes(arch: Arch, is_le: bool, thumb: bool, bytes: &[u8]) -> 
             } else {
                 u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
             };
-            w == 0x7C08_02A6
-                || (w & 0xFFFF_8000) == 0x9421_8000
-                || (w & 0xFFFF_8003) == 0xF821_8001
+            w == 0x7C08_02A6 || (w & 0xFFFF_8000) == 0x9421_8000 || (w & 0xFFFF_8003) == 0xF821_8001
         }
         Arch::RiscV32 | Arch::RiscV64 => {
             if bytes.len() >= 4 {
@@ -533,8 +675,61 @@ pub fn decode_instruction_ex(
         let Some(insn) = insns.as_ref().first() else {
             return DecodedInsn::fallback_ex(arch, va, window, is_le, thumb);
         };
-        extract_decoded(cs, arch, insn, thumb)
+        extract_decoded(cs, arch, insn, thumb, is_le)
     })
+}
+
+/// Advances the Thumb IT-block state machine for one streamed
+/// instruction and fixes up its `cond` (audit F6).
+///
+/// `it` (16-bit `0xBFxx`: firstcond in bits 7-4, mask in bits 3-0)
+/// opens a block of `popcount(mask)` instructions; mask bit 3 is the
+/// first instruction, bit 2 the second, and so on — a set bit means the
+/// instruction uses the first condition, a clear bit its inverse
+/// (condition inversion is XOR 1). Outside a block, Thumb
+/// data-processing instructions carry no condition of their own, so a
+/// `cond` inherited from stale per-handle IT state is cleared;
+/// branches keep the condition from their own encoding.
+fn apply_thumb_it_state(
+    dec: &mut DecodedInsn,
+    it_left: &mut u8,
+    it_pos: &mut u8,
+    it_first: &mut u8,
+    it_mask: &mut u8,
+    is_le: bool,
+) {
+    // Capstone prints the IT instruction with its mask letters appended
+    // (`it`, `ite`, `itt`, `itet`, …), never bare `it` for multi-insn
+    // blocks — match the whole family.
+    let is_it = dec.mnemonic.starts_with("it")
+        && dec.mnemonic.len() <= 5
+        && dec.mnemonic[2..].chars().all(|c| c == 't' || c == 'e');
+    if is_it && dec.len == 2 {
+        let w = if is_le {
+            u16::from_le_bytes([dec.raw[0], dec.raw[1]])
+        } else {
+            u16::from_be_bytes([dec.raw[0], dec.raw[1]])
+        };
+        *it_first = ((w >> 4) & 0xF) as u8;
+        *it_mask = (w & 0xF) as u8;
+        *it_left = it_mask.count_ones() as u8;
+        *it_pos = 0;
+        dec.cond = None;
+        return;
+    }
+    if *it_left > 0 {
+        let bit = (*it_mask >> (3 - *it_pos)) & 1;
+        let c = if bit == 1 { *it_first } else { *it_first ^ 1 };
+        // Firstcond AL/NV would be an invalid IT block; never report a
+        // condition of 14/15.
+        dec.cond = if c < 14 { Some(c) } else { None };
+        *it_pos += 1;
+        *it_left -= 1;
+        return;
+    }
+    if !dec.is_jump && !dec.is_call && !dec.is_ret {
+        dec.cond = None;
+    }
 }
 
 /// Streams a contiguous code buffer with Capstone's zero-per-insn `disasm_iter`,
@@ -559,9 +754,28 @@ pub fn scan_instructions<F>(
         let Ok(mut iter) = cs.disasm_iter(bytes, start_va) else {
             return;
         };
+        // Thumb IT-block state, tracked here because Capstone's `d.cc()`
+        // does not reflect the enclosing IT block in this build (audit
+        // F6). An `it` resets the state; skipping bytes (iter.reset)
+        // clears it.
+        let mut it_left: u8 = 0;
+        let mut it_pos: u8 = 0;
+        let mut it_first: u8 = 0;
+        let mut it_mask: u8 = 0;
+        let track_it = arch == Arch::Arm && thumb;
         loop {
             while let Some(insn) = iter.next() {
-                let dec = extract_decoded(cs, arch, &insn, thumb);
+                let mut dec = extract_decoded(cs, arch, &insn, thumb, is_le);
+                if track_it {
+                    apply_thumb_it_state(
+                        &mut dec,
+                        &mut it_left,
+                        &mut it_pos,
+                        &mut it_first,
+                        &mut it_mask,
+                        is_le,
+                    );
+                }
                 if !on_insn(&dec) {
                     return;
                 }
@@ -570,17 +784,28 @@ pub fn scan_instructions<F>(
             if off >= bytes.len() {
                 break;
             }
-            let step = arch_fallback_step(arch, thumb).min(bytes.len() - off).max(1);
+            let step = arch_fallback_step(arch, thumb)
+                .min(bytes.len() - off)
+                .max(1);
             let next_off = off + step;
             if next_off >= bytes.len() {
                 break;
             }
             iter.reset(&bytes[next_off..], start_va.wrapping_add(next_off as u64));
+            // A reset skips bytes, so any open IT block is abandoned.
+            it_left = 0;
+            it_pos = 0;
         }
     });
 }
 
-fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: bool) -> DecodedInsn {
+fn extract_decoded(
+    cs: &Capstone,
+    arch: Arch,
+    insn: &capstone::Insn<'_>,
+    thumb: bool,
+    is_le: bool,
+) -> DecodedInsn {
     let va = insn.address();
     let raw_slice = insn.bytes();
     let len = raw_slice.len().min(16) as u8;
@@ -615,23 +840,39 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
         mov_pair: None,
         mov_imm: None,
         cmp_imm: None,
+        cmp_reg: None,
+        add_reg_extend: None,
+        fp_mov_imm: None,
+        fp_mov_pair: None,
+        fp_mov_gpr: None,
         literal_va: None,
         arm_regs_written: 0,
         arm_ldr_pc: None,
         arm_add_pc: None,
         arm_movw: None,
         arm_movt: None,
+        cond: None,
+        decode_failed: false,
+        x86_regs_written: 0,
+        x86_regs_read: 0,
     };
 
     let Ok(detail) = cs.insn_detail(insn) else {
+        // Detail failure: the mnemonic/operands are still usable, but no
+        // consumer may trust the derived flags — mark it (audit F8).
+        out.decode_failed = true;
         return out;
     };
     let groups = detail.groups();
-    out.is_call = groups.iter().any(|g| g.0 == InsnGroupType::CS_GRP_CALL as u8);
+    out.is_call = groups
+        .iter()
+        .any(|g| g.0 == InsnGroupType::CS_GRP_CALL as u8);
     out.is_ret = groups
         .iter()
         .any(|g| g.0 == InsnGroupType::CS_GRP_RET as u8 || g.0 == InsnGroupType::CS_GRP_IRET as u8);
-    let is_jump = groups.iter().any(|g| g.0 == InsnGroupType::CS_GRP_JUMP as u8);
+    let is_jump = groups
+        .iter()
+        .any(|g| g.0 == InsnGroupType::CS_GRP_JUMP as u8);
     out.is_jump = is_jump;
     let id = insn.id().0;
     let is_branch = out.is_call || is_jump;
@@ -665,25 +906,43 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     || id == Arm64Insn::ARM64_INS_TBNZ as u32;
                 out.is_cond_branch = cc_cond || cbz_cond;
             }
+            // Per-instruction condition for every insn, not just branches
+            // (csel/cset/… carry one too); AL/INVALID/NV map to None.
+            out.cond = arm_cc_code(d.cc() as u32);
             let ops: Vec<capstone::arch::arm64::Arm64Operand> = d.operands().collect();
+            // Replicates `cs_regs_access()` (`AArch64_reg_access`): the static
+            // `regs_read`/`regs_write` tables list `{ 0 }, { 0 }` for every
+            // LDR/STR variant, so base/index registers and the writeback
+            // destination only show up when taken from the Mem operand here.
+            let writeback = d.writeback();
             for op in &ops {
-                if op.access.map(|a| a.is_writable()).unwrap_or(false) {
-                    if let Arm64OperandType::Reg(r) = op.op_type {
-                        if let Some(idx) = a64_gpr_index(r) {
-                            if idx < 32 {
+                match op.op_type {
+                    Arm64OperandType::Mem(m) => {
+                        if let Some(idx) = a64_gpr_index(m.base()) {
+                            read_mask |= 1u32 << idx;
+                            if writeback {
                                 written_mask |= 1u32 << idx;
                             }
                         }
-                    }
-                }
-                if op.access.map(|a| a.is_readable()).unwrap_or(false) {
-                    if let Arm64OperandType::Reg(r) = op.op_type {
-                        if let Some(idx) = a64_gpr_index(r) {
-                            if idx < 32 {
+                        if m.index().0 != 0 {
+                            if let Some(idx) = a64_gpr_index(m.index()) {
                                 read_mask |= 1u32 << idx;
                             }
                         }
                     }
+                    Arm64OperandType::Reg(r) => {
+                        if op.access.map(|a| a.is_writable()).unwrap_or(false) {
+                            if let Some(idx) = a64_gpr_index(r) {
+                                written_mask |= 1u32 << idx;
+                            }
+                        }
+                        if op.access.map(|a| a.is_readable()).unwrap_or(false) {
+                            if let Some(idx) = a64_gpr_index(r) {
+                                read_mask |= 1u32 << idx;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if out.is_call {
@@ -713,7 +972,10 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                         out.adrp_reg = Some((rd_i, *page as u64));
                     }
                 }
-            } else if id == Arm64Insn::ARM64_INS_ADD as u32 && ops.len() >= 3 {
+            } else if (id == Arm64Insn::ARM64_INS_ADD as u32
+                || id == Arm64Insn::ARM64_INS_ADDS as u32)
+                && ops.len() >= 3
+            {
                 if let (
                     Arm64OperandType::Reg(rd),
                     Arm64OperandType::Reg(rn),
@@ -727,8 +989,31 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                         };
                         out.add_imm_pair = Some((rd_i, rn_i, shifted));
                     }
+                } else if let (
+                    Arm64OperandType::Reg(rd),
+                    Arm64OperandType::Reg(rn),
+                    Arm64OperandType::Reg(rm),
+                ) = (&ops[0].op_type, &ops[1].op_type, &ops[2].op_type)
+                {
+                    // `add rd, rn, rm, <extend> #shift`: the register-offset
+                    // form used by no-load branch tables (and by the
+                    // `add xT, xT, xBase` step after a table load).
+                    if let (Some(rd_i), Some(rn_i), Some(rm_i)) =
+                        (a64_gpr_index(*rd), a64_gpr_index(*rn), a64_gpr_index(*rm))
+                    {
+                        out.add_reg_extend = Some((
+                            rd_i,
+                            rn_i,
+                            rm_i,
+                            a64_extend_code(ops[2].ext),
+                            a64_shift_amount(ops[2].shift),
+                        ));
+                    }
                 }
-            } else if out.mnemonic == "sub" && ops.len() >= 3 {
+            } else if (id == Arm64Insn::ARM64_INS_SUB as u32
+                || id == Arm64Insn::ARM64_INS_SUBS as u32)
+                && ops.len() >= 3
+            {
                 if let (
                     Arm64OperandType::Reg(rd),
                     Arm64OperandType::Reg(rn),
@@ -757,6 +1042,13 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     (Arm64OperandType::Reg(rd), Arm64OperandType::Reg(rn)) => {
                         if let (Some(rd_i), Some(rn_i)) = (a64_gpr_index(*rd), a64_gpr_index(*rn)) {
                             out.mov_pair = Some((rd_i, rn_i));
+                        } else if let Some(rd_i) = a64_gpr_index(*rd) {
+                            // `mov rd, wzr/xzr` (the zero idiom): the source
+                            // reads as 0, not as a copy of SP (31).
+                            let r = rn.0 as u32;
+                            if r == Arm64Reg::ARM64_REG_WZR || r == Arm64Reg::ARM64_REG_XZR {
+                                out.mov_imm = Some((rd_i, 0));
+                            }
                         }
                     }
                     (Arm64OperandType::Reg(rd), Arm64OperandType::Imm(v)) => {
@@ -770,13 +1062,60 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     }
                     _ => {}
                 }
-            } else if out.mnemonic == "cmp" && ops.len() >= 2 {
+            } else if matches!(out.mnemonic.as_str(), "cmp" | "cmn") && ops.len() >= 2 {
                 if let (Arm64OperandType::Reg(rn), Arm64OperandType::Imm(v)) =
                     (&ops[0].op_type, &ops[1].op_type)
                 {
                     if let Some(rn_i) = a64_gpr_index(*rn) {
-                        out.cmp_imm = Some((rn_i, *v as u64));
+                        // `cmn rn, #imm` is `adds xzr, rn, #imm`: it compares
+                        // rn against -imm, so record the negated immediate.
+                        let val = if out.mnemonic == "cmn" {
+                            (*v as u64).wrapping_neg()
+                        } else {
+                            *v as u64
+                        };
+                        out.cmp_imm = Some((rn_i, val));
                     }
+                } else if let (Arm64OperandType::Reg(rn), Arm64OperandType::Reg(rm)) =
+                    (&ops[0].op_type, &ops[1].op_type)
+                {
+                    // `cmp rn, rm`: the bound is the value of rm when known.
+                    if let (Some(rn_i), Some(rm_i)) = (a64_gpr_index(*rn), a64_gpr_index(*rm)) {
+                        out.cmp_reg = Some((rn_i, rm_i));
+                    }
+                }
+            } else if out.mnemonic == "fmov" && ops.len() >= 2 {
+                match (&ops[0].op_type, &ops[1].op_type) {
+                    (Arm64OperandType::Reg(dst), Arm64OperandType::Fp(v)) => {
+                        if let (Some(d_i), Some(w)) = (a64_fp_reg_index(*dst), a64_reg_width(*dst))
+                        {
+                            out.fp_mov_imm = Some((d_i, w, *v));
+                        }
+                    }
+                    (Arm64OperandType::Reg(dst), Arm64OperandType::Reg(src)) => {
+                        if let Some(d_i) = a64_fp_reg_index(*dst) {
+                            if let Some(s_i) = a64_fp_reg_index(*src) {
+                                out.fp_mov_pair = Some((d_i, s_i));
+                            } else {
+                                // GPR source (`fmov sN, wM` / `fmov sN, wzr`):
+                                // WZR/XZR read as zero and are reported as
+                                // GPR 31 by the dataflow layer.
+                                let g = a64_gpr_index(*src).or_else(|| {
+                                    let r = src.0 as u32;
+                                    if r == Arm64Reg::ARM64_REG_WZR || r == Arm64Reg::ARM64_REG_XZR
+                                    {
+                                        Some(31)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let (Some(g_i), Some(w)) = (g, a64_reg_width(*dst)) {
+                                    out.fp_mov_gpr = Some((d_i, g_i, w));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -788,36 +1127,67 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                         }
                     }
                     if let Some(base) = a64_gpr_index(m.base()) {
-                        let reg_i = ops
-                            .first()
-                            .and_then(|o| match o.op_type {
-                                Arm64OperandType::Reg(r) => a64_gpr_index(r),
+                        let first_reg = ops.first().and_then(|o| match o.op_type {
+                            Arm64OperandType::Reg(r) => Some(r),
+                            _ => None,
+                        });
+                        let reg_i = first_reg.and_then(a64_gpr_index).unwrap_or(31);
+                        let fp_i = first_reg.and_then(a64_fp_reg_index);
+                        let is_fp = fp_i.is_some();
+                        // Second register of ldp/stp/ldpsw (GPR index when the
+                        // pair is GPR, FP index when the pair is FP/SIMD).
+                        let reg2 = if matches!(out.mnemonic.as_str(), "ldp" | "stp" | "ldpsw") {
+                            ops.get(1).and_then(|o| match o.op_type {
+                                Arm64OperandType::Reg(r) => {
+                                    a64_gpr_index(r).or_else(|| a64_fp_reg_index(r))
+                                }
                                 _ => None,
                             })
-                            .unwrap_or(31);
-                        let idx_i = if m.index().0 != 0 {
-                            a64_gpr_index(m.index())
                         } else {
                             None
                         };
                         let is_write = out.mnemonic.starts_with("st");
                         let width_bytes = a64_mem_width(&out.mnemonic, ops.first());
+                        // Capstone 5.0 exposes only a single writeback bit;
+                        // pre-index (`]!`) vs post-index (`], #imm`) is
+                        // distinguished via '!' in the operand string.
+                        let pre_index = writeback && out.operands.contains('!');
+                        // Post-index: Capstone reports the Mem displacement
+                        // as 0; the writeback amount is the trailing
+                        // immediate operand (`[base], #imm`).
+                        let mut disp = m.disp() as i64;
+                        if writeback && !pre_index {
+                            if let Some(Arm64OperandType::Imm(v)) = ops.last().map(|o| &o.op_type) {
+                                disp = *v;
+                            }
+                        }
+                        let extend = a64_extend_code(op.ext);
+                        let shift = a64_shift_amount(op.shift);
+                        let idx_i = if m.index().0 != 0 {
+                            a64_gpr_index(m.index())
+                        } else {
+                            None
+                        };
                         out.mem_op = Some(MemOpSummary {
                             reg: reg_i,
+                            reg2,
                             base,
                             index: idx_i,
-                            disp: m.disp() as i64,
+                            disp,
                             is_write,
                             width_bytes,
+                            writeback,
+                            pre_index,
+                            extend,
+                            shift,
+                            fp_reg: fp_i,
+                            is_fp,
                         });
                     }
                     break;
                 }
             }
-            if out.literal_va.is_none()
-                && out.mnemonic.starts_with("ldr")
-                && ops.len() == 2
-            {
+            if out.literal_va.is_none() && out.mnemonic.starts_with("ldr") && ops.len() == 2 {
                 if let (Arm64OperandType::Reg(_), Arm64OperandType::Imm(lit)) =
                     (&ops[0].op_type, &ops[1].op_type)
                 {
@@ -840,6 +1210,10 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     id == ArmInsn::ARM_INS_CBZ as u32 || id == ArmInsn::ARM_INS_CBNZ as u32;
                 out.is_cond_branch = cc_cond || cbz_cond;
             }
+            // Per-instruction condition (A32 cond bits; for Thumb IT
+            // blocks the condition comes from the `scan_instructions`
+            // state machine, not from `d.cc()` — see `cond`).
+            out.cond = arm_cc_code(d.cc() as u32);
             out.is_table_branch = matches!(out.mnemonic.as_str(), "tbb" | "tbh");
             let ops: Vec<capstone::arch::arm::ArmOperand> = d.operands().collect();
             for op in &ops {
@@ -872,6 +1246,24 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                         _ => None,
                     });
                 }
+            }
+            // Any other write to PC can change the ARM/Thumb mode: `bx Rm`,
+            // `blx Rm`, `pop`/`ldm` with PC in the list, `ldr pc, …`,
+            // `mov pc, …`, `add pc, …`. Direct immediate branches (`b`/`bl`,
+            // `cbz`/`cbnz`, `tbb`/`tbh`) stay in the same mode and are
+            // excluded — note `b`/`bl` still list PC in `regs_write`, so a
+            // blanket "writes PC" rule would be wrong. (BLX-immediate is
+            // covered by this rule too; the branch block above sets it
+            // explicitly as well.)
+            let writes_pc = (written_mask & (1u16 << 15)) != 0;
+            let same_mode_branch = id == ArmInsn::ARM_INS_B as u32
+                || id == ArmInsn::ARM_INS_BL as u32
+                || id == ArmInsn::ARM_INS_CBZ as u32
+                || id == ArmInsn::ARM_INS_CBNZ as u32
+                || id == ArmInsn::ARM_INS_TBB as u32
+                || id == ArmInsn::ARM_INS_TBH as u32;
+            if writes_pc && !same_mode_branch {
+                out.toggles_thumb = true;
             }
             if id == ArmInsn::ARM_INS_ADR as u32 && ops.len() >= 2 {
                 if let ArmOperandType::Imm(off) = ops[1].op_type {
@@ -936,11 +1328,13 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     ) = (&ops[0].op_type, &ops[1].op_type, &ops[2].op_type)
                     {
                         if r1.0 == pc {
-                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r2)) {
+                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r2))
+                            {
                                 out.arm_add_pc = Some((d_i, s_i));
                             }
                         } else if r2.0 == pc {
-                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r1)) {
+                            if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*r1))
+                            {
                                 out.arm_add_pc = Some((d_i, s_i));
                             }
                         }
@@ -951,14 +1345,32 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     ) = (&ops[0].op_type, &ops[1].op_type, &ops[2].op_type)
                     {
                         if let (Some(d_i), Some(s_i)) = (arm_gpr_index(*rd), arm_gpr_index(*rn)) {
-                            out.add_imm_pair = Some((d_i, s_i, *v as i64));
+                            if rn.0 == pc {
+                                // `add rd, pc, #imm` is a PC-relative PIC
+                                // computation (e.g. the switch-table base
+                                // `add r1, pc, #8` in libUE4_32bit.so), not
+                                // a plain add-immediate: route it to
+                                // `arm_add_pc` like the `add rd, pc` /
+                                // `add rd, pc, rn` forms. The (rd, rd)
+                                // shape follows the two-operand `add rd, pc`
+                                // precedent above; the immediate itself is
+                                // not representable in `arm_add_pc`'s
+                                // (rd, rs) tuple, so a consumer that needs
+                                // pc+imm exactly must read the raw bytes.
+                                out.arm_add_pc = Some((d_i, d_i));
+                            } else {
+                                out.add_imm_pair = Some((d_i, s_i, *v as i64));
+                            }
                         }
                     }
                 }
             }
             for op in &ops {
                 if let ArmOperandType::Mem(m) = op.op_type {
-                    if m.base().0 == ArmReg::ARM_REG_PC as u16 && m.index().0 == 0 && out.literal_va.is_none() {
+                    if m.base().0 == ArmReg::ARM_REG_PC as u16
+                        && m.index().0 == 0
+                        && out.literal_va.is_none()
+                    {
                         let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
                         let pool_va = (pc_base as i64).wrapping_add(m.disp() as i64) as u64;
                         out.literal_va = Some(pool_va);
@@ -978,18 +1390,107 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                                 _ => None,
                             })
                             .unwrap_or(13);
-                        let idx_i = if m.index().0 != 0 { arm_gpr_index(m.index()) } else { None };
+                        let idx_i = if m.index().0 != 0 {
+                            arm_gpr_index(m.index())
+                        } else {
+                            None
+                        };
                         let is_write = out.mnemonic.starts_with("st");
+                        // `ldrd`/`strd` transfer a register pair.
+                        let reg2 = if out.mnemonic.starts_with("ldrd")
+                            || out.mnemonic.starts_with("strd")
+                        {
+                            ops.get(1).and_then(|o| match o.op_type {
+                                ArmOperandType::Reg(r) => arm_gpr_index(r),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                        // Capstone reports the Mem displacement as 0 for
+                        // post-index (`[base], #imm`); the writeback
+                        // amount is the trailing immediate operand, as on
+                        // A64. Pre-index (`]!`) keeps the Mem displacement.
+                        let writeback = d.writeback();
+                        let pre_index = writeback && out.operands.contains('!');
+                        let mut disp = m.disp() as i64;
+                        if writeback && !pre_index {
+                            if let Some(ArmOperandType::Imm(v)) = ops.last().map(|o| &o.op_type) {
+                                disp = *v as i64;
+                            }
+                        }
                         out.mem_op = Some(MemOpSummary {
                             reg: reg_i,
+                            reg2,
                             base,
                             index: idx_i,
-                            disp: m.disp() as i64,
+                            disp,
                             is_write,
-                            width_bytes: 4,
+                            width_bytes: arm_mem_width(&out.mnemonic),
+                            writeback,
+                            pre_index,
+                            extend: 0,
+                            shift: 0,
+                            fp_reg: None,
+                            is_fp: false,
                         });
                     }
                     break;
+                }
+            }
+            // `ldm`/`stm` have no Mem operand in Capstone's ARM detail, so
+            // the loop above never fires for them. Build the summary from
+            // the register list instead: base from the first operand, the
+            // accessed registers from the written (load) / read (store)
+            // masks minus the base, 4 bytes per register. `push`/`pop` are
+            // skipped — they address below/above SP, not `[base]`, so a
+            // `[base]` summary would mis-model the stack.
+            if out.mem_op.is_none()
+                && (out.mnemonic.starts_with("ldm") || out.mnemonic.starts_with("stm"))
+            {
+                let is_write = out.mnemonic.starts_with("stm");
+                let list_mask: u16 = if is_write {
+                    let mut m: u16 = 0;
+                    for &reg in detail.regs_read() {
+                        if let Some(idx) = arm_gpr_index(reg) {
+                            if idx < 16 {
+                                m |= 1u16 << idx;
+                            }
+                        }
+                    }
+                    m
+                } else {
+                    written_mask
+                };
+                let base_i = ops.first().and_then(|o| match o.op_type {
+                    ArmOperandType::Reg(r) => arm_gpr_index(r),
+                    _ => None,
+                });
+                if let Some(base) = base_i {
+                    // The base itself is in the mask when writeback
+                    // (`ldm r0!, …`) updates it; a list that genuinely
+                    // contains the base register loses it here (accepted
+                    // edge case — the first listed register is what
+                    // consumers model).
+                    let list = list_mask & !(1u16 << base);
+                    let mut regs = (0..16).filter(|b| (list >> b) & 1 == 1);
+                    if let Some(first) = regs.next() {
+                        out.mem_op = Some(MemOpSummary {
+                            reg: first as u8,
+                            reg2: regs.next().map(|b| b as u8),
+                            base,
+                            index: None,
+                            disp: 0,
+                            is_write,
+                            width_bytes: 4,
+                            writeback: d.writeback(),
+                            pre_index: d.writeback() && out.operands.contains('!'),
+                            extend: 0,
+                            shift: 0,
+                            fp_reg: None,
+                            is_fp: false,
+                        });
+                    }
                 }
             }
         }
@@ -998,6 +1499,27 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                 out.is_cond_branch = id != X86Insn::X86_INS_JMP as u32;
             }
             let ops: Vec<capstone::arch::x86::X86Operand> = d.operands().collect();
+            // Register masks from the detail tables, plus the Mem-operand
+            // base/index registers (patched in the same way as the A64
+            // masks, whose static tables omit them for loads/stores).
+            let mut written_mask: u32 = 0;
+            let mut read_mask: u32 = 0;
+            for &reg in detail.regs_write() {
+                if let Some(idx) = x86_gpr_index(reg) {
+                    written_mask |= 1u32 << idx;
+                }
+            }
+            for &reg in detail.regs_read() {
+                if let Some(idx) = x86_gpr_index(reg) {
+                    read_mask |= 1u32 << idx;
+                }
+            }
+            if out.is_call {
+                // System V caller-saved clobber (the A64 side does the
+                // same with 0x4007_FFFF): x86-64 rax, rcx, rdx, rsi, rdi,
+                // r8-r11; x86-32 eax, ecx, edx.
+                written_mask |= if arch == Arch::X86_64 { 0x0FC7 } else { 0x07 };
+            }
             for op in &ops {
                 match op.op_type {
                     X86OperandType::Imm(v) if is_branch && out.branch_target.is_none() => {
@@ -1007,36 +1529,113 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                             v as u64
                         });
                     }
-                    X86OperandType::Mem(m)
+                    X86OperandType::Mem(m) => {
                         if m.base().0 == X86Reg::X86_REG_RIP as u16
                             && m.index().0 == 0
-                            && out.literal_va.is_none() =>
-                    {
-                        out.literal_va =
-                            Some(va.wrapping_add(len as u64).wrapping_add_signed(m.disp()));
+                            && out.literal_va.is_none()
+                        {
+                            out.literal_va =
+                                Some(va.wrapping_add(len as u64).wrapping_add_signed(m.disp()));
+                        }
+                        if let Some(idx) = x86_gpr_index(m.base()) {
+                            read_mask |= 1u32 << idx;
+                        }
+                        if m.index().0 != 0 {
+                            if let Some(idx) = x86_gpr_index(m.index()) {
+                                read_mask |= 1u32 << idx;
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
+            out.x86_regs_written = written_mask;
+            out.x86_regs_read = read_mask;
             if is_branch && out.branch_target.is_none() && !out.is_ret {
                 out.is_indirect_branch = true;
-                out.indirect_reg = x86_first_reg_index(&out.operands);
+                // From the operand detail, not the operand string: the
+                // first Mem operand's base register, else a plain register
+                // operand (`call qword ptr [rax]` used to yield None).
+                out.indirect_reg = ops.iter().find_map(|op| match op.op_type {
+                    X86OperandType::Mem(m) => x86_gpr_index(m.base()),
+                    X86OperandType::Reg(r) => x86_gpr_index(r),
+                    _ => None,
+                });
             }
             if out.mnemonic == "cmp" && ops.len() >= 2 {
                 if let X86OperandType::Imm(v) = ops[1].op_type {
-                    if let Some(rn_i) = x86_first_reg_index(&out.operands) {
+                    // `cmp dword ptr [rbp-0x10], 5`: the compared location
+                    // is rooted at the Mem base register.
+                    let rn_i = match ops[0].op_type {
+                        X86OperandType::Reg(r) => x86_gpr_index(r),
+                        X86OperandType::Mem(m) => x86_gpr_index(m.base()),
+                        _ => None,
+                    };
+                    if let Some(rn_i) = rn_i {
                         out.cmp_imm = Some((rn_i, v as u64));
                     }
                 }
             } else if matches!(out.mnemonic.as_str(), "mov" | "lea") && ops.len() >= 2 {
-                if let Some(rd_i) = x86_first_reg_index(&out.operands) {
-                    match ops[1].op_type {
-                        X86OperandType::Imm(v) => out.mov_imm = Some((rd_i, v as u64)),
-                        X86OperandType::Mem(_) if out.mnemonic == "lea" && out.literal_va.is_some() => {
-                            out.mov_imm = out.literal_va.map(|va_v| (rd_i, va_v));
+                if let X86OperandType::Reg(rd) = ops[0].op_type {
+                    if let Some(rd_i) = x86_gpr_index(rd) {
+                        match ops[1].op_type {
+                            X86OperandType::Imm(v) => out.mov_imm = Some((rd_i, v as u64)),
+                            X86OperandType::Mem(_)
+                                if out.mnemonic == "lea" && out.literal_va.is_some() =>
+                            {
+                                out.mov_imm = out.literal_va.map(|va_v| (rd_i, va_v));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                }
+            }
+            // Memory operand (audit F7): base/index/scale/disp plus the
+            // operand size as the access width. `shift` carries log2(scale)
+            // so the effective index contribution stays `index << shift`,
+            // as in `MemOpSummary`'s A64 contract. A missing/non-GPR base
+            // (RIP-relative, absolute) is reported as 31, the same
+            // "not a GPR" sentinel the A64 side uses for `reg`.
+            for op in &ops {
+                if let X86OperandType::Mem(m) = op.op_type {
+                    let base_i = x86_gpr_index(m.base()).unwrap_or(31);
+                    let idx_i = if m.index().0 != 0 {
+                        x86_gpr_index(m.index())
+                    } else {
+                        None
+                    };
+                    let scale = m.scale();
+                    let shift = if scale > 1 {
+                        (scale as u32).trailing_zeros()
+                    } else {
+                        0
+                    };
+                    let is_write = op.access.map(|a| a.is_writable()).unwrap_or(false);
+                    // First accessed register: load destination / store
+                    // source — the Reg operand on the other side of the Mem.
+                    let reg_i = ops
+                        .iter()
+                        .find_map(|o| match o.op_type {
+                            X86OperandType::Reg(r) => x86_gpr_index(r),
+                            _ => None,
+                        })
+                        .unwrap_or(31);
+                    out.mem_op = Some(MemOpSummary {
+                        reg: reg_i,
+                        reg2: None,
+                        base: base_i,
+                        index: idx_i,
+                        disp: m.disp(),
+                        is_write,
+                        width_bytes: op.size,
+                        writeback: false,
+                        pre_index: false,
+                        extend: 0,
+                        shift,
+                        fp_reg: None,
+                        is_fp: false,
+                    });
+                    break;
                 }
             }
         }
@@ -1112,6 +1711,116 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     }
                 }
             }
+            let ops: Vec<RiscVOperand> = d.operands().collect();
+            if !out.is_ret {
+                // `ret` is `jalr x0, 0(ra)`, but Capstone does not put it
+                // in the RET group — and without this it would be
+                // misclassified as an indirect call (same id/group as
+                // `jalr ra, …`). The detail operands carry only rs1, so
+                // rd/imm are read from the raw encoding; `c.jr ra` is the
+                // compressed form (single rs1 operand).
+                if id == RiscVInsn::RISCV_INS_JALR as u32 && len == 4 {
+                    let w = if is_le {
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                    } else {
+                        u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+                    };
+                    let rd = (w >> 7) & 0x1F;
+                    let rs1 = (w >> 15) & 0x1F;
+                    let imm = (((w >> 20) & 0xFFF) as i32) << 20 >> 20;
+                    if rd == 0 && rs1 == 1 && imm == 0 {
+                        out.is_ret = true;
+                        out.is_call = false;
+                    }
+                } else if id == RiscVInsn::RISCV_INS_C_JR as u32 {
+                    if let Some(RiscVOperand::Reg(r)) = ops.first() {
+                        if riscv_gpr_index(*r) == Some(1) {
+                            out.is_ret = true;
+                            out.is_call = false;
+                        }
+                    }
+                }
+            }
+            // Indirect jumps/calls (`jalr`): the target register comes from
+            // the Mem base or the register operand. Note Capstone reports
+            // `jalr` with a single operand — the source register (rd is
+            // implied) — so there is nothing to skip here.
+            // the Mem base or the second register operand.
+            if (is_branch || out.is_call) && out.branch_target.is_none() && !out.is_ret {
+                out.is_indirect_branch = true;
+                out.indirect_reg = ops.iter().find_map(|op| match op {
+                    RiscVOperand::Reg(r) => riscv_gpr_index(*r),
+                    RiscVOperand::Mem(m) => riscv_gpr_index(m.base()),
+                    _ => None,
+                });
+            }
+            // Loads/stores (audit F8): `lw/sw` and friends, including the
+            // compressed `c.lw/c.sw/c.ld/c.sd(+sp)` forms. Width comes from
+            // the mnemonic; FP loads/stores (`flw/fld/fsw/fsd`) are not
+            // covered — no FP register mapping exists for RISC-V yet.
+            if let Some(width) = riscv_mem_width(&out.mnemonic) {
+                let is_write = matches!(
+                    out.mnemonic.as_str(),
+                    "sb" | "sh" | "sw" | "sd" | "c.sw" | "c.sd" | "c.swsp" | "c.sdsp"
+                );
+                // Two operand shapes: plain `[Reg, Mem]` for normal
+                // loads/stores, and `[Reg, Imm, Reg]` for the compressed
+                // forms (Capstone splits `c.lw rd, disp(rs1)` instead of
+                // using a Mem operand).
+                let mem = ops.iter().find_map(|op| match op {
+                    RiscVOperand::Mem(m) => Some((m.base(), m.disp())),
+                    _ => None,
+                });
+                let split = match ops.as_slice() {
+                    [RiscVOperand::Reg(_), RiscVOperand::Imm(disp), RiscVOperand::Reg(base)] => {
+                        Some((*base, *disp))
+                    }
+                    _ => None,
+                };
+                let reg_i = ops.first().and_then(|op| match op {
+                    RiscVOperand::Reg(r) => riscv_gpr_index(*r),
+                    _ => None,
+                });
+                let addr = mem
+                    .or(split)
+                    .and_then(|(base, disp)| riscv_gpr_index(base).map(|b| (b, disp)));
+                if let (Some((base_i, disp)), Some(reg_i)) = (addr, reg_i) {
+                    out.mem_op = Some(MemOpSummary {
+                        reg: reg_i,
+                        reg2: None,
+                        base: base_i,
+                        index: None,
+                        disp,
+                        is_write,
+                        width_bytes: width,
+                        writeback: false,
+                        pre_index: false,
+                        extend: 0,
+                        shift: 0,
+                        fp_reg: None,
+                        is_fp: false,
+                    });
+                }
+            }
+            // `mv rd, rs` (an `addi` alias Capstone prints as `mv`) and
+            // `li rd, imm` (`addi rd, zero, imm`).
+            if out.mnemonic == "mv" && ops.len() >= 2 {
+                if let (RiscVOperand::Reg(rd), RiscVOperand::Reg(rs)) = (&ops[0], &ops[1]) {
+                    if let (Some(d_i), Some(s_i)) = (riscv_gpr_index(*rd), riscv_gpr_index(*rs)) {
+                        out.mov_pair = Some((d_i, s_i));
+                    }
+                }
+            } else if out.mnemonic == "addi" && ops.len() >= 3 {
+                if let (RiscVOperand::Reg(rd), RiscVOperand::Reg(rs), RiscVOperand::Imm(v)) =
+                    (&ops[0], &ops[1], &ops[2])
+                {
+                    if rs.0 as u32 == RiscVReg::RISCV_REG_ZERO {
+                        if let Some(d_i) = riscv_gpr_index(*rd) {
+                            out.mov_imm = Some((d_i, *v as u64));
+                        }
+                    }
+                }
+            }
         }
         ArchDetail::SparcDetail(d) => {
             if !out.is_call {
@@ -1119,8 +1828,8 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
                     || id == SparcInsn::SPARC_INS_JMPL as u32;
             }
             if !out.is_ret {
-                out.is_ret = id == SparcInsn::SPARC_INS_RET as u32
-                    || id == SparcInsn::SPARC_INS_RETL as u32;
+                out.is_ret =
+                    id == SparcInsn::SPARC_INS_RET as u32 || id == SparcInsn::SPARC_INS_RETL as u32;
             }
             if is_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = !matches!(
@@ -1174,8 +1883,8 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
         }
         ArchDetail::M68kDetail(d) => {
             if !out.is_call {
-                out.is_call = id == M68kInsn::M68K_INS_BSR as u32
-                    || id == M68kInsn::M68K_INS_JSR as u32;
+                out.is_call =
+                    id == M68kInsn::M68K_INS_BSR as u32 || id == M68kInsn::M68K_INS_JSR as u32;
             }
             if !out.is_ret {
                 out.is_ret = id == M68kInsn::M68K_INS_RTS as u32;
@@ -1205,9 +1914,15 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
             }
         }
         ArchDetail::BpfDetail(d) => {
-            let bpf_jump = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_JUMP as u8);
-            out.is_call = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_CALL as u8);
-            out.is_ret = groups.iter().any(|g| g.0 == BpfInsnGroup::BPF_GRP_RETURN as u8);
+            let bpf_jump = groups
+                .iter()
+                .any(|g| g.0 == BpfInsnGroup::BPF_GRP_JUMP as u8);
+            out.is_call = groups
+                .iter()
+                .any(|g| g.0 == BpfInsnGroup::BPF_GRP_CALL as u8);
+            out.is_ret = groups
+                .iter()
+                .any(|g| g.0 == BpfInsnGroup::BPF_GRP_RETURN as u8);
             if bpf_jump && !out.is_call && !out.is_ret {
                 out.is_cond_branch = id != BpfInsn::BPF_INS_JMP as u32;
             }
@@ -1234,21 +1949,151 @@ fn extract_decoded(cs: &Capstone, arch: Arch, insn: &capstone::Insn<'_>, thumb: 
     out
 }
 
-fn a64_mem_width(
-    mnem: &str,
-    first_op: Option<&capstone::arch::arm64::Arm64Operand>,
-) -> u8 {
+/// Extend code shared by `MemOpSummary::extend` and
+/// `DecodedInsn::add_reg_extend`: 0=none (includes plain `lsl`, which has
+/// no extend), 1=sxtw, 2=uxtw, 3=sxtx, 4=uxtx, 5=sxtb, 6=sxth, 7=uxtb,
+/// 8=uxth.
+fn a64_extend_code(ext: Arm64Extender) -> u8 {
+    match ext {
+        Arm64Extender::ARM64_EXT_SXTW => 1,
+        Arm64Extender::ARM64_EXT_UXTW => 2,
+        Arm64Extender::ARM64_EXT_SXTX => 3,
+        Arm64Extender::ARM64_EXT_UXTX => 4,
+        Arm64Extender::ARM64_EXT_SXTB => 5,
+        Arm64Extender::ARM64_EXT_SXTH => 6,
+        Arm64Extender::ARM64_EXT_UXTB => 7,
+        Arm64Extender::ARM64_EXT_UXTH => 8,
+        _ => 0,
+    }
+}
+
+/// Shift amount carried by an operand (`lsl #n` / extend `#n` / ...);
+/// 0 when the operand has no shift.
+fn a64_shift_amount(shift: Arm64Shift) -> u32 {
+    match shift {
+        Arm64Shift::Lsl(n)
+        | Arm64Shift::Msl(n)
+        | Arm64Shift::Lsr(n)
+        | Arm64Shift::Asr(n)
+        | Arm64Shift::Ror(n) => n,
+        Arm64Shift::Invalid => 0,
+    }
+}
+
+/// ARM condition code (0-13) from a Capstone `cc` value. Both the ARM
+/// and AArch64 enums number EQ=1 .. LE=14, AL=15, INVALID=0, so one
+/// mapping serves both; `None` means unconditional (AL/INVALID/NV).
+fn arm_cc_code(cc: u32) -> Option<u8> {
+    if (1..=14).contains(&cc) {
+        Some((cc - 1) as u8)
+    } else {
+        None
+    }
+}
+
+/// Access width in bytes implied by an ARM32 load/store mnemonic
+/// (audit F6): byte/halfword/doubleword suffixes win over the default
+/// word width. Condition suffixes (`ldrbeq`, …) are harmless because the
+/// match is a prefix test. `ldm`/`stm` transfer 4 bytes per register.
+fn arm_mem_width(mnem: &str) -> u8 {
+    if mnem.starts_with("ldrb") || mnem.starts_with("strb") || mnem.starts_with("ldrsb") {
+        1
+    } else if mnem.starts_with("ldrh") || mnem.starts_with("strh") || mnem.starts_with("ldrsh") {
+        2
+    } else if mnem.starts_with("ldrd") || mnem.starts_with("strd") {
+        8
+    } else {
+        4
+    }
+}
+
+/// Access width in bytes implied by a RISC-V load/store mnemonic.
+/// `None` for non-memory mnemonics.
+fn riscv_mem_width(mnem: &str) -> Option<u8> {
+    Some(match mnem {
+        "lb" | "lbu" | "sb" => 1,
+        "lh" | "lhu" | "sh" => 2,
+        "lw" | "lwu" | "sw" | "c.lw" | "c.sw" | "c.lwsp" | "c.swsp" => 4,
+        "ld" | "sd" | "c.ld" | "c.sd" | "c.ldsp" | "c.sdsp" => 8,
+        _ => return None,
+    })
+}
+
+/// Index (0-15) of an x86/x86-64 general register, using the same
+/// numbering as the old string-based helper (`rax/eax=0, rcx/ecx=1,
+/// rdx/edx=2, rbx/ebx=3, rsp/esp=4, rbp/ebp=5, rsi/esi=6, rdi/edi=7,
+/// r8..r15=8..15`) across the 64/32/16/8-bit views. Returns `None` for
+/// RIP/EIP, segment registers, and non-GPRs.
+fn x86_gpr_index(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    Some(match r {
+        X86Reg::X86_REG_RAX
+        | X86Reg::X86_REG_EAX
+        | X86Reg::X86_REG_AX
+        | X86Reg::X86_REG_AL
+        | X86Reg::X86_REG_AH => 0,
+        X86Reg::X86_REG_RCX
+        | X86Reg::X86_REG_ECX
+        | X86Reg::X86_REG_CX
+        | X86Reg::X86_REG_CL
+        | X86Reg::X86_REG_CH => 1,
+        X86Reg::X86_REG_RDX
+        | X86Reg::X86_REG_EDX
+        | X86Reg::X86_REG_DX
+        | X86Reg::X86_REG_DL
+        | X86Reg::X86_REG_DH => 2,
+        X86Reg::X86_REG_RBX
+        | X86Reg::X86_REG_EBX
+        | X86Reg::X86_REG_BX
+        | X86Reg::X86_REG_BL
+        | X86Reg::X86_REG_BH => 3,
+        X86Reg::X86_REG_RSP | X86Reg::X86_REG_ESP | X86Reg::X86_REG_SP | X86Reg::X86_REG_SPL => 4,
+        X86Reg::X86_REG_RBP | X86Reg::X86_REG_EBP | X86Reg::X86_REG_BP | X86Reg::X86_REG_BPL => 5,
+        X86Reg::X86_REG_RSI | X86Reg::X86_REG_ESI | X86Reg::X86_REG_SI | X86Reg::X86_REG_SIL => 6,
+        X86Reg::X86_REG_RDI | X86Reg::X86_REG_EDI | X86Reg::X86_REG_DI | X86Reg::X86_REG_DIL => 7,
+        _ if (X86Reg::X86_REG_R8..=X86Reg::X86_REG_R15).contains(&r) => {
+            (r - X86Reg::X86_REG_R8 + 8) as u8
+        }
+        _ if (X86Reg::X86_REG_R8D..=X86Reg::X86_REG_R15D).contains(&r) => {
+            (r - X86Reg::X86_REG_R8D + 8) as u8
+        }
+        _ if (X86Reg::X86_REG_R8W..=X86Reg::X86_REG_R15W).contains(&r) => {
+            (r - X86Reg::X86_REG_R8W + 8) as u8
+        }
+        _ if (X86Reg::X86_REG_R8B..=X86Reg::X86_REG_R15B).contains(&r) => {
+            (r - X86Reg::X86_REG_R8B + 8) as u8
+        }
+        _ => return None,
+    })
+}
+
+/// Index (0-31) of a RISC-V integer register (`x0`..`x31`, including the
+/// `zero`/`ra`/`sp` aliases, which share the same ids).
+fn riscv_gpr_index(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    if (RiscVReg::RISCV_REG_X0..=RiscVReg::RISCV_REG_X31).contains(&r) {
+        Some((r - RiscVReg::RISCV_REG_X0) as u8)
+    } else {
+        None
+    }
+}
+
+fn a64_mem_width(mnem: &str, first_op: Option<&capstone::arch::arm64::Arm64Operand>) -> u8 {
+    // Sign-extending word loads always transfer 4 bytes even though the
+    // destination is a 64-bit register.
+    if mnem == "ldrsw" || mnem == "ldursw" {
+        return 4;
+    }
+    // Byte/halfword accesses carry the width in the mnemonic suffix; this
+    // must win over the register class (`ldrb w0` transfers 1 byte, not 4).
     if mnem.ends_with('b') {
         1
     } else if mnem.ends_with('h') {
         2
-    } else if mnem == "ldrsw" {
-        4
     } else if let Some(op) = first_op {
         if let Arm64OperandType::Reg(r) = op.op_type {
-            let rv = r.0 as u32;
-            if (Arm64Reg::ARM64_REG_W0..=Arm64Reg::ARM64_REG_W30).contains(&rv) {
-                return 4;
+            if let Some(w) = a64_reg_width(r) {
+                return w;
             }
         }
         8
@@ -1257,26 +2102,56 @@ fn a64_mem_width(
     }
 }
 
-fn x86_first_reg_index(operands: &str) -> Option<u8> {
-    let tok = operands.split(',').next()?.trim();
-    match tok {
-        "rax" | "eax" => Some(0),
-        "rcx" | "ecx" => Some(1),
-        "rdx" | "edx" => Some(2),
-        "rbx" | "ebx" => Some(3),
-        "rsp" | "esp" => Some(4),
-        "rbp" | "ebp" => Some(5),
-        "rsi" | "esi" => Some(6),
-        "rdi" | "edi" => Some(7),
-        "r8" | "r8d" => Some(8),
-        "r9" | "r9d" => Some(9),
-        "r10" | "r10d" => Some(10),
-        "r11" | "r11d" => Some(11),
-        "r12" | "r12d" => Some(12),
-        "r13" | "r13d" => Some(13),
-        "r14" | "r14d" => Some(14),
-        "r15" | "r15d" => Some(15),
-        _ => None,
+/// Access width in bytes implied by an AArch64 register class:
+/// B=1, H=2, S/W=4, D/X=8, Q/V=16. Returns `None` for registers that are
+/// not a data register (system regs, WZR/XZR are handled by callers via
+/// their own mapping where relevant).
+fn a64_reg_width(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    if (Arm64Reg::ARM64_REG_B0..=Arm64Reg::ARM64_REG_B31).contains(&r) {
+        Some(1)
+    } else if (Arm64Reg::ARM64_REG_H0..=Arm64Reg::ARM64_REG_H31).contains(&r) {
+        Some(2)
+    } else if (Arm64Reg::ARM64_REG_S0..=Arm64Reg::ARM64_REG_S31).contains(&r)
+        || (Arm64Reg::ARM64_REG_W0..=Arm64Reg::ARM64_REG_W30).contains(&r)
+        || r == Arm64Reg::ARM64_REG_WZR
+    {
+        Some(4)
+    } else if (Arm64Reg::ARM64_REG_D0..=Arm64Reg::ARM64_REG_D31).contains(&r)
+        || (Arm64Reg::ARM64_REG_X0..=Arm64Reg::ARM64_REG_X28).contains(&r)
+        || r == Arm64Reg::ARM64_REG_FP
+        || r == Arm64Reg::ARM64_REG_LR
+        || r == Arm64Reg::ARM64_REG_SP
+        || r == Arm64Reg::ARM64_REG_XZR
+    {
+        Some(8)
+    } else if (Arm64Reg::ARM64_REG_Q0..=Arm64Reg::ARM64_REG_Q31).contains(&r)
+        || (Arm64Reg::ARM64_REG_V0..=Arm64Reg::ARM64_REG_V31).contains(&r)
+    {
+        Some(16)
+    } else {
+        None
+    }
+}
+
+/// Index (0-31) of an FP/SIMD scalar register (B/H/S/D/Q view of v0-v31),
+/// or `None` for GPRs/system registers. Kept separate from
+/// `a64_gpr_index` on purpose: the two files number different registers,
+/// and `a64_gpr_index` must keep returning `None` for s/d/q.
+fn a64_fp_reg_index(reg: RegId) -> Option<u8> {
+    let r = reg.0 as u32;
+    if (Arm64Reg::ARM64_REG_B0..=Arm64Reg::ARM64_REG_B31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_B0) as u8)
+    } else if (Arm64Reg::ARM64_REG_H0..=Arm64Reg::ARM64_REG_H31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_H0) as u8)
+    } else if (Arm64Reg::ARM64_REG_S0..=Arm64Reg::ARM64_REG_S31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_S0) as u8)
+    } else if (Arm64Reg::ARM64_REG_D0..=Arm64Reg::ARM64_REG_D31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_D0) as u8)
+    } else if (Arm64Reg::ARM64_REG_Q0..=Arm64Reg::ARM64_REG_Q31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_Q0) as u8)
+    } else {
+        None
     }
 }
 
@@ -1378,7 +2253,13 @@ mod tests {
         assert_eq!(dec.branch_target, Some(0x1010));
 
         // Unallocated AArch64 opcode (0x00010000) falls back to 4-byte .inst cleanly.
-        let bad = decode_instruction_ex(Arch::AArch64, 0x2000, &0x0001_0000u32.to_le_bytes(), true, false);
+        let bad = decode_instruction_ex(
+            Arch::AArch64,
+            0x2000,
+            &0x0001_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
         assert_eq!(bad.mnemonic, ".inst");
         assert_eq!(bad.len, 4);
     }
@@ -1408,18 +2289,755 @@ mod tests {
     }
 
     #[test]
+    fn a64_mem_regs_read_write_and_writeback() {
+        // Ground truth from libUE4.so (audit F1/F2):
+        // 0x331ab78: ldr x8, [x8, x9, lsl #3]
+        let dec = decode_instruction(Arch::AArch64, 0x331ab78, &0xf869_7908u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        assert_eq!(dec.a64_regs_read, (1u32 << 8) | (1u32 << 9));
+        assert_eq!(dec.a64_regs_written, 1u32 << 8);
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 8);
+        assert_eq!(m.base, 8);
+        assert_eq!(m.index, Some(9));
+        assert_eq!(m.disp, 0);
+        assert!(!m.is_write);
+        assert_eq!(m.width_bytes, 8);
+        assert!(!m.writeback);
+        assert!(!m.pre_index);
+        assert_eq!(m.extend, 0);
+        assert_eq!(m.shift, 3);
+        assert!(!m.is_fp);
+
+        // 0x331ab1c: str x21, [sp, #-48]!  (pre-index writeback of SP)
+        let dec = decode_instruction(Arch::AArch64, 0x331ab1c, &0xf81d_0ff5u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "str");
+        assert_eq!(dec.a64_regs_read, (1u32 << 21) | (1u32 << 31));
+        assert_eq!(dec.a64_regs_written, 1u32 << 31);
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 21);
+        assert_eq!(m.base, 31);
+        assert_eq!(m.index, None);
+        assert_eq!(m.disp, -48);
+        assert!(m.is_write);
+        assert!(m.writeback);
+        assert!(m.pre_index);
+
+        // 0x331aba4: ldr x21, [sp], #48  (post-index: effective address [sp])
+        let dec = decode_instruction(Arch::AArch64, 0x331aba4, &0xf843_07f5u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        assert_eq!(dec.a64_regs_read, 1u32 << 31);
+        assert_eq!(dec.a64_regs_written, (1u32 << 21) | (1u32 << 31));
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 21);
+        assert_eq!(m.base, 31);
+        assert_eq!(m.disp, 48);
+        assert!(m.writeback);
+        assert!(!m.pre_index);
+
+        // 0x2e5bbb8: ldp x29, x30, [sp], #272  (post-index pair)
+        let dec = decode_instruction(Arch::AArch64, 0x2e5bbb8, &0xa8d1_7bfdu32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldp");
+        assert_eq!(
+            dec.a64_regs_written,
+            (1u32 << 29) | (1u32 << 30) | (1u32 << 31)
+        );
+        assert_eq!(dec.a64_regs_read, 1u32 << 31);
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 29);
+        assert_eq!(m.reg2, Some(30));
+        assert_eq!(m.base, 31);
+        assert_eq!(m.disp, 272);
+        assert!(m.writeback);
+        assert!(!m.pre_index);
+        assert_eq!(m.width_bytes, 8);
+    }
+
+    #[test]
+    fn a64_mem_extend_shift_and_fp_width() {
+        // 0x331aacc: ldr w9, [x10, w9, sxtw #2]
+        let dec = decode_instruction(Arch::AArch64, 0x331aacc, &0xb869_d949u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 9);
+        assert_eq!(m.base, 10);
+        assert_eq!(m.index, Some(9));
+        assert_eq!(m.extend, 1); // sxtw
+        assert_eq!(m.shift, 2);
+        assert_eq!(m.width_bytes, 4);
+        assert!(!m.is_fp);
+
+        // 0x331aac4: ldr w8, [x10, x8, lsl #2]  (plain lsl: no extend)
+        let dec = decode_instruction(Arch::AArch64, 0x331aac4, &0xb868_7948u32.to_le_bytes());
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.base, 10);
+        assert_eq!(m.index, Some(8));
+        assert_eq!(m.extend, 0);
+        assert_eq!(m.shift, 2);
+        assert_eq!(m.width_bytes, 4);
+
+        // 0x334d764: str s0, [sp, #16]  (FP scalar: width 4, not 8)
+        let dec = decode_instruction(Arch::AArch64, 0x334d764, &0xbd00_13e0u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "str");
+        assert_eq!(dec.a64_regs_read, 1u32 << 31);
+        assert_eq!(dec.a64_regs_written, 0);
+        let m = dec.mem_op.expect("mem_op");
+        assert!(m.is_write);
+        assert_eq!(m.width_bytes, 4);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(0));
+        assert_eq!(m.reg, 31); // not a GPR: `reg` keeps its GPR meaning
+        assert_eq!(m.base, 31);
+        assert_eq!(m.disp, 16);
+
+        // 0x2e6fdd0: ldr q7, [x9, #3984]  (128-bit FP load)
+        let dec = decode_instruction(Arch::AArch64, 0x2e6fdd0, &0x3dc3_e527u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 16);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(7));
+        assert_eq!(m.base, 9);
+        assert_eq!(m.disp, 3984);
+
+        // Synthetic: ldr q0, [x0]
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0x3dc0_0000u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 16);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(0));
+
+        // Synthetic: ldrb w0, [x0] — GPR byte load: width 1 even though the
+        // destination register is 32-bit wide (mnemonic suffix wins).
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0x3940_0000u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldrb");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 1);
+        assert!(!m.is_fp);
+        assert_eq!(m.reg, 0);
+
+        // Synthetic: ldr b0, [x0] / ldr h0, [x0] — SIMD&FP narrow loads.
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0x3d40_0000u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 1);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(0));
+
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0x7d40_0000u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldr");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 2);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(0));
+
+        // Synthetic: ldp q0, q1, [x0]  (FP pair: reg2 is the FP index)
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0xad40_0400u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "ldp");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 16);
+        assert!(m.is_fp);
+        assert_eq!(m.fp_reg, Some(0));
+        assert_eq!(m.reg2, Some(1));
+    }
+
+    #[test]
+    fn a64_adds_subs_cmn_imm_pairs() {
+        // adds x0, x1, #3
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0xb100_0c20u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "adds");
+        assert_eq!(dec.add_imm_pair, Some((0, 1, 3)));
+
+        // subs x0, x1, #5
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0xf100_1420u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "subs");
+        assert_eq!(dec.sub_imm_pair, Some((0, 1, 5)));
+
+        // cmn x2, #7  -> cmp against -7 (ADDS xzr, x2, #7)
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0xb100_1c5fu32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "cmn");
+        assert_eq!(dec.cmp_imm, Some((2, (-7i64) as u64)));
+
+        // plain cmp still works: cmp x3, #9
+        let dec = decode_instruction(Arch::AArch64, 0x1000, &0xf100_247fu32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "cmp");
+        assert_eq!(dec.cmp_imm, Some((3, 9)));
+    }
+
+    #[test]
+    fn arm_it_block_condition_preserved() {
+        // Thumb: `it eq` (BF08) then `moveq r0, r1` (4608). Streamed, the
+        // `it` itself is unconditional and the `mov` keeps cond EQ (0).
+        let bytes: [u8; 4] = [0x08, 0xBF, 0x08, 0x46];
+        let mut got: Vec<(String, Option<u8>)> = Vec::new();
+        scan_instructions(Arch::Arm, true, true, &bytes, 0x1000, |d| {
+            got.push((d.mnemonic.clone(), d.cond));
+            true
+        });
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "it");
+        assert_eq!(got[0].1, None);
+        assert_eq!(got[1].0, "moveq");
+        assert_eq!(got[1].1, Some(0)); // EQ
+
+        // `ite eq` (BF0A): first insn EQ, second the inverse NE (1).
+        let bytes: [u8; 6] = [0x0A, 0xBF, 0x08, 0x46, 0x1A, 0x46];
+        let mut got: Vec<(String, Option<u8>)> = Vec::new();
+        scan_instructions(Arch::Arm, true, true, &bytes, 0x1000, |d| {
+            got.push((d.mnemonic.clone(), d.cond));
+            true
+        });
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1], ("moveq".to_string(), Some(0)));
+        assert_eq!(got[2], ("movne".to_string(), Some(1)));
+
+        // The instruction after the block is unconditional again, and a
+        // plain Thumb branch keeps the condition from its own encoding.
+        let bytes: [u8; 6] = [0x08, 0xBF, 0x08, 0x46, 0x08, 0x46];
+        let mut conds: Vec<Option<u8>> = Vec::new();
+        scan_instructions(Arch::Arm, true, true, &bytes, 0x1000, |d| {
+            conds.push(d.cond);
+            true
+        });
+        assert_eq!(conds, vec![None, Some(0), None]);
+
+        // A lone `moveq` decoded on its own has no IT context: each
+        // `decode_instruction_ex` call starts with a fresh IT state (and
+        // Capstone's `d.cc()` does not reflect IT blocks in this build),
+        // so it reports no condition — IT blocks are only tracked across
+        // `scan_instructions`.
+        let mov = decode_instruction_ex(Arch::Arm, 0x1002, &[0x08, 0x46], true, true);
+        assert_eq!(mov.mnemonic, "mov");
+        assert_eq!(mov.cond, None);
+
+        // A32 conditions come from the encoding itself: `moveq r0, r1`.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0x01A0_0001u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "moveq");
+        assert_eq!(dec.cond, Some(0));
+        assert!(!dec.is_cond_branch);
+        // `b.eq +8` is a conditional branch; plain `b +8` is not.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0x0A00_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "beq");
+        assert_eq!(dec.cond, Some(0));
+        assert!(dec.is_cond_branch);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xEA00_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.cond, None);
+        assert!(!dec.is_cond_branch);
+    }
+
+    #[test]
+    fn arm_thumb_mode_toggle_branches() {
+        // `bx Rm` (any register) can switch mode.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE12F_FF1Eu32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "bx");
+        assert!(dec.toggles_thumb);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE12F_FF12u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert!(dec.toggles_thumb);
+        // `blx Rm` (register form — no immediate target).
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE12F_FF32u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "blx");
+        assert!(dec.toggles_thumb);
+        assert!(dec.is_indirect_branch);
+        assert_eq!(dec.indirect_reg, Some(2));
+        // `pop {r4, pc}` (A32) and Thumb `pop {r3, pc}` (0xBD08).
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE8BD_8010u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "pop");
+        assert!(dec.toggles_thumb);
+        let dec = decode_instruction_ex(Arch::Arm, 0x1000, &[0x08, 0xBD], true, true);
+        assert_eq!(dec.mnemonic, "pop");
+        assert!(dec.toggles_thumb);
+        // `ldm r0, {r1, pc}` also returns through PC.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE890_8002u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldm");
+        assert!(dec.toggles_thumb);
+        // `ldr pc, [r0]` and `mov pc, r0` write PC.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE590_F000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldr");
+        assert!(dec.toggles_thumb);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE1A0_F000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "mov");
+        assert!(dec.toggles_thumb);
+        // Direct immediate branches stay in the same mode (and still list
+        // PC in `regs_write`, which is why the rule is not "writes PC").
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xEA00_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert!(!dec.toggles_thumb);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xEB00_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert!(!dec.toggles_thumb);
+    }
+
+    #[test]
+    fn arm_add_pc_imm_form() {
+        // `add r1, pc, #8` -> arm_add_pc, NOT add_imm_pair (audit F6).
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE28F_1008u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "add");
+        assert_eq!(dec.arm_add_pc, Some((1, 1)));
+        assert_eq!(dec.add_imm_pair, None);
+        // Plain `add r1, r2, #8` stays an add-immediate pair.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE282_1008u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.add_imm_pair, Some((1, 2, 8)));
+        assert_eq!(dec.arm_add_pc, None);
+        // `add r1, pc, r2` (register form) is still arm_add_pc.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE08F_1002u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.arm_add_pc, Some((1, 2)));
+    }
+
+    #[test]
+    fn arm_mem_op_widths_and_writeback() {
+        // `ldrb`/`strb` = 1, `ldrh`/`strh` = 2 (was hardcoded 4).
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE5D1_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldrb");
+        assert_eq!(dec.mem_op.expect("mem_op").width_bytes, 1);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE1D1_00B0u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldrh");
+        assert_eq!(dec.mem_op.expect("mem_op").width_bytes, 2);
+        // `ldrd`/`strd` = 8 with the second register in `reg2`.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE1C2_00D0u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldrd");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 8);
+        assert_eq!(m.reg, 0);
+        assert_eq!(m.reg2, Some(1));
+        assert_eq!(m.base, 2);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE1C2_00F8u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "strd");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.width_bytes, 8);
+        assert_eq!(m.reg2, Some(1));
+        assert_eq!(m.disp, 8);
+        assert!(m.is_write);
+        // Writeback: pre-index keeps the Mem displacement, post-index
+        // reports the trailing immediate as the writeback amount.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE5B1_0004u32.to_le_bytes(),
+            true,
+            false,
+        );
+        let m = dec.mem_op.expect("mem_op");
+        assert!(m.writeback);
+        assert!(m.pre_index);
+        assert_eq!(m.disp, 4);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE491_0004u32.to_le_bytes(),
+            true,
+            false,
+        );
+        let m = dec.mem_op.expect("mem_op");
+        assert!(m.writeback);
+        assert!(!m.pre_index);
+        assert_eq!(m.disp, 4);
+        // `ldm`/`stm` (no Mem operand in Capstone): 4 bytes per register,
+        // first two listed registers in reg/reg2.
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE890_0006u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "ldm");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.reg2, m.base, m.width_bytes), (1, Some(2), 0, 4));
+        assert!(!m.is_write);
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE880_0006u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "stm");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.reg2, m.base, m.width_bytes), (1, Some(2), 0, 4));
+        assert!(m.is_write);
+        // `push`/`pop` are deliberately left without mem_op (stack
+        // addressing, not `[base]`).
+        let dec = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE92D_4010u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "push");
+        assert_eq!(dec.mem_op, None);
+    }
+
+    #[test]
+    fn x86_mem_indirect_and_cmp() {
+        // `call qword ptr [rax]`: indirect via the Mem base (was None).
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &[0xFF, 0x10], true, false);
+        assert_eq!(dec.mnemonic, "call");
+        assert!(dec.is_call);
+        assert!(dec.is_indirect_branch);
+        assert_eq!(dec.indirect_reg, Some(0));
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.base, m.width_bytes), (31, 0, 8));
+        assert!(!m.is_write);
+        // `cmp dword ptr [rbp-0x10], 5`: cmp_imm rooted at rbp (was None).
+        let dec =
+            decode_instruction_ex(Arch::X86_64, 0x1000, &[0x83, 0x7D, 0xF0, 0x05], true, false);
+        assert_eq!(dec.mnemonic, "cmp");
+        assert_eq!(dec.cmp_imm, Some((5, 5)));
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.base, m.disp, m.width_bytes), (5, -16, 4));
+        assert!(!m.is_write);
+        // Scaled index: `mov rax, [rbx+rcx*4+0x10]`.
+        let dec = decode_instruction_ex(
+            Arch::X86_64,
+            0x1000,
+            &[0x48, 0x8B, 0x44, 0x8B, 0x10],
+            true,
+            false,
+        );
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!(m.reg, 0);
+        assert_eq!(m.base, 3);
+        assert_eq!(m.index, Some(1));
+        assert_eq!(m.shift, 2); // scale 4
+        assert_eq!(m.disp, 0x10);
+        assert_eq!(m.width_bytes, 8);
+        assert_eq!(dec.x86_regs_read, (1u32 << 3) | (1u32 << 1));
+        assert_eq!(dec.x86_regs_written, 1u32 << 0);
+        // Store: `mov [rax], rcx`.
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &[0x48, 0x89, 0x08], true, false);
+        let m = dec.mem_op.expect("mem_op");
+        assert!(m.is_write);
+        assert_eq!(m.reg, 1);
+        assert_eq!(m.base, 0);
+        assert_eq!(m.width_bytes, 8);
+        // Register masks: `mov rax, rbx` reads rbx, writes rax.
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &[0x48, 0x89, 0xD8], true, false);
+        assert_eq!(dec.x86_regs_written, 1u32 << 0);
+        assert_eq!(dec.x86_regs_read, 1u32 << 3);
+        // `cmp eax, 5` still works through the detail path.
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &[0x83, 0xF8, 0x05], true, false);
+        assert_eq!(dec.cmp_imm, Some((0, 5)));
+        // `call rax` clobbers the System V caller-saved registers.
+        let dec = decode_instruction_ex(Arch::X86_64, 0x1000, &[0xFF, 0xD0], true, false);
+        assert!(dec.is_call);
+        assert_eq!(dec.indirect_reg, Some(0));
+        assert_eq!(dec.x86_regs_written & 0x0FC7, 0x0FC7);
+        assert_eq!(dec.x86_regs_read & 1, 1);
+    }
+
+    #[test]
+    fn decode_failure_flagged() {
+        // Garbage AArch64 bytes fall back to `.inst` and are marked.
+        let bad = decode_instruction_ex(
+            Arch::AArch64,
+            0x2000,
+            &0x0001_0000u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(bad.mnemonic, ".inst");
+        assert!(bad.decode_failed);
+        assert!(!bad.is_call && !bad.is_jump && !bad.is_ret);
+        // `Arch::Unknown` has no engine: same fallback, also marked.
+        let unk = decode_instruction_ex(
+            Arch::Unknown(0x9999),
+            0x2000,
+            &[0x00, 0x00, 0x00, 0x00],
+            true,
+            false,
+        );
+        assert_eq!(unk.mnemonic, ".inst");
+        assert!(unk.decode_failed);
+        // A valid instruction is not marked.
+        let dec = decode_instruction(Arch::AArch64, 0x1004, &0x9400_0003u32.to_le_bytes());
+        assert_eq!(dec.mnemonic, "bl");
+        assert!(!dec.decode_failed);
+        // A deliberate data item is not a failure.
+        let item = DecodedInsn::data_item(0x2000, &[0x00, 0x00, 0x00, 0x00], true, 4);
+        assert_eq!(item.mnemonic, ".word");
+        assert!(!item.decode_failed);
+    }
+
+    #[test]
+    fn riscv_mem_mov_and_jalr() {
+        // `lw a0, 8(a1)`: mem_op from the Mem operand.
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0085_A503u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "lw");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.base, m.disp, m.width_bytes), (10, 11, 8, 4));
+        assert!(!m.is_write);
+        // `sw a0, 8(a1)`: store form.
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x00A5_A423u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "sw");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.base, m.disp, m.width_bytes), (10, 11, 8, 4));
+        assert!(m.is_write);
+        // `lb` is a 1-byte load.
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0005_8503u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mem_op.expect("mem_op").width_bytes, 1);
+        // Compressed `c.lw a0, 8(a1)` (0x4588).
+        let dec = decode_instruction_ex(Arch::RiscV64, 0x2000, &[0x88, 0x45], true, false);
+        assert_eq!(dec.mnemonic, "c.lw");
+        let m = dec.mem_op.expect("mem_op");
+        assert_eq!((m.reg, m.base, m.disp, m.width_bytes), (10, 11, 8, 4));
+        // `mv a0, a1` and `li a0, 5` (addi alias / addi rd, zero, imm).
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0005_8513u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "mv");
+        assert_eq!(dec.mov_pair, Some((10, 11)));
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0050_0513u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mov_imm, Some((10, 5)));
+        // `jalr ra, 0(a1)`: indirect call through a1.
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0005_80E7u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert_eq!(dec.mnemonic, "jalr");
+        assert!(dec.is_call);
+        assert!(dec.is_indirect_branch);
+        assert_eq!(dec.indirect_reg, Some(11));
+        // `ret` (jalr x0, 0(ra)) is a return, not an indirect call.
+        let dec = decode_instruction_ex(
+            Arch::RiscV64,
+            0x2000,
+            &0x0000_8067u32.to_le_bytes(),
+            true,
+            false,
+        );
+        assert!(dec.is_ret);
+        assert!(!dec.is_indirect_branch);
+    }
+
+    #[test]
+    fn fixture_arm32_it_block_pop_and_add_pc() {
+        // Ground truth from libUE4_32bit.so (ELF 32-bit ARM, SHA256
+        // 83005440…): real Thumb IT block, real `pop {…, pc}`, real
+        // `add rd, pc, #imm` — VAs verified against
+        // arm-linux-gnueabihf-objdump first.
+        let path = "/home/hatch/workspace/fixtures/libUE4_32bit.so";
+        let data = std::fs::read(path).expect("read 32-bit fixture");
+        let elf = crate::binary::elf::ElfBinary::parse(&data).expect("parse fixture");
+        let bytes_at = |va: u64, n: usize| -> Vec<u8> {
+            let off = elf.va_to_offset(va).expect("va in file");
+            data[off..off + n].to_vec()
+        };
+
+        // 0x49564cc: `it ne` (bf18) + `movne r4, #1` (2401).
+        let seq = bytes_at(0x49564CC, 4);
+        assert_eq!(seq, vec![0x18, 0xBF, 0x01, 0x24]);
+        let mut got: Vec<(String, Option<u8>)> = Vec::new();
+        scan_instructions(Arch::Arm, true, true, &seq, 0x49564CC, |d| {
+            got.push((d.mnemonic.clone(), d.cond));
+            true
+        });
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("it".to_string(), None));
+        assert_eq!(got[1], ("movne".to_string(), Some(1))); // NE
+                                                            // 0x4957cf6: `it ge` (bfa8) + `movge.w r5, #1024` (f44f 6580).
+        let seq = bytes_at(0x4957CF6, 6);
+        assert_eq!(seq, vec![0xA8, 0xBF, 0x4F, 0xF4, 0x80, 0x65]);
+        let mut got: Vec<(String, Option<u8>)> = Vec::new();
+        scan_instructions(Arch::Arm, true, true, &seq, 0x4957CF6, |d| {
+            got.push((d.mnemonic.clone(), d.cond));
+            true
+        });
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("it".to_string(), None));
+        assert_eq!(got[1], ("movge.w".to_string(), Some(10))); // GE
+
+        // 0x23e517c: `pop {r4, r5, r6, r7, r8, r9, sl, fp, pc}`.
+        let pop = bytes_at(0x23E517C, 4);
+        assert_eq!(pop, vec![0xF0, 0x8F, 0xBD, 0xE8]);
+        let dec = decode_instruction_ex(Arch::Arm, 0x23E517C, &pop, true, false);
+        assert_eq!(dec.mnemonic, "pop");
+        assert!(dec.toggles_thumb);
+
+        // 0x2592d38: `add r1, pc, #8` (switch-table base).
+        let add = bytes_at(0x2592D38, 4);
+        assert_eq!(add, vec![0x08, 0x10, 0x8F, 0xE2]);
+        let dec = decode_instruction_ex(Arch::Arm, 0x2592D38, &add, true, false);
+        assert_eq!(dec.mnemonic, "add");
+        assert_eq!(dec.arm_add_pc, Some((1, 1)));
+        assert_eq!(dec.add_imm_pair, None);
+    }
+
+    #[test]
     fn capstone_decodes_arm_x86_and_ppc_handwritten_sequences() {
         // ARM32 A32: push {r4, lr}; bl +0x10 (from 0x1004 -> 0x1004 + 8 + 4 = 0x1010); bx lr
-        let a32_push = decode_instruction_ex(Arch::Arm, 0x1000, &0xE92D_4010u32.to_le_bytes(), true, false);
+        let a32_push = decode_instruction_ex(
+            Arch::Arm,
+            0x1000,
+            &0xE92D_4010u32.to_le_bytes(),
+            true,
+            false,
+        );
         assert_eq!(a32_push.mnemonic, "push");
         assert_eq!(a32_push.len, 4);
 
-        let a32_bl = decode_instruction_ex(Arch::Arm, 0x1004, &0xEB00_0001u32.to_le_bytes(), true, false);
+        let a32_bl = decode_instruction_ex(
+            Arch::Arm,
+            0x1004,
+            &0xEB00_0001u32.to_le_bytes(),
+            true,
+            false,
+        );
         assert_eq!(a32_bl.mnemonic, "bl");
         assert!(a32_bl.is_call);
         assert_eq!(a32_bl.branch_target, Some(0x1010));
 
-        let a32_bx = decode_instruction_ex(Arch::Arm, 0x1008, &0xE12F_FF1Eu32.to_le_bytes(), true, false);
+        let a32_bx = decode_instruction_ex(
+            Arch::Arm,
+            0x1008,
+            &0xE12F_FF1Eu32.to_le_bytes(),
+            true,
+            false,
+        );
         assert_eq!(a32_bx.mnemonic, "bx");
 
         // Thumb-2: push {r4, lr} (0xB510) + b.w +0x10
@@ -1432,7 +3050,13 @@ mod tests {
         assert_eq!(x86_push.mnemonic, "push");
         assert_eq!(x86_push.len, 1);
 
-        let x86_call = decode_instruction_ex(Arch::X86, 0x1000, &[0xE8, 0x05, 0x00, 0x00, 0x00], true, false);
+        let x86_call = decode_instruction_ex(
+            Arch::X86,
+            0x1000,
+            &[0xE8, 0x05, 0x00, 0x00, 0x00],
+            true,
+            false,
+        );
         assert_eq!(x86_call.mnemonic, "call");
         assert!(x86_call.is_call);
         assert_eq!(x86_call.len, 5);
@@ -1443,15 +3067,33 @@ mod tests {
         assert!(x86_ret.is_ret);
 
         // PowerPC64 BE: mflr r0 (0x7C0802A6); bl 0x1010 (0x48000011 at 0x1000); blr (0x4E800020)
-        let ppc_mflr = decode_instruction_ex(Arch::Ppc64, 0x1000, &0x7C08_02A6u32.to_be_bytes(), false, false);
+        let ppc_mflr = decode_instruction_ex(
+            Arch::Ppc64,
+            0x1000,
+            &0x7C08_02A6u32.to_be_bytes(),
+            false,
+            false,
+        );
         assert_eq!(ppc_mflr.mnemonic, "mflr");
 
-        let ppc_bl = decode_instruction_ex(Arch::Ppc64, 0x1000, &0x4800_0011u32.to_be_bytes(), false, false);
+        let ppc_bl = decode_instruction_ex(
+            Arch::Ppc64,
+            0x1000,
+            &0x4800_0011u32.to_be_bytes(),
+            false,
+            false,
+        );
         assert_eq!(ppc_bl.mnemonic, "bl");
         assert!(ppc_bl.is_call);
         assert_eq!(ppc_bl.branch_target, Some(0x1010));
 
-        let ppc_blr = decode_instruction_ex(Arch::Ppc64, 0x1004, &0x4E80_0020u32.to_be_bytes(), false, false);
+        let ppc_blr = decode_instruction_ex(
+            Arch::Ppc64,
+            0x1004,
+            &0x4E80_0020u32.to_be_bytes(),
+            false,
+            false,
+        );
         assert_eq!(ppc_blr.mnemonic, "blr");
         assert!(ppc_blr.is_ret);
     }

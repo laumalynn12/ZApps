@@ -22,9 +22,41 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io::BufWriter;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const DECOMP_CACHE_CAP: usize = 32;
+const CFG_CACHE_CAP: usize = 16;
+
+/// Builds the symbol VA index: `(va, priority-packed symbol idx)` sorted
+/// by VA (ties broken by kind priority: Export < Local < PltStub <
+/// Import). Sorted with the linear-time radix sort (see
+/// `radix_sort_u64_pairs`): the comparison sort cost ~20 ms here on
+/// libUE4.so. Extracted so the index can be built lazily on first use
+/// instead of inside open().
+fn build_symbol_va_index(syms: &[SymbolInfo]) -> Vec<(u64, u32)> {
+    const SYM_IDX_MASK: u32 = (1u32 << 30) - 1;
+    let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(syms.len());
+    for (i, sym) in syms.iter().enumerate() {
+        if sym.va != 0 && (i as u32) <= SYM_IDX_MASK {
+            let inv_prio: u32 = match sym.kind {
+                SymbolKind::Export => 0,
+                SymbolKind::Local => 1,
+                SymbolKind::PltStub => 2,
+                SymbolKind::Import => 3,
+            };
+            pairs.push((sym.va, ((inv_prio << 30) | (i as u32)) as u64));
+        }
+    }
+    crate::binary::elf::radix_sort_u64_pairs(&mut pairs);
+    pairs
+        .into_iter()
+        .map(|(va, packed)| (va, packed as u32))
+        .collect()
+}
+
+/// Key for the decompiled-output cache: (function VA, include address
+/// comments, max instructions).
+type DecompCacheKey = (u64, bool, usize);
 
 pub struct AnalysisSession {
     pub mmap: Mmap,
@@ -32,13 +64,23 @@ pub struct AnalysisSession {
     pub elf: ElfBinary,
     pub strings: Vec<StringEntry>,
     functions: RwLock<Arc<Vec<FunctionEntry>>>,
-    symbol_va_index: Vec<(u64, u32)>,
+    // Lazily built on first use: the index is a pure cache over
+    // `elf.symbols` (only `lookup_symbol_raw` /
+    // `lookup_symbol_aliases` read it), and building it in open() costs
+    // ~15 ms of CPU against the <100 ms open budget.
+    symbol_va_index: OnceLock<Vec<(u64, u32)>>,
     is_enriched: AtomicBool,
     enrich_started: AtomicBool,
     cfg_cache: Mutex<VecDeque<(u64, Arc<FunctionCfg>)>>,
-    decomp_cache: Mutex<VecDeque<((u64, bool, usize), String)>>,
+    decomp_cache: Mutex<VecDeque<(DecompCacheKey, String)>>,
     export_cancel: AtomicBool,
     export_progress: AtomicUsize,
+    /// Shared cancel flag for `decompile_function` (audit #54/E5). The
+    /// previous code created a throwaway `AtomicBool` per call that no
+    /// caller could ever set, so the only guard was the 1500 ms default
+    /// timeout in `DecompOpts`. One decompile at a time is assumed (as with
+    /// `export_cancel`); `cancel_decompile()` sets this flag.
+    decomp_cancel: AtomicBool,
 }
 
 impl AnalysisSession {
@@ -65,11 +107,17 @@ impl AnalysisSession {
     }
 
     fn open_file_range(file: File, offset: u64, map_len: Option<u64>) -> Result<Self, String> {
-        let meta = file.metadata().map_err(|e| format!("Failed to stat library: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat library: {e}"))?;
         let total_file_len = meta.len();
         let file_size = match map_len {
             Some(l) => {
-                if offset.checked_add(l).map(|e| e > total_file_len).unwrap_or(true) {
+                if offset
+                    .checked_add(l)
+                    .map(|e| e > total_file_len)
+                    .unwrap_or(true)
+                {
                     return Err("Mapped range exceeds file size.".to_string());
                 }
                 l
@@ -78,7 +126,8 @@ impl AnalysisSession {
         };
         let mmap = unsafe {
             if let Some(len) = map_len {
-                let len_usize = usize::try_from(len).map_err(|_| "Mapped length overflow".to_string())?;
+                let len_usize =
+                    usize::try_from(len).map_err(|_| "Mapped length overflow".to_string())?;
                 MmapOptions::new()
                     .offset(offset)
                     .len(len_usize)
@@ -92,39 +141,32 @@ impl AnalysisSession {
         {
             let _ = mmap.advise(memmap2::Advice::WillNeed);
         }
-
         let elf = ElfBinary::parse_fast(&mmap)?;
-        let (strings, layer1_funcs, symbol_va_index) = std::thread::scope(|scope| {
+        let (strings, layer1_funcs) = std::thread::scope(|scope| {
             let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
             let f_handle = scope.spawn(|| discover_layer1_functions(&elf));
-            let syms_ref = &elf.symbols;
-            const SYM_IDX_MASK: u32 = (1u32 << 30) - 1;
+            // No vtable-map warmup here: the map build costs ~37 ms of
+            // CPU (14k `_ZTV` names: allocations + demangle fallbacks),
+            // which would come straight out of the <100 ms open budget.
+            // It builds lazily on the first dataflow call that needs it
+            // (one-time ~37 ms, cached in `elf.lazy`). Relocation tables
+            // are likewise NOT warmed here, for the same reason.
 
-            let sy_handle = scope.spawn(move || {
-                let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(syms_ref.len());
-                for (i, sym) in syms_ref.iter().enumerate() {
-                    if sym.va != 0 && (i as u32) <= SYM_IDX_MASK {
-                        let inv_prio: u32 = match sym.kind {
-                            SymbolKind::Export => 0,
-                            SymbolKind::Local => 1,
-                            SymbolKind::PltStub => 2,
-                            SymbolKind::Import => 3,
-                        };
-                        pairs.push((sym.va, (inv_prio << 30) | (i as u32)));
-                    }
-                }
-                pairs.sort_unstable();
-                pairs
-            });
+            // A panicking worker yields empty partial results rather than
+            // panicking open() (audit #53/E4).
             (
-                s_handle.join().unwrap(),
-                f_handle.join().unwrap(),
-                sy_handle.join().unwrap(),
+                s_handle.join().unwrap_or_default(),
+                f_handle.join().unwrap_or_default(),
             )
         });
 
-        let text_len = elf.text_range().map(|(_, _, l)| l).unwrap_or(0);
-        let eager_enrich = text_len < 2 * 1024 * 1024;
+        // Enrichment is always deferred (audit #43/E2): running full
+        // discovery (Layer-3 sweep + .eh_frame parse) inside open() can
+        // exceed the 100 ms open budget even for small .so files, and the
+        // threshold cannot be time-budgeted because discovery is not
+        // interruptible. The JNI bridge spawns a background thread that
+        // calls run_enrichment() after open; other callers do the same.
+        let eager_enrich = false;
         let final_funcs = if eager_enrich {
             discover_functions(&mmap, &elf)
         } else {
@@ -137,19 +179,24 @@ impl AnalysisSession {
             elf,
             strings,
             functions: RwLock::new(Arc::new(final_funcs)),
-            symbol_va_index,
+            symbol_va_index: OnceLock::new(),
             is_enriched: AtomicBool::new(eager_enrich),
             enrich_started: AtomicBool::new(eager_enrich),
-            cfg_cache: Mutex::new(VecDeque::with_capacity(16)),
+            cfg_cache: Mutex::new(VecDeque::with_capacity(CFG_CACHE_CAP)),
             decomp_cache: Mutex::new(VecDeque::with_capacity(DECOMP_CACHE_CAP)),
             export_cancel: AtomicBool::new(false),
             export_progress: AtomicUsize::new(0),
+            decomp_cancel: AtomicBool::new(false),
         })
     }
 
     #[inline]
     pub fn functions_arc(&self) -> Arc<Vec<FunctionEntry>> {
-        self.functions.read().unwrap().clone()
+        // Recover from a poisoned lock (audit #53/E4) instead of panicking.
+        self.functions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[inline]
@@ -157,7 +204,12 @@ impl AnalysisSession {
         self.is_enriched.load(Ordering::Acquire)
     }
 
-    /// Completes deferred `.eh_frame` + `.text` Layer-3 function discovery in the background.
+    /// Completes deferred `.eh_frame` + `.text` Layer-3 function discovery.
+    /// This is a blocking call on the calling thread (audit #52/E3: the old
+    /// docstring said "in the background", but nothing is spawned here — the
+    /// JNI bridge runs it on its own background thread). Guarded by
+    /// `enrich_started` so it runs at most once; `is_enriched()` reports
+    /// completion.
     pub fn run_enrichment(&self) {
         if self.enrich_started.swap(true, Ordering::AcqRel) {
             return;
@@ -176,7 +228,11 @@ impl AnalysisSession {
             2 => "Executable (EXEC)",
             _ => "Relocatable",
         };
-        let stripped = if self.elf.stripped { "Stripped" } else { "Symtab" };
+        let stripped = if self.elf.stripped {
+            "Stripped"
+        } else {
+            "Symtab"
+        };
         let text_size = self.elf.text_range().map(|(_, _, l)| l as u64).unwrap_or(0);
         let funcs = self.functions_arc();
         format!(
@@ -200,10 +256,26 @@ impl AnalysisSession {
         let _ = writeln!(&mut out, "{}", self.elf.sections.len());
         for sec in &self.elf.sections {
             let mut perms = String::with_capacity(3);
-            if (sec.flags & 2) != 0 { perms.push('R'); } else { perms.push('-'); }
-            if (sec.flags & 1) != 0 { perms.push('W'); } else { perms.push('-'); }
-            if (sec.flags & 4) != 0 { perms.push('X'); } else { perms.push('-'); }
-            let name = sanitize(if sec.name.is_empty() { "<unnamed>" } else { &sec.name });
+            if (sec.flags & 2) != 0 {
+                perms.push('R');
+            } else {
+                perms.push('-');
+            }
+            if (sec.flags & 1) != 0 {
+                perms.push('W');
+            } else {
+                perms.push('-');
+            }
+            if (sec.flags & 4) != 0 {
+                perms.push('X');
+            } else {
+                perms.push('-');
+            }
+            let name = sanitize(if sec.name.is_empty() {
+                "<unnamed>"
+            } else {
+                &sec.name
+            });
             let _ = writeln!(
                 &mut out,
                 "{name}\t{perms}\t0x{:X}\t0x{:X}\t{}",
@@ -221,13 +293,15 @@ impl AnalysisSession {
         let mut total = 0usize;
 
         for entry in &self.strings {
-            let need_match = if needle_bytes.is_empty() {
-                true
-            } else if check_hex && va_contains_hex_lower(entry.va, needle_bytes) {
+            let need_match = if needle_bytes.is_empty()
+                || (check_hex && va_contains_hex_lower(entry.va, needle_bytes))
+            {
                 true
             } else if entry.encoding == StringEncoding::Ascii {
                 let start = entry.file_offset as usize;
-                let end = start.saturating_add(entry.byte_len as usize).min(self.mmap.len());
+                let end = start
+                    .saturating_add(entry.byte_len as usize)
+                    .min(self.mmap.len());
                 start < end && contains_ascii_icase(&self.mmap[start..end], needle_bytes)
             } else {
                 let preview = entry.read_preview(&self.mmap, 120);
@@ -265,7 +339,13 @@ impl AnalysisSession {
     }
 
     // filter: 0 = All, 1 = Named only, 2 = sub_* only
-    pub fn query_functions_tsv(&self, query: &str, filter: i32, offset: usize, limit: usize) -> String {
+    pub fn query_functions_tsv(
+        &self,
+        query: &str,
+        filter: i32,
+        offset: usize,
+        limit: usize,
+    ) -> String {
         let needle = query.trim().to_ascii_lowercase();
         let needle_bytes = needle.as_bytes();
         let check_hex = is_hex_query(needle_bytes);
@@ -278,12 +358,11 @@ impl AnalysisSession {
         let funcs = self.functions_arc();
         let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&FunctionEntry> = Vec::new();
-        let total: usize;
-
-        if !needle_bytes.is_empty() && funcs.len() >= 16_384 && limit > 0 {
+        let total = if !needle_bytes.is_empty() && funcs.len() >= 16_384 && limit > 0 {
             let cap_per_thread = offset.saturating_add(limit);
-            let n_threads =
-                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1);
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 4))
+                .unwrap_or(1);
             let chunk_size = funcs.len().div_ceil(n_threads);
             let chunk_res: Vec<(usize, Vec<usize>)> = std::thread::scope(|scope| {
                 let funcs_ref = &funcs;
@@ -317,7 +396,10 @@ impl AnalysisSession {
                         (local_total, local_hits)
                     }));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
             });
 
             let mut sum = 0usize;
@@ -335,7 +417,7 @@ impl AnalysisSession {
                 }
                 sum = chunk_end;
             }
-            total = sum;
+            sum
         } else {
             let mut count = 0usize;
             for func in funcs.iter() {
@@ -355,8 +437,8 @@ impl AnalysisSession {
                 }
                 count += 1;
             }
-            total = count;
-        }
+            count
+        };
 
         let mut out = String::new();
         let _ = writeln!(&mut out, "{total}");
@@ -413,7 +495,13 @@ impl AnalysisSession {
     }
 
     // filter: 0 = All, 1 = Imports/PLT, 2 = Exports
-    pub fn query_symbols_tsv(&self, query: &str, filter: i32, offset: usize, limit: usize) -> String {
+    pub fn query_symbols_tsv(
+        &self,
+        query: &str,
+        filter: i32,
+        offset: usize,
+        limit: usize,
+    ) -> String {
         let needle = query.trim().to_ascii_lowercase();
         let needle_bytes = needle.as_bytes();
         let check_hex = is_hex_query(needle_bytes);
@@ -426,12 +514,11 @@ impl AnalysisSession {
         let syms = &self.elf.symbols;
         let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&SymbolInfo> = Vec::new();
-        let total: usize;
-
-        if !needle_bytes.is_empty() && syms.len() >= 16_384 && limit > 0 {
+        let total = if !needle_bytes.is_empty() && syms.len() >= 16_384 && limit > 0 {
             let cap_per_thread = offset.saturating_add(limit);
-            let n_threads =
-                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1);
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 4))
+                .unwrap_or(1);
             let chunk_size = syms.len().div_ceil(n_threads);
             let chunk_res: Vec<(usize, Vec<usize>)> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(n_threads);
@@ -464,7 +551,10 @@ impl AnalysisSession {
                         (local_total, local_hits)
                     }));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
             });
 
             let mut sum = 0usize;
@@ -482,7 +572,7 @@ impl AnalysisSession {
                 }
                 sum = chunk_end;
             }
-            total = sum;
+            sum
         } else {
             let mut count = 0usize;
             for sym in syms {
@@ -502,13 +592,17 @@ impl AnalysisSession {
                 }
                 count += 1;
             }
-            total = count;
-        }
+            count
+        };
 
         let mut out = String::new();
         let _ = writeln!(&mut out, "{total}");
         for s in matched {
-            let file_off = if s.va > 0 { self.elf.va_to_offset(s.va).unwrap_or(0) } else { 0 };
+            let file_off = if s.va > 0 {
+                self.elf.va_to_offset(s.va).unwrap_or(0)
+            } else {
+                0
+            };
             let name = s.display_name_with_scratch(&self.mmap, &self.elf, &mut scratch);
             let _ = writeln!(
                 &mut out,
@@ -627,15 +721,22 @@ impl AnalysisSession {
         let cache_key = find_containing_function(&funcs, target_va)
             .map(|f| f.va)
             .unwrap_or(target_va);
-        if let Ok(guard) = self.cfg_cache.lock() {
-            if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == cache_key) {
-                return Arc::clone(existing);
+        if let Ok(mut guard) = self.cfg_cache.lock() {
+            // True LRU (audit #54/E5): a hit promotes the entry to the back,
+            // like decomp_cache, instead of the old FIFO behaviour where a
+            // hit left the entry at the front to be evicted first.
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
+                if let Some(entry) = guard.remove(pos) {
+                    let cfg = Arc::clone(&entry.1);
+                    guard.push_back(entry);
+                    return cfg;
+                }
             }
         }
         let built = Arc::new(build_function_cfg(&self.mmap, &self.elf, &funcs, target_va));
         if let Ok(mut guard) = self.cfg_cache.lock() {
             if !guard.iter().any(|(k, _)| *k == cache_key) {
-                if guard.len() >= 16 {
+                if guard.len() >= CFG_CACHE_CAP {
                     guard.pop_front();
                 }
                 guard.push_back((cache_key, Arc::clone(&built)));
@@ -706,16 +807,20 @@ impl AnalysisSession {
         );
         let mut out = String::new();
         let ret = df.return_val.as_deref().unwrap_or("");
+        // Last field is the dataflow `truncated` flag (1 = known-incomplete:
+        // a block hit the visit cap or the abstract stack evicted a spill
+        // slot, so call sites / struct accesses below may be missing).
         let _ = writeln!(
             &mut out,
-            "DF\t{}\t0x{:X}\t0x{:X}\t{}\t{}\t{}\t{}",
+            "DF\t{}\t0x{:X}\t0x{:X}\t{}\t{}\t{}\t{}\t{}",
             sanitize(&df.func_name),
             df.start_va,
             df.end_va,
             df.block_count,
             df.edge_count,
             df.switch_tables,
-            sanitize(ret)
+            sanitize(ret),
+            if df.truncated { 1 } else { 0 }
         );
         for cs in &df.call_sites {
             let tva = cs.target_va.unwrap_or(0);
@@ -811,7 +916,11 @@ impl AnalysisSession {
             };
 
             if let Some(bt) = dec.branch_target {
-                let norm_bt = if self.elf.arch == Arch::Arm { bt & !1 } else { bt };
+                let norm_bt = if self.elf.arch == Arch::Arm {
+                    bt & !1
+                } else {
+                    bt
+                };
                 if let Some(lbl) = self
                     .lookup_symbol_with_scratch(bt, &mut scratch)
                     .or_else(|| self.lookup_symbol_with_scratch(norm_bt, &mut scratch))
@@ -834,7 +943,11 @@ impl AnalysisSession {
             } else {
                 let mut eff_data = step_adrp_state(&mut adrp_pages, idx, &dec).map(|(va, _)| va);
                 if eff_data.is_none() && self.elf.arch == Arch::Arm {
-                    for (va, _) in arm_pic.step(&self.mmap, &self.elf, is_thumb, idx, &dec).into_iter().flatten() {
+                    for (va, _) in arm_pic
+                        .step(&self.mmap, &self.elf, is_thumb, idx, &dec)
+                        .into_iter()
+                        .flatten()
+                    {
                         if describe_data_target_with(
                             &self.mmap,
                             &self.elf,
@@ -869,8 +982,8 @@ impl AnalysisSession {
             }
 
             if comment.is_empty() && cur_va > start_va {
-                if let Some(fn_start) = find_containing_function(&funcs, cur_va)
-                    .filter(|f| f.va == cur_va)
+                if let Some(fn_start) =
+                    find_containing_function(&funcs, cur_va).filter(|f| f.va == cur_va)
                 {
                     comment = format!(
                         "; fn {}",
@@ -879,7 +992,7 @@ impl AnalysisSession {
                 }
             }
 
-            let _ = lines.push(format!(
+            lines.push(format!(
                 "0x{:X}\t0x{:X}\t{}\t{}\t{}\t0x{:X}\t{}\t{}",
                 dec.va,
                 file_off,
@@ -911,10 +1024,17 @@ impl AnalysisSession {
         self.strings.get(idx)
     }
 
+    /// Symbol VA index, built lazily on first use (see the field doc).
+    fn symbol_va_index(&self) -> &[(u64, u32)] {
+        self.symbol_va_index
+            .get_or_init(|| build_symbol_va_index(&self.elf.symbols))
+    }
+
     #[inline]
     fn lookup_symbol_raw(&self, va: u64) -> Option<Cow<'_, str>> {
-        let pos = self.symbol_va_index.partition_point(|p| p.0 < va);
-        let &(found_va, packed) = self.symbol_va_index.get(pos)?;
+        let idx = self.symbol_va_index();
+        let pos = idx.partition_point(|p| p.0 < va);
+        let &(found_va, packed) = idx.get(pos)?;
         if found_va != va {
             return None;
         }
@@ -926,15 +1046,18 @@ impl AnalysisSession {
     }
 
     pub fn lookup_symbol_aliases(&self, va: u64, scratch: &mut DemangleScratch) -> Vec<String> {
-        let start = self.symbol_va_index.partition_point(|p| p.0 < va);
+        let idx = self.symbol_va_index();
+        let start = idx.partition_point(|p| p.0 < va);
         let mut out = Vec::new();
-        for &(v, packed) in &self.symbol_va_index[start..] {
+        for &(v, packed) in &idx[start..] {
             if v != va {
                 break;
             }
             let idx = (packed & ((1u32 << 30) - 1)) as usize;
             if let Some(sym) = self.elf.symbols.get(idx) {
-                let name = sym.display_name_with_scratch(&self.mmap, &self.elf, scratch).into_owned();
+                let name = sym
+                    .display_name_with_scratch(&self.mmap, &self.elf, scratch)
+                    .into_owned();
                 if !name.is_empty() && !out.contains(&name) {
                     out.push(name);
                 }
@@ -952,7 +1075,9 @@ impl AnalysisSession {
         let raw = self.lookup_symbol_raw(va)?;
         match raw {
             Cow::Borrowed(s) => Some(demangle_raw_with_scratch(s, scratch)),
-            Cow::Owned(s) => Some(Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned())),
+            Cow::Owned(s) => Some(Cow::Owned(
+                demangle_raw_with_scratch(&s, scratch).into_owned(),
+            )),
         }
     }
 
@@ -966,7 +1091,12 @@ impl AnalysisSession {
         self.lookup_symbol_cow(va)
     }
 
-    pub(crate) fn get_cached_decomp(&self, va: u64, addr_comments: bool, max_insns: usize) -> Option<String> {
+    pub(crate) fn get_cached_decomp(
+        &self,
+        va: u64,
+        addr_comments: bool,
+        max_insns: usize,
+    ) -> Option<String> {
         let key = (va, addr_comments, max_insns);
         let mut guard = self.decomp_cache.lock().ok()?;
         let pos = guard.iter().position(|(k, _)| *k == key)?;
@@ -975,7 +1105,13 @@ impl AnalysisSession {
         guard.back().map(|(_, s)| s.clone())
     }
 
-    pub(crate) fn put_cached_decomp(&self, va: u64, addr_comments: bool, max_insns: usize, code: String) {
+    pub(crate) fn put_cached_decomp(
+        &self,
+        va: u64,
+        addr_comments: bool,
+        max_insns: usize,
+        code: String,
+    ) {
         let key = (va, addr_comments, max_insns);
         if let Ok(mut guard) = self.decomp_cache.lock() {
             if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
@@ -992,8 +1128,17 @@ impl AnalysisSession {
             addr_comments: (flags & 1) != 0,
             ..Default::default()
         };
-        let cancel = AtomicBool::new(false);
-        crate::decomp::decompile(self, va, &opts, &cancel)
+        // Real cancel handle (audit #54/E5): the flag is cleared here and
+        // `cancel_decompile()` sets it, so a caller can abort an in-progress
+        // decompile instead of relying only on the 1500 ms default timeout.
+        self.decomp_cancel.store(false, Ordering::Release);
+        crate::decomp::decompile(self, va, &opts, &self.decomp_cancel)
+    }
+
+    /// Cancels an in-progress `decompile_function` call.
+    #[inline]
+    pub fn cancel_decompile(&self) {
+        self.decomp_cancel.store(true, Ordering::Release);
     }
 
     #[cfg(unix)]
@@ -1065,7 +1210,9 @@ impl AnalysisSession {
             return Some(raw);
         }
         let mut scratch = DemangleScratch::default();
-        Some(Cow::Owned(demangle_raw_with_scratch(&raw, &mut scratch).into_owned()))
+        Some(Cow::Owned(
+            demangle_raw_with_scratch(&raw, &mut scratch).into_owned(),
+        ))
     }
 }
 
@@ -1098,7 +1245,11 @@ fn longest_ident_token(needle: &[u8]) -> &[u8] {
             best = &needle[s..];
         }
     }
-    if best.len() >= 3 { best } else { &[] }
+    if best.len() >= 3 {
+        best
+    } else {
+        &[]
+    }
 }
 
 #[inline]
@@ -1189,4 +1340,92 @@ fn va_contains_hex_lower(va: u64, needle_lower: &[u8]) -> bool {
 
 fn sanitize(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal 64-byte ELF64 header (AArch64, DYN, no sections/segments) —
+    /// just enough for `ElfBinary::parse_fast` to succeed.
+    fn minimal_elf64_bytes() -> [u8; 64] {
+        let mut b = [0u8; 64];
+        b[0..4].copy_from_slice(b"\x7FELF");
+        b[4] = 2; // 64-bit
+        b[5] = 1; // little-endian
+        b[6] = 1; // version
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // DYN
+        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // AArch64
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // version
+        b[52..54].copy_from_slice(&64u16.to_le_bytes()); // ehsize
+        b[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+        b[58..60].copy_from_slice(&64u16.to_le_bytes()); // shentsize
+        b
+    }
+
+    #[test]
+    fn functions_arc_recovers_from_poisoned_lock() {
+        // Audit #53/E4: a thread that panics while holding the functions
+        // write lock must not make every later query panic in
+        // `functions_arc()` — it recovers via `into_inner()`.
+        let path = std::env::current_dir().unwrap().join(format!(
+            "target/test-poison-minimal-{}.so",
+            std::process::id()
+        ));
+        std::fs::write(&path, minimal_elf64_bytes()).unwrap();
+        let session = Arc::new(AnalysisSession::open(path.to_str().unwrap()).unwrap());
+        let poisoner = Arc::clone(&session);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.functions.write().unwrap();
+            panic!("intentional poison for test");
+        })
+        .join();
+        let funcs = session.functions_arc();
+        assert_eq!(funcs.len(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_defers_enrichment() {
+        // Audit #43/E2: open() must not run full discovery, so a fresh
+        // session reports not-enriched until run_enrichment() is called.
+        let path = std::env::current_dir().unwrap().join(format!(
+            "target/test-defer-minimal-{}.so",
+            std::process::id()
+        ));
+        std::fs::write(&path, minimal_elf64_bytes()).unwrap();
+        let session = AnalysisSession::open(path.to_str().unwrap()).unwrap();
+        assert!(!session.is_enriched());
+        session.run_enrichment();
+        assert!(session.is_enriched());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn export_all_fd_closes_fd_on_success() {
+        // Audit #60/D2: `export_all_fd` takes ownership of the raw fd via
+        // `File::from_raw_fd`, so the descriptor must be closed when the
+        // call returns — including on the success path. A minimal-ELF
+        // session has no functions, so the export itself is instant.
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/test-export-fd-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("minimal.so");
+        std::fs::write(&path, minimal_elf64_bytes()).unwrap();
+        let session = AnalysisSession::open(path.to_str().unwrap()).unwrap();
+        let out_path = dir.join("out.txt");
+        let file = std::fs::File::create(&out_path).unwrap();
+        use std::os::unix::io::IntoRawFd;
+        let fd = file.into_raw_fd();
+        let rc = session.export_all_fd(fd, 0, 0, 0, 0);
+        assert_eq!(rc, 0);
+        // The fd must be gone from this process now.
+        assert!(
+            std::fs::symlink_metadata(format!("/proc/self/fd/{fd}")).is_err(),
+            "export_all_fd leaked fd {fd} on the success path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

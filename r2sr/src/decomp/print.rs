@@ -1,8 +1,8 @@
 //! Structured AST-to-C pseudocode printer with width/pointer types and readable precedence.
 
 use crate::decomp::ir::{
-    extract_class_prefix, format_func_ident, BinOp, Expr, LVal, Stmt, UnaryOp, ValType, REG_FP,
-    REG_LR, REG_SP, REG_ZERO,
+    extract_class_prefix, format_func_ident, var_name, BinOp, Expr, LVal, Stmt, UnaryOp, ValType,
+    REG_FP, REG_LR, REG_SP, REG_ZERO,
 };
 use crate::decomp::prop::{ParamKind, PropResult};
 use crate::decomp::structure::{StructuredFunc, StructuredItem};
@@ -29,22 +29,34 @@ pub fn render_function(
     let mut out = String::with_capacity(1024);
     let _ = writeln!(&mut out, "// 0x{va:X}  {raw_name}");
     if truncated {
-        let _ = writeln!(&mut out, "// warning: CFG truncated at engine cap; output may be partial");
+        let _ = writeln!(
+            &mut out,
+            "// warning: CFG truncated at engine cap; output may be partial"
+        );
     }
 
     let fn_ident = format_func_ident(raw_name, va);
-    let ret_ty = if prop.returns_value { "int64_t" } else { "void" };
+    let ret_ty = if prop.returns_value {
+        "int64_t"
+    } else {
+        "void"
+    };
     let class_prefix = extract_class_prefix(raw_name);
 
     let mut params = String::new();
     if prop.param_count == 0 {
         params.push_str("void");
     } else {
-        for i in 0..prop.param_count.min(8) {
+        for (i, kind) in prop
+            .param_kinds
+            .iter()
+            .take(prop.param_count.min(8))
+            .enumerate()
+        {
             if i > 0 {
                 params.push_str(", ");
             }
-            match prop.param_kinds[i] {
+            match kind {
                 ParamKind::Ptr => {
                     if i == 0 {
                         if let Some(cls) = &class_prefix {
@@ -63,6 +75,12 @@ pub fn render_function(
                 ParamKind::Int64 => {
                     let _ = write!(&mut params, "int64_t a{}", i + 1);
                 }
+                ParamKind::F32 => {
+                    let _ = write!(&mut params, "float a{}", i + 1);
+                }
+                ParamKind::F64 => {
+                    let _ = write!(&mut params, "double a{}", i + 1);
+                }
             }
         }
     }
@@ -75,7 +93,7 @@ pub fn render_function(
     // Locals defined inside branches/loops or assigned multiple times are pre-declared at top.
     let mut inline_decls = HashSet::new();
     for item in &structured.body {
-        if let StructuredItem::BlockStmts { stmts } = item {
+        if let StructuredItem::BlockStmts { stmts, .. } = item {
             for st in stmts {
                 match st {
                     Stmt::Assign {
@@ -103,7 +121,7 @@ pub fn render_function(
     if !predeclare.is_empty() {
         for vid in &predeclare {
             let ty = prop.var_types.get(vid).copied().unwrap_or(ValType::I64);
-            let _ = writeln!(&mut out, "  {} v{vid};", ty.ctype());
+            let _ = writeln!(&mut out, "  {} {};", ty.ctype(), var_name(*vid));
         }
         out.push('\n');
     }
@@ -152,7 +170,7 @@ impl<'a> PrintCtx<'a> {
                         let _ = writeln!(out, "label_{va:x}:");
                     }
                 }
-                StructuredItem::BlockStmts { stmts } => {
+                StructuredItem::BlockStmts { stmts, .. } => {
                     for st in stmts {
                         self.print_stmt(st, indent, out);
                     }
@@ -171,10 +189,7 @@ impl<'a> PrintCtx<'a> {
                     out.push('\n');
                 }
                 StructuredItem::TailCall {
-                    va,
-                    target,
-                    args,
-                    ..
+                    va, target, args, ..
                 } => {
                     push_indent(out, indent);
                     out.push_str("return ");
@@ -246,9 +261,43 @@ impl<'a> PrintCtx<'a> {
                         }
                     }
                 }
-                StructuredItem::While { body } => {
+                StructuredItem::While { cond, body } => {
                     push_indent(out, indent);
-                    out.push_str("while (1) {\n");
+                    match cond {
+                        Some(c) => {
+                            out.push_str("while (");
+                            write_expr(out, c, 0, NumStyle::Decimal, false);
+                            out.push_str(") {\n");
+                        }
+                        None => out.push_str("while (1) {\n"),
+                    }
+                    self.print_items(body, indent + 1, out);
+                    push_indent(out, indent);
+                    out.push_str("}\n");
+                }
+                StructuredItem::DoWhile { cond, body } => {
+                    push_indent(out, indent);
+                    out.push_str("do {\n");
+                    self.print_items(body, indent + 1, out);
+                    push_indent(out, indent);
+                    out.push_str("} while (");
+                    write_expr(out, cond, 0, NumStyle::Decimal, false);
+                    out.push_str(");\n");
+                }
+                StructuredItem::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    push_indent(out, indent);
+                    out.push_str("for (");
+                    write_stmt_inline(out, init);
+                    out.push_str("; ");
+                    write_expr(out, cond, 0, NumStyle::Decimal, false);
+                    out.push_str("; ");
+                    write_stmt_inline(out, step);
+                    out.push_str(") {\n");
                     self.print_items(body, indent + 1, out);
                     push_indent(out, indent);
                     out.push_str("}\n");
@@ -305,7 +354,8 @@ impl<'a> PrintCtx<'a> {
                 ..
             } => {
                 if let Some((vid, ty)) = ret_var {
-                    if indent == 1 && self.inline_decls.contains(vid) && self.declared.insert(*vid) {
+                    if indent == 1 && self.inline_decls.contains(vid) && self.declared.insert(*vid)
+                    {
                         let resolved_ty = self.var_types.get(vid).copied().unwrap_or(*ty);
                         let _ = write!(out, "{} ", resolved_ty.ctype());
                     }
@@ -333,7 +383,7 @@ impl<'a> PrintCtx<'a> {
                 }
                 push_addr_comment(out, *va, self.addr_comments);
             }
-            Stmt::Asm { va, text } => {
+            Stmt::Asm { va, text, .. } => {
                 out.push_str("asm(\"");
                 write_escaped(out, text);
                 out.push_str("\");");
@@ -347,7 +397,7 @@ impl<'a> PrintCtx<'a> {
 fn write_lval(out: &mut String, lval: &LVal) {
     match lval {
         LVal::Var { id, .. } => {
-            let _ = write!(out, "v{id}");
+            out.push_str(&var_name(*id));
         }
         LVal::Reg { reg, .. } => write_reg(out, *reg),
         LVal::Field { base, off, width } => write_field_access(out, base, *off, *width, false, 0),
@@ -369,13 +419,22 @@ fn write_field_access(
     depth: usize,
 ) {
     if off >= 0 {
-        if signed {
+        // F-4.4: `(int)a1->field_0x10` only works because `->` binds
+        // tighter than the cast; parenthesize the whole access so the
+        // cast cannot be misread: `(int)(a1->field_0x10)`.
+        let cast = if signed {
             match width {
-                1 => out.push_str("(int8_t)"),
-                2 => out.push_str("(int16_t)"),
-                4 => out.push_str("(int)"),
-                _ => {}
+                1 => Some("(int8_t)"),
+                2 => Some("(int16_t)"),
+                4 => Some("(int)"),
+                _ => None,
             }
+        } else {
+            None
+        };
+        if let Some(c) = cast {
+            out.push_str(c);
+            out.push('(');
         }
         let simple_base = matches!(
             base,
@@ -389,6 +448,9 @@ fn write_field_access(
             out.push(')');
         }
         let _ = write!(out, "->field_0x{off:x}");
+        if cast.is_some() {
+            out.push(')');
+        }
     } else {
         let ctype = width_ctype(width, signed);
         let _ = write!(out, "*({ctype} *)((char *)");
@@ -399,7 +461,9 @@ fn write_field_access(
 
 fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_arith: bool) {
     if depth >= MAX_PRINT_DEPTH {
-        out.push_str("...");
+        // F-4.4: a bare `...` is not a valid C expression; print a
+        // parenthesized placeholder instead.
+        out.push_str("(/* truncated */ 0)");
         return;
     }
     match expr {
@@ -438,8 +502,17 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 let _ = write!(out, "a{}", index + 1);
             }
         }
+        Expr::FArg { index, .. } => {
+            let _ = write!(out, "a{}", index + 1);
+        }
+        Expr::FImm(v) => {
+            // `f64` Debug always prints a decimal point or an
+            // exponent (`2.0`, `1e30`), so the result is a valid C
+            // floating-point literal.
+            let _ = write!(out, "{v:?}");
+        }
         Expr::Var { id, .. } => {
-            let _ = write!(out, "v{id}");
+            out.push_str(&var_name(*id));
         }
         Expr::Reg { reg, .. } => write_reg(out, *reg),
         Expr::StrLit(s) => {
@@ -448,14 +521,34 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
             out.push('"');
         }
         Expr::Sym { name, .. } => out.push_str(name),
-        Expr::Raw(s) => out.push_str(s),
+        Expr::Raw(s) => {
+            // F-4.4: a `Raw` string is only printed verbatim when it is
+            // a value, not an identifier: a numeric literal (`2.0`,
+            // `0.0`) or an FP/SIMD register name (`s0`, `d3`) — the
+            // latter follows the same convention as the bare GPR names
+            // (`x0`, `sp`) this printer already emits. Everything else
+            // (`cond_b.hi`, `switch_idx`, `indirect_target`,
+            // `stxr_status`, dataflow labels) is an undefined
+            // identifier or not valid C at all, so it prints as a
+            // comment-marked `0`: valid C, with the original text kept
+            // visible to the reader.
+            if raw_prints_verbatim(s) {
+                out.push_str(s);
+            } else {
+                let _ = write!(out, "/* raw: {} */ 0", sanitize_raw_comment(s));
+            }
+        }
         Expr::Field {
             base,
             off,
             width,
             signed,
         } => write_field_access(out, base, *off, *width, *signed, depth),
-        Expr::Load { addr, width, signed } => {
+        Expr::Load {
+            addr,
+            width,
+            signed,
+        } => {
             let ctype = width_ctype(*width, *signed);
             let _ = write!(out, "*({ctype} *)(");
             write_expr(out, addr, depth + 1, NumStyle::Auto, true);
@@ -468,7 +561,11 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 UnaryOp::LogNot => out.push('!'),
                 UnaryOp::Sxt8 => out.push_str("(int8_t)"),
                 UnaryOp::Sxt16 => out.push_str("(int16_t)"),
-                UnaryOp::Sxt32 => out.push_str("(int64_t)"),
+                // F-4.3: `sxtw` sign-extends from bit 31. A bare
+                // `(int64_t)` would zero-extend a `uint32_t` inner
+                // value; `(int64_t)(int32_t)` reinterprets the low 32
+                // bits as signed first, then extends.
+                UnaryOp::Sxt32 => out.push_str("(int64_t)(int32_t)"),
                 UnaryOp::Zxt8 => out.push_str("(uint8_t)"),
                 UnaryOp::Zxt16 => out.push_str("(uint16_t)"),
                 UnaryOp::Zxt32 => out.push_str("(uint32_t)"),
@@ -494,7 +591,9 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 | BinOp::SMod
                 | BinOp::UMod
                 | BinOp::Mul => NumStyle::Decimal,
-                BinOp::MulWideS | BinOp::MulWideU | BinOp::And | BinOp::Or => NumStyle::HexMaskOrAddr,
+                BinOp::MulWideS | BinOp::MulWideU | BinOp::And | BinOp::Or => {
+                    NumStyle::HexMaskOrAddr
+                }
                 BinOp::Add | BinOp::Sub if ptr_arith => NumStyle::HexMaskOrAddr,
                 _ => NumStyle::Auto,
             };
@@ -507,13 +606,25 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 BinOp::AShr64 => Some("(int64_t)"),
                 _ => None,
             };
+            // An `Or` whose operands are both conditions (comparisons,
+            // or `&&`/`||` combinations of them) prints as logical
+            // `||`: the operands are 0/1-valued, so the value is the
+            // same as `|`, and `||` short-circuits left-to-right —
+            // exactly the evaluation order of the branch chain the
+            // structurer merged (F-3.1d). `||` binds looser than every
+            // other operator, so a `||` child needs parentheses under
+            // any parent that does not itself print as `||`.
+            let parent_logical_or =
+                matches!(op, BinOp::Or) && is_condition_expr(a) && is_condition_expr(b);
+            let op_symbol = if parent_logical_or { "||" } else { op.symbol() };
             if let Some(cast_str) = wid_cast {
                 if !matches!(a.as_ref(), Expr::Imm(_) | Expr::SImm(_)) {
                     out.push_str(cast_str);
                 }
             }
             let lparen = needs_child_paren(a, *op, true)
-                || (wid_cast.is_some() && !a.is_trivial_atom());
+                || (wid_cast.is_some() && !a.is_trivial_atom())
+                || (is_logical_or_expr(a) && !parent_logical_or);
             if lparen {
                 out.push('(');
             }
@@ -522,7 +633,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
             if lparen {
                 out.push(')');
             }
-            let _ = write!(out, " {} ", op.symbol());
+            let _ = write!(out, " {op_symbol} ");
             if matches!(op, BinOp::MulWideS | BinOp::MulWideU)
                 && !matches!(b.as_ref(), Expr::Imm(_) | Expr::SImm(_))
             {
@@ -533,8 +644,8 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 });
             }
             let rparen = needs_child_paren(b, *op, false)
-                || (matches!(op, BinOp::MulWideS | BinOp::MulWideU)
-                    && !b.is_trivial_atom());
+                || (matches!(op, BinOp::MulWideS | BinOp::MulWideU) && !b.is_trivial_atom())
+                || (is_logical_or_expr(b) && !parent_logical_or);
             if rparen {
                 out.push('(');
             }
@@ -568,6 +679,27 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
 
 fn is_bitwise(op: BinOp) -> bool {
     matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+}
+
+/// Whether an expression is a condition: a comparison, a logical
+/// negation of one, or an `&&`/`||` combination of conditions. Such
+/// expressions are 0/1-valued.
+fn is_condition_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Binary(op, a, b) if op.is_cmp() => true,
+        Expr::Binary(BinOp::And | BinOp::Or, a, b) => is_condition_expr(a) && is_condition_expr(b),
+        Expr::Unary(UnaryOp::LogNot, inner) => is_condition_expr(inner),
+        _ => false,
+    }
+}
+
+/// Whether an expression prints as logical `||`: an `Or` whose
+/// operands are both conditions (see `is_condition_expr`).
+fn is_logical_or_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Binary(BinOp::Or, a, b) => is_condition_expr(a) && is_condition_expr(b),
+        _ => false,
+    }
 }
 
 fn is_arith_or_shift(op: BinOp) -> bool {
@@ -619,7 +751,10 @@ fn needs_child_paren(child: &Expr, parent_op: BinOp, is_left: bool) -> bool {
             }
             if c_prec == p_prec
                 && !is_left
-                && !matches!(parent_op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor)
+                && !matches!(
+                    parent_op,
+                    BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+                )
             {
                 return true;
             }
@@ -655,6 +790,140 @@ fn write_reg(out: &mut String, r: u8) {
     }
 }
 
+/// Whether an `Expr::Raw` string may be printed verbatim: a numeric
+/// literal or an FP/SIMD register name. Anything else is an undefined
+/// identifier or not valid C (see `write_expr`).
+fn raw_prints_verbatim(s: &str) -> bool {
+    is_numeric_literal(s) || is_fp_reg_name(s) || is_stack_addr_name(s)
+}
+
+fn is_numeric_literal(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    // Decimal integer / float: [+-]? digits [. digits]? [(e|E) [+-]? digits]?
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+            i += 1;
+        }
+        let mut edigits = 0;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            edigits += 1;
+        }
+        if edigits == 0 {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Whether an `Expr::Raw` string is the address of a stack slot
+/// (`&stack_0x<hex>`): a genuine address-of expression, printed verbatim.
+fn is_stack_addr_name(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("&stack_0x") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_fp_reg_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || b.len() > 3 {
+        return false;
+    }
+    if !matches!(b[0], b's' | b'd' | b'q' | b'h' | b'b') {
+        return false;
+    }
+    if !b[1..].iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    s[1..].parse::<u8>().map(|n| n <= 31).unwrap_or(false)
+}
+
+/// Makes a `Raw` string safe to embed in a `/* ... */` comment:
+/// breaks the comment terminator and replaces control characters,
+/// caps length.
+fn sanitize_raw_comment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(128));
+    for ch in s.chars().take(128) {
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.replace("*/", "* /")
+}
+
+/// Prints one statement inline, without indentation or a trailing
+/// semicolon/newline — for `for (init; cond; step)` headers.
+fn write_stmt_inline(out: &mut String, st: &Stmt) {
+    match st {
+        Stmt::Assign { dst, src, .. } => {
+            write_lval(out, dst);
+            out.push_str(" = ");
+            write_expr(out, src, 0, NumStyle::Auto, false);
+        }
+        Stmt::Call {
+            ret_var,
+            target,
+            args,
+            ..
+        } => {
+            if let Some((vid, _)) = ret_var {
+                let _ = write!(out, "v{vid} = ");
+            }
+            out.push_str(target);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(out, a, 0, NumStyle::Auto, false);
+            }
+            out.push(')');
+        }
+        Stmt::Return { value, .. } => {
+            out.push_str("return");
+            if let Some(v) = value {
+                out.push(' ');
+                write_expr(out, v, 0, NumStyle::Auto, false);
+            }
+        }
+        Stmt::Asm { text, .. } => {
+            out.push_str("asm(\"");
+            write_escaped(out, text);
+            out.push_str("\")");
+        }
+    }
+}
+
 fn write_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -686,30 +955,9 @@ fn push_addr_comment(out: &mut String, va: u64, enabled: bool) {
 fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
     for item in items {
         match item {
-            StructuredItem::BlockStmts { stmts } => {
+            StructuredItem::BlockStmts { stmts, .. } => {
                 for st in stmts {
-                    match st {
-                        Stmt::Assign { dst, src, .. } => {
-                            if let LVal::Var { id, .. } = dst {
-                                set.insert(*id);
-                            } else if let LVal::Field { base, .. } = dst {
-                                collect_locals_expr(base, set);
-                            } else if let LVal::Mem { addr, .. } = dst {
-                                collect_locals_expr(addr, set);
-                            }
-                            collect_locals_expr(src, set);
-                        }
-                        Stmt::Call { ret_var, args, .. } => {
-                            if let Some((id, _)) = ret_var {
-                                set.insert(*id);
-                            }
-                            for a in args {
-                                collect_locals_expr(a, set);
-                            }
-                        }
-                        Stmt::Return { value: Some(v), .. } => collect_locals_expr(v, set),
-                        _ => {}
-                    }
+                    collect_locals_stmt(st, set);
                 }
             }
             StructuredItem::Return { value: Some(v), .. } => collect_locals_expr(v, set),
@@ -728,7 +976,27 @@ fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
                 collect_locals_items(then_body, set);
                 collect_locals_items(else_body, set);
             }
-            StructuredItem::While { body } => collect_locals_items(body, set),
+            StructuredItem::While { cond, body } => {
+                if let Some(c) = cond {
+                    collect_locals_expr(c, set);
+                }
+                collect_locals_items(body, set);
+            }
+            StructuredItem::DoWhile { cond, body } => {
+                collect_locals_expr(cond, set);
+                collect_locals_items(body, set);
+            }
+            StructuredItem::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                collect_locals_stmt(init, set);
+                collect_locals_expr(cond, set);
+                collect_locals_stmt(step, set);
+                collect_locals_items(body, set);
+            }
             StructuredItem::Switch {
                 expr,
                 cases,
@@ -742,6 +1010,31 @@ fn collect_locals_items(items: &[StructuredItem], set: &mut BTreeSet<u32>) {
             }
             _ => {}
         }
+    }
+}
+
+fn collect_locals_stmt(st: &Stmt, set: &mut BTreeSet<u32>) {
+    match st {
+        Stmt::Assign { dst, src, .. } => {
+            if let LVal::Var { id, .. } = dst {
+                set.insert(*id);
+            } else if let LVal::Field { base, .. } = dst {
+                collect_locals_expr(base, set);
+            } else if let LVal::Mem { addr, .. } = dst {
+                collect_locals_expr(addr, set);
+            }
+            collect_locals_expr(src, set);
+        }
+        Stmt::Call { ret_var, args, .. } => {
+            if let Some((id, _)) = ret_var {
+                set.insert(*id);
+            }
+            for a in args {
+                collect_locals_expr(a, set);
+            }
+        }
+        Stmt::Return { value: Some(v), .. } => collect_locals_expr(v, set),
+        _ => {}
     }
 }
 
@@ -768,5 +1061,145 @@ fn collect_locals_expr(expr: &Expr, set: &mut BTreeSet<u32>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_expr(e: &Expr) -> String {
+        let mut out = String::new();
+        write_expr(&mut out, e, 0, NumStyle::Auto, false);
+        out
+    }
+
+    #[test]
+    fn sxt32_sign_extends_from_bit_31() {
+        // F-4.3: `(int64_t)` alone would zero-extend a `uint32_t`
+        // inner value; the print must reinterpret the low 32 bits as
+        // signed first.
+        let e = Expr::Unary(UnaryOp::Sxt32, Box::new(Expr::Var { id: 5, bits: 32 }));
+        assert_eq!(render_expr(&e), "(int64_t)(int32_t)v5");
+        // Non-atom inner value keeps its parentheses.
+        let e2 = Expr::Unary(
+            UnaryOp::Sxt32,
+            Box::new(Expr::Binary(
+                BinOp::Add,
+                Box::new(Expr::Arg { index: 1, bits: 32 }),
+                Box::new(Expr::Imm(1)),
+            )),
+        );
+        assert_eq!(render_expr(&e2), "(int64_t)(int32_t)(a2 + 1)");
+        // The other sign/zero-extension casts are unchanged.
+        assert_eq!(
+            render_expr(&Expr::Unary(
+                UnaryOp::Zxt32,
+                Box::new(Expr::Var { id: 5, bits: 32 })
+            )),
+            "(uint32_t)v5"
+        );
+    }
+
+    #[test]
+    fn raw_prints_comment_placeholder_not_identifier() {
+        // F-4.4: `cond_b.hi` is not valid C at all; `switch_idx` /
+        // `indirect_target` are undefined identifiers. All print as a
+        // comment-marked `0`, keeping the text visible.
+        assert_eq!(
+            render_expr(&Expr::Raw("cond_b.hi".to_string())),
+            "/* raw: cond_b.hi */ 0"
+        );
+        assert_eq!(
+            render_expr(&Expr::Raw("switch_idx".to_string())),
+            "/* raw: switch_idx */ 0"
+        );
+        assert_eq!(
+            render_expr(&Expr::Raw("indirect_target".to_string())),
+            "/* raw: indirect_target */ 0"
+        );
+        assert_eq!(
+            render_expr(&Expr::Raw("stxr_status".to_string())),
+            "/* raw: stxr_status */ 0"
+        );
+        // A comment terminator inside the text must not break out.
+        assert_eq!(
+            render_expr(&Expr::Raw("a*/b".to_string())),
+            "/* raw: a* /b */ 0"
+        );
+        // Genuine values still print verbatim: float literals and
+        // FP/SIMD register names.
+        assert_eq!(render_expr(&Expr::Raw("2.0".to_string())), "2.0");
+        assert_eq!(render_expr(&Expr::Raw("0.0".to_string())), "0.0");
+        assert_eq!(render_expr(&Expr::Raw("s0".to_string())), "s0");
+        assert_eq!(render_expr(&Expr::Raw("d12".to_string())), "d12");
+    }
+
+    #[test]
+    fn or_of_conditions_prints_logical_or() {
+        // An `Or` of two comparisons is 0/1-valued, so it prints as
+        // logical `||` (with short-circuit semantics) rather than `|`.
+        let cmp = |id: u32| {
+            Expr::Binary(
+                BinOp::Eq,
+                Box::new(Expr::Var { id, bits: 64 }),
+                Box::new(Expr::Imm(0)),
+            )
+        };
+        let e = Expr::Binary(BinOp::Or, Box::new(cmp(1)), Box::new(cmp(2)));
+        assert_eq!(render_expr(&e), "v1 == 0 || v2 == 0");
+        // A plain `Or` of non-conditions still prints `|`.
+        let e2 = Expr::Binary(
+            BinOp::Or,
+            Box::new(Expr::Var { id: 1, bits: 64 }),
+            Box::new(Expr::Var { id: 2, bits: 64 }),
+        );
+        assert_eq!(render_expr(&e2), "v1 | v2");
+        // A `||` under a bitwise parent needs parentheses (`||`
+        // binds looser than `|`).
+        let e3 = Expr::Binary(
+            BinOp::Or,
+            Box::new(e),
+            Box::new(Expr::Var { id: 3, bits: 64 }),
+        );
+        assert_eq!(render_expr(&e3), "(v1 == 0 || v2 == 0) | v3");
+    }
+
+    #[test]
+    fn depth_overflow_prints_parenthesized_placeholder() {
+        // F-4.4: a literal `...` is not a valid C expression.
+        let mut e = Expr::Imm(1);
+        for _ in 0..24 {
+            e = Expr::Binary(BinOp::Add, Box::new(e), Box::new(Expr::Imm(1)));
+        }
+        let out = render_expr(&e);
+        assert!(
+            out.contains("(/* truncated */ 0)"),
+            "depth overflow must print a parenthesized placeholder: {out}"
+        );
+        assert!(
+            !out.contains("..."),
+            "no bare `...` may remain in the output: {out}"
+        );
+    }
+
+    #[test]
+    fn field_access_cast_wraps_whole_access() {
+        // F-4.4: `(int)a1->field_0x10` only works because `->` binds
+        // tighter than the cast; the cast must wrap the whole access.
+        let e = Expr::Field {
+            base: Box::new(Expr::Arg { index: 0, bits: 64 }),
+            off: 0x10,
+            width: 4,
+            signed: true,
+        };
+        assert_eq!(render_expr(&e), "(int)(a1->field_0x10)");
+        let e2 = Expr::Field {
+            base: Box::new(Expr::Arg { index: 0, bits: 64 }),
+            off: 0x10,
+            width: 4,
+            signed: false,
+        };
+        assert_eq!(render_expr(&e2), "a1->field_0x10");
     }
 }

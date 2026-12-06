@@ -4,7 +4,6 @@ use crate::analysis::session::AnalysisSession;
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
-use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, RwLock};
 
@@ -15,15 +14,22 @@ struct SessionSlot {
 
 static SESSION_TABLE: RwLock<Vec<SessionSlot>> = RwLock::new(Vec::new());
 
-thread_local! {
-    static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
-}
+/// Process-wide last-error string (audit #60/D2).
+///
+/// Deliberately NOT thread-local: Kotlin reads the error from the thread
+/// that made the failing call, which may differ from the worker thread
+/// that set it (e.g. a background dump thread fails, the UI thread reads
+/// the message) — with a thread-local cell that reader got an empty
+/// string. Tradeoff: a concurrent caller's error can overwrite this
+/// value, so callers must read it immediately after the failing call.
+/// The lock is never held across a call into session code, so it cannot
+/// deadlock with `SESSION_TABLE`.
+static LAST_ERROR: RwLock<String> = RwLock::new(String::new());
 
 fn set_error(msg: impl Into<String>) {
-    let text = msg.into();
-    LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = text;
-    });
+    if let Ok(mut cell) = LAST_ERROR.write() {
+        *cell = msg.into();
+    }
 }
 
 fn encode_handle(idx: usize, generation: u32) -> jlong {
@@ -100,7 +106,22 @@ fn get_session(handle: jlong) -> Option<Arc<AnalysisSession>> {
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     match env.new_string(s) {
         Ok(js) => js.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            // Audit #60/D2: Kotlin declares every one of these returns as
+            // a non-null `String`, so a null on OOM would surface in the
+            // caller as an NPE instead of the real failure. Fall back to
+            // an empty (still non-null) string; if even that allocation
+            // fails, throw OutOfMemoryError so the JVM reports the failure
+            // when the native method returns.
+            match env.new_string("") {
+                Ok(js) => js.into_raw(),
+                Err(_) => {
+                    let _ =
+                        env.throw_new("java/lang/OutOfMemoryError", "failed to allocate jstring");
+                    std::ptr::null_mut()
+                }
+            }
+        }
     }
 }
 
@@ -142,13 +163,7 @@ pub fn jni_open_fd(_env: JNIEnv, _cls: JClass, fd: jint) -> jlong {
     jni_open_fd_range(_env, _cls, fd, 0, -1)
 }
 
-pub fn jni_open_fd_range(
-    _env: JNIEnv,
-    _cls: JClass,
-    fd: jint,
-    offset: jlong,
-    len: jlong,
-) -> jlong {
+pub fn jni_open_fd_range(_env: JNIEnv, _cls: JClass, fd: jint, offset: jlong, len: jlong) -> jlong {
     let res = catch_unwind(AssertUnwindSafe(|| -> jlong {
         #[cfg(unix)]
         {
@@ -179,7 +194,7 @@ pub fn jni_open_fd_range(
 }
 
 pub fn jni_last_error(mut env: JNIEnv, _cls: JClass) -> jstring {
-    let msg = LAST_ERROR.with(|cell| cell.borrow().clone());
+    let msg = LAST_ERROR.read().map(|g| g.clone()).unwrap_or_default();
     to_jstring(&mut env, &msg)
 }
 
@@ -225,7 +240,12 @@ pub fn jni_query_functions(
 ) -> jstring {
     let q: String = env.get_string(&query).map(Into::into).unwrap_or_default();
     let text = with_session(handle, "0\n".to_string(), |s| {
-        s.query_functions_tsv(&q, filter, offset.max(0) as usize, limit.clamp(1, 200) as usize)
+        s.query_functions_tsv(
+            &q,
+            filter,
+            offset.max(0) as usize,
+            limit.clamp(1, 200) as usize,
+        )
     });
     to_jstring(&mut env, &text)
 }
@@ -241,7 +261,12 @@ pub fn jni_query_symbols(
 ) -> jstring {
     let q: String = env.get_string(&query).map(Into::into).unwrap_or_default();
     let text = with_session(handle, "0\n".to_string(), |s| {
-        s.query_symbols_tsv(&q, filter, offset.max(0) as usize, limit.clamp(1, 200) as usize)
+        s.query_symbols_tsv(
+            &q,
+            filter,
+            offset.max(0) as usize,
+            limit.clamp(1, 200) as usize,
+        )
     });
     to_jstring(&mut env, &text)
 }
@@ -321,16 +346,20 @@ pub fn jni_decompile_function(
     target_va: jlong,
     flags: jint,
 ) -> jstring {
-    let out = with_session(handle, String::new(), |s| match s.decompile_function(target_va as u64, flags) {
-        Ok(code) => code,
-        Err(err) => {
-            set_error(err);
-            String::new()
+    let out = with_session(handle, String::new(), |s| {
+        match s.decompile_function(target_va as u64, flags) {
+            Ok(code) => code,
+            Err(err) => {
+                set_error(err);
+                String::new()
+            }
         }
     });
     to_jstring(&mut env, &out)
 }
 
+// The 8-argument signature is fixed by the JNI/Kotlin native declaration.
+#[allow(clippy::too_many_arguments)]
 pub fn jni_export_all(
     _env: JNIEnv,
     _cls: JClass,
@@ -362,7 +391,9 @@ pub fn jni_export_all(
 }
 
 pub fn jni_export_progress(_env: JNIEnv, _cls: JClass, handle: jlong) -> jint {
-    with_session(handle, 0, |s| s.export_progress().min(i32::MAX as usize) as jint)
+    with_session(handle, 0, |s| {
+        s.export_progress().min(i32::MAX as usize) as jint
+    })
 }
 
 pub fn jni_export_cancel(_env: JNIEnv, _cls: JClass, handle: jlong) {

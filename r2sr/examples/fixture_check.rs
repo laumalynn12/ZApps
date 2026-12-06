@@ -28,7 +28,9 @@ fn main() {
     if mode == "--dump-text" {
         if let Some((text_va, start_off, len)) = session.elf.text_range() {
             let end_off = start_off.saturating_add(len).min(session.mmap.len());
-            for (reg_va, s_off, e_off, is_thumb) in session.elf.code_regions(text_va, start_off, end_off) {
+            for (reg_va, s_off, e_off, is_thumb) in
+                session.elf.code_regions(text_va, start_off, end_off)
+            {
                 let mut pos = s_off;
                 while pos < e_off {
                     let va = reg_va.wrapping_add((pos - s_off) as u64);
@@ -81,7 +83,8 @@ fn main() {
                     let sym_map: HashMap<u64, &str> =
                         sym_own.iter().map(|(&k, v)| (k, v.as_str())).collect();
                     if let Some(f) = funcs.first() {
-                        let _ = inspect_function_flow(&mutated, &elf, &funcs, &str_map, &sym_map, f.va);
+                        let _ =
+                            inspect_function_flow(&mutated, &elf, &funcs, &str_map, &sym_map, f.va);
                         let _ = find_xrefs_to(&mutated, &elf, &funcs, f.va);
                     }
                 }
