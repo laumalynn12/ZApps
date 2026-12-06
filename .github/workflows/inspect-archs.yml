@@ -1,0 +1,33 @@
+name: Inspect Capstone Archs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect-archs:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Fetch and print arch modules + group types
+        working-directory: r2sr
+        run: |
+          cargo fetch
+          CS=$(find ~/.cargo/registry/src -maxdepth 3 -type d -name "capstone-0.14.0" | head -n1)
+          CS_SYS=$(find ~/.cargo/registry/src -maxdepth 3 -type d -name "capstone-sys-0.18.0" | head -n1)
+
+          echo "=== cs_group_type ==="
+          grep -A 25 "pub mod cs_group_type" "$CS_SYS"/pre_generated/* | head -n 40
+          echo "=== capstone.rs tail ==="
+          grep -n "cs_group_type" "$CS_SYS"/pre_generated/* | head -n 20
+
+          for f in arm.rs arm64.rs x86.rs mips.rs ppc.rs riscv.rs sparc.rs sysz.rs m68k.rs bpf.rs; do
+            echo "=== $f ==="
+            cat "$CS/src/arch/$f"
+          done
