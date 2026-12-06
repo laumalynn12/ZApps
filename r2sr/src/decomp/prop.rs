@@ -749,36 +749,42 @@ fn fold_constants(expr: Expr) -> Expr {
                 }
             }
 
-            // Algebraic & movk mask simplifications:
-            // ((x & M1) | C) where x resolves or M1 clears zero, (x & ALL_ONES) -> x
-            match (op, &lhs, &rhs) {
-                (BinOp::And, _, Expr::Imm(m)) if *m == u64::MAX => return lhs,
-                (BinOp::Add, Expr::Binary(BinOp::Add, p, c1), Expr::Imm(c2)) => {
+            // Algebraic & movk mask simplifications
+            if op == BinOp::And && matches!(rhs, Expr::Imm(m) if m == u64::MAX) {
+                return lhs;
+            }
+            if op == BinOp::Add {
+                if let (Some((BinOp::Add, p, c1)), Expr::Imm(c2)) = (as_bin(&lhs), &rhs) {
                     if let Some(v1) = as_const_u64(c1) {
                         return Expr::Binary(
                             BinOp::Add,
-                            p.clone(),
+                            Box::new(p.clone()),
                             Box::new(Expr::Imm(v1.wrapping_add(*c2))),
                         );
                     }
                 }
-                (BinOp::Add, Expr::Var { id: i1, .. }, Expr::Var { id: i2, .. }) if i1 == i2 => {
-                    return Expr::Binary(BinOp::Mul, Box::new(lhs), Box::new(Expr::Imm(2)));
+                if let (Expr::Var { id: i1, .. }, Expr::Var { id: i2, .. }) = (&lhs, &rhs) {
+                    if i1 == i2 {
+                        return Expr::Binary(BinOp::Mul, Box::new(lhs), Box::new(Expr::Imm(2)));
+                    }
                 }
-                // Flatten (x + (x << k)) -> x * ((1<<k) + 1)
-                (BinOp::Add, x1, Expr::Binary(BinOp::Shl, x2, Expr::Imm(k)))
-                    if *k < 8 && expr_same_var(x1, x2) =>
-                {
-                    return Expr::Binary(
-                        BinOp::Mul,
-                        Box::new(lhs),
-                        Box::new(Expr::Imm(1 + (1u64 << *k))),
-                    );
+                if let Some((BinOp::Shl, x2, k_expr)) = as_bin(&rhs) {
+                    if let Expr::Imm(k) = *k_expr {
+                        if k < 8 && expr_same_var(&lhs, x2) {
+                            return Expr::Binary(
+                                BinOp::Mul,
+                                Box::new(lhs),
+                                Box::new(Expr::Imm(1 + (1u64 << k))),
+                            );
+                        }
+                    }
                 }
-                // Flatten (x + 0) / (x - 0) / (x * 1)
-                (BinOp::Add | BinOp::Sub, _, Expr::Imm(0)) => return lhs,
-                (BinOp::Mul, _, Expr::Imm(1)) => return lhs,
-                _ => {}
+            }
+            if matches!(op, BinOp::Add | BinOp::Sub) && matches!(rhs, Expr::Imm(0)) {
+                return lhs;
+            }
+            if op == BinOp::Mul && matches!(rhs, Expr::Imm(1)) {
+                return lhs;
             }
 
             Expr::Binary(op, Box::new(lhs), Box::new(rhs))
@@ -797,6 +803,14 @@ fn as_const_u64(e: &Expr) -> Option<u64> {
         Expr::Imm(v) => Some(*v),
         Expr::SImm(v) => Some(*v as u64),
         _ => None,
+    }
+}
+
+fn as_bin(e: &Expr) -> Option<(BinOp, &Expr, &Expr)> {
+    if let Expr::Binary(op, a, b) = e {
+        Some((*op, a.as_ref(), b.as_ref()))
+    } else {
+        None
     }
 }
 
@@ -856,45 +870,52 @@ fn match_magic_div_expr(
     defs: &HashMap<u32, (usize, Expr, ValType)>,
 ) -> Option<(Expr, u64, bool)> {
     let e = resolve_through_defs(expr, defs, 0);
-    match e {
+    let (op, a, b) = as_bin(e)?;
+    match op {
         // Signed pattern: (smull(x, M) >> s) + (smull(x, M) >> 63)
-        Expr::Binary(BinOp::Add, a, b) => {
+        BinOp::Add => {
             let ra = resolve_through_defs(a, defs, 0);
             let rb = resolve_through_defs(b, defs, 0);
             let try_pair = |sh_part: &Expr, sign_part: &Expr| -> Option<(Expr, u64, bool)> {
-                let Expr::Binary(BinOp::AShr | BinOp::Shr, mul_a, Expr::Imm(s)) = sh_part else {
+                let (BinOp::AShr | BinOp::Shr, mul_a, s_expr) = as_bin(sh_part)? else {
                     return None;
                 };
-                let Expr::Binary(BinOp::Shr | BinOp::AShr, mul_b, Expr::Imm(63)) = sign_part else {
+                let Expr::Imm(s) = *s_expr else {
                     return None;
                 };
-                if !expr_same_var(mul_a, mul_b) {
+                let (BinOp::Shr | BinOp::AShr, mul_b, p63_expr) = as_bin(sign_part)? else {
+                    return None;
+                };
+                if !matches!(*p63_expr, Expr::Imm(63)) || !expr_same_var(mul_a, mul_b) {
                     return None;
                 }
                 let mul_def = resolve_through_defs(mul_a, defs, 0);
-                if let Expr::Binary(BinOp::MulWideS, x_expr, rhs_m) = mul_def {
+                if let Some((BinOp::MulWideS, x_expr, rhs_m)) = as_bin(mul_def) {
                     let m_resolved = resolve_through_defs(rhs_m, defs, 0);
                     let m_val = as_const_u64(m_resolved)?;
-                    let n = verify_magic_divisor(m_val, *s, true)?;
-                    return Some((x_expr.as_ref().clone(), n, true));
+                    let n = verify_magic_divisor(m_val, s, true)?;
+                    return Some((x_expr.clone(), n, true));
                 }
                 None
             };
             try_pair(ra, rb).or_else(|| try_pair(rb, ra))
         }
         // Unsigned or direct shift pattern: umull(x, M) >> s  or  smull(x, M) >> s
-        Expr::Binary(BinOp::Shr | BinOp::AShr, mul_expr, Expr::Imm(s)) => {
-            let mul_def = resolve_through_defs(mul_expr, defs, 0);
-            match mul_def {
-                Expr::Binary(BinOp::MulWideU, x_expr, rhs_m) => {
+        BinOp::Shr | BinOp::AShr => {
+            let Expr::Imm(s) = *b else {
+                return None;
+            };
+            let mul_def = resolve_through_defs(a, defs, 0);
+            match as_bin(mul_def) {
+                Some((BinOp::MulWideU, x_expr, rhs_m)) => {
                     let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
-                    let n = verify_magic_divisor(m_val, *s, false)?;
-                    Some((x_expr.as_ref().clone(), n, false))
+                    let n = verify_magic_divisor(m_val, s, false)?;
+                    Some((x_expr.clone(), n, false))
                 }
-                Expr::Binary(BinOp::MulWideS, x_expr, rhs_m) => {
+                Some((BinOp::MulWideS, x_expr, rhs_m)) => {
                     let m_val = as_const_u64(resolve_through_defs(rhs_m, defs, 0))?;
-                    let n = verify_magic_divisor(m_val, *s, true)?;
-                    Some((x_expr.as_ref().clone(), n, true))
+                    let n = verify_magic_divisor(m_val, s, true)?;
+                    Some((x_expr.clone(), n, true))
                 }
                 _ => None,
             }
@@ -908,21 +929,35 @@ fn match_mul_const(
     defs: &HashMap<u32, (usize, Expr, ValType)>,
 ) -> Option<(Expr, u64)> {
     let e = resolve_through_defs(expr, defs, 0);
-    match e {
-        Expr::Binary(BinOp::Mul, q, Expr::Imm(n)) => Some((q.as_ref().clone(), *n)),
-        Expr::Binary(BinOp::Add, q1, q2) => {
-            if let Expr::Binary(BinOp::Shl, inner, Expr::Imm(k)) = q2.as_ref() {
-                if expr_same_var(q1, inner) && *k < 8 {
-                    return Some((q1.as_ref().clone(), 1 + (1u64 << *k)));
+    let (op, a, b) = as_bin(e)?;
+    match op {
+        BinOp::Mul => {
+            if let Expr::Imm(n) = *b {
+                Some((a.clone(), n))
+            } else {
+                None
+            }
+        }
+        BinOp::Add => {
+            if let Some((BinOp::Shl, inner, shift_e)) = as_bin(b) {
+                if let Expr::Imm(k) = *shift_e {
+                    if expr_same_var(a, inner) && k < 8 {
+                        return Some((a.clone(), 1 + (1u64 << k)));
+                    }
                 }
             }
-            if expr_same_var(q1, q2) {
-                return Some((q1.as_ref().clone(), 2));
+            if expr_same_var(a, b) {
+                return Some((a.clone(), 2));
             }
             None
         }
-        Expr::Binary(BinOp::Shl, q, Expr::Imm(k)) if *k < 8 => {
-            Some((q.as_ref().clone(), 1u64 << *k))
+        BinOp::Shl => {
+            if let Expr::Imm(k) = *b {
+                if k < 8 {
+                    return Some((a.clone(), 1u64 << k));
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -937,7 +972,7 @@ fn try_recover_div_mod(
         return Some(Expr::Binary(op, Box::new(x_expr), Box::new(Expr::Imm(n))));
     }
 
-    if let Expr::Binary(BinOp::Sub, lhs_x, rhs_mul) = expr {
+    if let Some((BinOp::Sub, lhs_x, rhs_mul)) = as_bin(expr) {
         if let Some((q_expr, mult_n)) = match_mul_const(rhs_mul, defs) {
             let q_resolved = resolve_through_defs(&q_expr, defs, 0);
             if let Some((div_x, div_n, signed)) = match_magic_div_expr(q_resolved, defs) {
@@ -945,24 +980,26 @@ fn try_recover_div_mod(
                     let mod_op = if signed { BinOp::SMod } else { BinOp::UMod };
                     return Some(Expr::Binary(
                         mod_op,
-                        Box::new(lhs_x.as_ref().clone()),
+                        Box::new(lhs_x.clone()),
                         Box::new(Expr::Imm(div_n)),
                     ));
                 }
-            } else if let Expr::Binary(op @ (BinOp::SDiv | BinOp::UDiv), div_x, Expr::Imm(div_n)) =
-                q_resolved
+            } else if let Some((op @ (BinOp::SDiv | BinOp::UDiv), div_x, div_n_expr)) =
+                as_bin(q_resolved)
             {
-                if *div_n == mult_n && expr_same_var(lhs_x, div_x) {
-                    let mod_op = if *op == BinOp::SDiv {
-                        BinOp::SMod
-                    } else {
-                        BinOp::UMod
-                    };
-                    return Some(Expr::Binary(
-                        mod_op,
-                        Box::new(lhs_x.as_ref().clone()),
-                        Box::new(Expr::Imm(*div_n)),
-                    ));
+                if let Expr::Imm(div_n) = *div_n_expr {
+                    if div_n == mult_n && expr_same_var(lhs_x, div_x) {
+                        let mod_op = if op == BinOp::SDiv {
+                            BinOp::SMod
+                        } else {
+                            BinOp::UMod
+                        };
+                        return Some(Expr::Binary(
+                            mod_op,
+                            Box::new(lhs_x.clone()),
+                            Box::new(Expr::Imm(div_n)),
+                        ));
+                    }
                 }
             }
         }
