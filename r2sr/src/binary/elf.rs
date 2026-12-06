@@ -314,9 +314,10 @@ pub struct ElfLazyExtras {
     dynsym_name_offs: Vec<u32>,
     dynsym_str_off: usize,
     dynsym_str_len: usize,
-    dyn_info: Option<DynamicInfo>,
+    dyn_info: OnceLock<Option<DynamicInfo>>,
     relocs: OnceLock<RelocTable>,
     unwinds: OnceLock<Vec<UnwindFunc>>,
+    init_funcs: OnceLock<Vec<u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +394,35 @@ impl ElfBinary {
         self.lazy
             .unwinds
             .get_or_init(|| self.collect_unwind_tables(data))
+            .as_slice()
+    }
+
+    #[inline]
+    pub fn dyn_info(&self, data: &[u8]) -> Option<&DynamicInfo> {
+        self.lazy
+            .dyn_info
+            .get_or_init(|| parse_dynamic_segment(data, &self.segments, self.is_64, self.is_le))
+            .as_ref()
+    }
+
+    #[inline]
+    pub fn init_functions<'a>(&'a self, data: &'a [u8]) -> &'a [u64] {
+        if !self.init_funcs.is_empty() {
+            return &self.init_funcs;
+        }
+        self.lazy
+            .init_funcs
+            .get_or_init(|| {
+                collect_init_functions(
+                    data,
+                    &self.segments,
+                    &self.sections,
+                    self.dyn_info(data),
+                    self.arch,
+                    self.is_64,
+                    self.is_le,
+                )
+            })
             .as_slice()
     }
 
@@ -693,9 +723,10 @@ impl ElfBinary {
             }
         }
 
-        let dyn_info = parse_dynamic_segment(data, &segments, is_64, is_le);
+        let mut eager_dyn_info: Option<DynamicInfo> = None;
         if dynsym_name_offs.is_empty() {
-            if let Some(ref di) = dyn_info {
+            eager_dyn_info = parse_dynamic_segment(data, &segments, is_64, is_le);
+            if let Some(ref di) = eager_dyn_info {
                 if di.symtab_va != 0 && di.strtab_va != 0 {
                     if let (Some(sym_off), Some(str_off)) = (
                         va_to_off_segments(&segments, &sections, data.len(), di.symtab_va),
@@ -751,7 +782,11 @@ impl ElfBinary {
             }
         }
 
-        let init_funcs = collect_init_functions(data, &segments, &sections, dyn_info.as_ref(), arch, is_64, is_le);
+        let init_funcs = if eager_unwind {
+            collect_init_functions(data, &segments, &sections, eager_dyn_info.as_ref(), arch, is_64, is_le)
+        } else {
+            Vec::new()
+        };
 
         if arch == Arch::Arm {
             if let Some(plt) = sections.iter().find(|s| s.name == ".plt") {
@@ -763,6 +798,10 @@ impl ElfBinary {
         arm_map.sort_by(|a, b| a.va.cmp(&b.va).then(b.priority.cmp(&a.priority)));
         arm_map.dedup_by_key(|e| e.va);
 
+        let dyn_cell = OnceLock::new();
+        if let Some(di) = eager_dyn_info {
+            let _ = dyn_cell.set(Some(di));
+        }
         let dynsym_str_len = dynsym_str_bytes.len();
         let mut bin = ElfBinary {
             is_64,
@@ -783,21 +822,21 @@ impl ElfBinary {
             owned_sym_names: Vec::new(),
             lazy: ElfLazyExtras {
                 dynsym_vals,
-                dynsym_name_offs: dynsym_name_offs.clone(),
+                dynsym_name_offs,
                 dynsym_str_off,
                 dynsym_str_len,
-                dyn_info,
+                dyn_info: dyn_cell,
                 relocs: OnceLock::new(),
                 unwinds: OnceLock::new(),
+                init_funcs: OnceLock::new(),
             },
         };
 
         if eager_unwind {
             let (plt_map, plt_syms, plt_owned, unwinds) = std::thread::scope(|scope| {
                 let b = &bin;
-                let doffs = &dynsym_name_offs;
                 let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
-                let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, doffs);
+                let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, &b.lazy.dynsym_name_offs);
                 (plt_res.0, plt_res.1, plt_res.2, unw_h.join().unwrap())
             });
             bin.plt_by_va = plt_map;
@@ -806,7 +845,7 @@ impl ElfBinary {
             bin.unwind_funcs = unwinds;
         } else {
             let (plt_map, plt_syms, plt_owned) =
-                bin.collect_plt_stubs(data, dynsym_str_bytes, &dynsym_name_offs);
+                bin.collect_plt_stubs(data, dynsym_str_bytes, &bin.lazy.dynsym_name_offs);
             bin.plt_by_va = plt_map;
             bin.owned_sym_names = plt_owned;
             bin.symbols.extend(plt_syms);
@@ -989,7 +1028,7 @@ impl ElfBinary {
         }
 
         if !had_reloc_sections {
-            if let Some(ref di) = self.lazy.dyn_info {
+            if let Some(di) = self.dyn_info(data) {
                 if di.rela_va != 0 && di.relasz > 0 {
                     if let Some(bytes) = self.slice_va(data, di.rela_va, di.relasz) {
                         self.scan_reloc_entries(
@@ -1520,7 +1559,7 @@ impl ElfBinary {
             );
         }
         if !scanned_relocs {
-            if let Some(ref di) = self.lazy.dyn_info {
+            if let Some(di) = self.dyn_info(data) {
                 if di.jmprel_va != 0 && di.pltrelsz > 0 {
                     if let Some(rel_bytes) = self.slice_va(data, di.jmprel_va, di.pltrelsz) {
                         self.map_plt_relocs(

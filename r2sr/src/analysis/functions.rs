@@ -202,7 +202,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
             is_named: false,
         });
     }
-    for &init_va in &elf.init_funcs {
+    for &init_va in elf.init_functions(data) {
         if init_va != 0 {
             entries.push(FunctionEntry {
                 va: init_va,

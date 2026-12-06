@@ -92,26 +92,22 @@ impl AnalysisSession {
             let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
             let f_handle = scope.spawn(|| discover_layer1_functions(&elf));
             let syms_ref = &elf.symbols;
+            const SYM_IDX_MASK: u32 = (1u32 << 30) - 1;
+
             let sy_handle = scope.spawn(move || {
                 let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(syms_ref.len());
                 for (i, sym) in syms_ref.iter().enumerate() {
-                    if sym.va != 0 {
-                        pairs.push((sym.va, i as u32));
+                    if sym.va != 0 && (i as u32) <= SYM_IDX_MASK {
+                        let inv_prio: u32 = match sym.kind {
+                            SymbolKind::Export => 0,
+                            SymbolKind::Local => 1,
+                            SymbolKind::PltStub => 2,
+                            SymbolKind::Import => 3,
+                        };
+                        pairs.push((sym.va, (inv_prio << 30) | (i as u32)));
                     }
                 }
-                pairs.sort_unstable_by(|a, b| {
-                    let prio = |idx: u32| -> u8 {
-                        match syms_ref.get(idx as usize).map(|s| s.kind) {
-                            Some(SymbolKind::Export) => 3,
-                            Some(SymbolKind::Local) => 2,
-                            Some(SymbolKind::PltStub) => 1,
-                            _ => 0,
-                        }
-                    };
-                    a.0.cmp(&b.0)
-                        .then(prio(b.1).cmp(&prio(a.1)))
-                        .then(a.1.cmp(&b.1))
-                });
+                pairs.sort_unstable();
                 pairs
             });
             (
@@ -909,24 +905,26 @@ impl AnalysisSession {
     #[inline]
     fn lookup_symbol_raw(&self, va: u64) -> Option<Cow<'_, str>> {
         let pos = self.symbol_va_index.partition_point(|p| p.0 < va);
-        let &(found_va, idx) = self.symbol_va_index.get(pos)?;
+        let &(found_va, packed) = self.symbol_va_index.get(pos)?;
         if found_va != va {
             return None;
         }
+        let idx = (packed & ((1u32 << 30) - 1)) as usize;
         self.elf
             .symbols
-            .get(idx as usize)
+            .get(idx)
             .map(|s| self.elf.sym_raw_name(&self.mmap, s))
     }
 
     pub fn lookup_symbol_aliases(&self, va: u64, scratch: &mut DemangleScratch) -> Vec<String> {
         let start = self.symbol_va_index.partition_point(|p| p.0 < va);
         let mut out = Vec::new();
-        for &(v, idx) in &self.symbol_va_index[start..] {
+        for &(v, packed) in &self.symbol_va_index[start..] {
             if v != va {
                 break;
             }
-            if let Some(sym) = self.elf.symbols.get(idx as usize) {
+            let idx = (packed & ((1u32 << 30) - 1)) as usize;
+            if let Some(sym) = self.elf.symbols.get(idx) {
                 let name = sym.display_name_with_scratch(&self.mmap, &self.elf, scratch).into_owned();
                 if !name.is_empty() && !out.contains(&name) {
                     out.push(name);
