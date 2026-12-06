@@ -630,7 +630,7 @@ fn make_caller_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::elf::{Arch, ElfBinary, SectionInfo};
+    use crate::binary::elf::{Arch, ElfBinary, SectionInfo, SymbolKind};
     use crate::analysis::functions::FunctionSource;
 
     #[test]
