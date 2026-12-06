@@ -949,7 +949,7 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
         val cfg = session.inspectCfg(targetVa)
             ?: return "No CFG available at ${ReTsvParser.formatHex(targetVa)}"
         return buildString {
-            appendLine("CFG ${cfg.funcName} [${cfg.startVaHex}..${cfg.endVaHex}) blocks=${cfg.blockCount} edges=${cfg.edgeCount} switches=${cfg.switchTables} truncated=${cfg.truncated}")
+            appendLine("CFG ${cfg.funcName} [${ReTsvParser.formatHex(cfg.startVa)}..${ReTsvParser.formatHex(cfg.endVa)}) blocks=${cfg.blockCount} edges=${cfg.edgeCount} switches=${cfg.switchTables} truncated=${cfg.truncated}")
             for (b in cfg.blocks) {
                 appendLine("  B${b.id} [${b.startVaHex}..${b.endVaHex}) insns=${b.insnCount} tail=${b.tailKind} (${b.summary})")
             }
@@ -965,7 +965,7 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
         val df = session.inspectDataflow(targetVa)
             ?: return "No dataflow available at ${ReTsvParser.formatHex(targetVa)}"
         return buildString {
-            appendLine("Dataflow ${df.funcName} [${df.startVaHex}..${df.endVaHex}) return=${df.returnVal.ifBlank { "<unknown>" }}")
+            appendLine("Dataflow ${df.funcName} [${ReTsvParser.formatHex(df.startVa)}..${ReTsvParser.formatHex(df.endVa)}) return=${df.returnVal.ifBlank { "<unknown>" }}")
             appendLine("Call Sites (${df.callSites.size}):")
             for (c in df.callSites) {
                 val ind = if (c.isIndirect) " [INDIRECT ${c.confidence}]" else ""
