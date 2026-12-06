@@ -22,6 +22,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
@@ -180,15 +181,15 @@ class ReStudioFragment : Fragment() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    private val pseudoSaveLauncher = registerForActivityResult(
+    private val pseudoSaveLauncher: ActivityResultLauncher<String> = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri -> pseudoController.onSaveUriChosen(uri) }
 
-    private val pseudoExportLauncher = registerForActivityResult(
+    private val pseudoExportLauncher: ActivityResultLauncher<String> = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri -> pseudoController.onExportUriChosen(uri) }
 
-    private val pseudoController by lazy {
+    private val pseudoController: PseudoTabController by lazy {
         PseudoTabController(
             fragment = this,
             worker = worker,
