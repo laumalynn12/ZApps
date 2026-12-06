@@ -398,9 +398,13 @@ class ReStudioFragment : Fragment() {
             session?.close()
             session = null
             var ioMs = initialIoMs
-            val openStartNs = System.nanoTime()
+            var parseStartNs = System.nanoTime()
             var opened: Result<ReSession> = try {
-                ReSession.open(displayName, cachedPath)
+                if (pfd != null) {
+                    ReSession.openFd(displayName, cachedPath, pfd.fd)
+                } else {
+                    ReSession.open(displayName, cachedPath)
+                }
             } finally {
                 runCatching { pfd?.close() }
             }
@@ -409,10 +413,11 @@ class ReStudioFragment : Fragment() {
                 val copied = runCatching { ReLibraryLoader.copyUriToCache(appCtx, fallbackUri) }.getOrNull()
                 ioMs += ((System.nanoTime() - copyStart) / 1_000_000L).coerceAtLeast(0L)
                 if (copied != null) {
+                    parseStartNs = System.nanoTime()
                     opened = ReSession.open(displayName, copied.absolutePath)
                 }
             }
-            val parseMs = ((System.nanoTime() - openStartNs) / 1_000_000L).coerceAtLeast(0L)
+            val parseMs = ((System.nanoTime() - parseStartNs) / 1_000_000L).coerceAtLeast(0L)
             val newSession = opened.getOrNull()
             val newSummary = newSession?.getSummary()
             val totalMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(ioMs + parseMs)

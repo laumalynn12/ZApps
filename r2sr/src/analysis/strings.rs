@@ -121,13 +121,14 @@ pub fn scan_strings(data: &[u8], elf: &ElfBinary) -> Vec<StringEntry> {
 fn is_string_section(name: &str, sh_type: u32, flags: u64) -> bool {
     let is_alloc = (flags & 0x2) != 0;
     let is_exec = (flags & 0x4) != 0;
-    if is_exec || (!is_alloc && !matches!(name, ".strtab" | ".dynstr")) {
+    if is_exec || !is_alloc {
         return false;
     }
-    // Exclude NOBITS (8), SYMTAB/DYNSYM (2/11), REL/RELA/RELR (9/4/19), HASH/DYNAMIC/NOTE (5/6/7/0x6..).
+    // Exclude STRTAB (3: .dynstr/.strtab), NOBITS (8), SYMTAB/DYNSYM (2/11),
+    // REL/RELA/RELR (9/4/19), HASH/DYNAMIC/NOTE (5/6/7/0x6..).
     if matches!(
         sh_type,
-        2 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 19 | 0x6000_0001 | 0x6000_0002 | 0x6FFF_FFF6 | 0x6FFF_FFEF
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 19 | 0x6000_0001 | 0x6000_0002 | 0x6FFF_FFF6 | 0x6FFF_FFEF
     ) {
         return false;
     }
@@ -254,6 +255,7 @@ mod tests {
             arm_map: vec![],
             file_len: blob.len(),
             relocs_by_target: Default::default(),
+            owned_sym_names: vec![],
         };
 
         let items = scan_strings(&blob, &elf);
@@ -294,6 +296,7 @@ mod tests {
             arm_map: vec![],
             file_len: blob.len(),
             relocs_by_target: Default::default(),
+            owned_sym_names: vec![],
         };
 
         let items = scan_strings(&blob, &elf);

@@ -130,6 +130,31 @@ pub fn jni_open(mut env: JNIEnv, _cls: JClass, path: JString) -> jlong {
     })
 }
 
+pub fn jni_open_fd(_env: JNIEnv, _cls: JClass, fd: jint) -> jlong {
+    let res = catch_unwind(AssertUnwindSafe(|| -> jlong {
+        #[cfg(unix)]
+        {
+            match AnalysisSession::open_fd(fd) {
+                Ok(session) => insert_session(session),
+                Err(e) => {
+                    set_error(e);
+                    0
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            set_error("open_fd is only supported on Unix/Android.");
+            0
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        set_error("Native panic while opening library fd.");
+        0
+    })
+}
+
 pub fn jni_last_error(mut env: JNIEnv, _cls: JClass) -> jstring {
     let msg = LAST_ERROR.with(|cell| cell.borrow().clone());
     to_jstring(&mut env, &msg)

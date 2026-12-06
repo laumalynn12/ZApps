@@ -17,6 +17,9 @@ object ReEngineNative {
     external fun nativeOpen(path: String): Long
 
     @JvmStatic
+    external fun nativeOpenFd(fd: Int): Long
+
+    @JvmStatic
     external fun nativeLastError(): String
 
     @JvmStatic
@@ -129,6 +132,15 @@ class ReSession private constructor(
                 return Result.failure(IllegalStateException(err))
             }
             return Result.success(ReSession(displayName, filePath, h))
+        }
+
+        fun openFd(displayName: String, labelPath: String, fd: Int): Result<ReSession> {
+            val h = ReEngineNative.nativeOpenFd(fd)
+            if (h == 0L) {
+                val err = ReEngineNative.nativeLastError().ifBlank { "Unable to mmap ELF fd." }
+                return Result.failure(IllegalStateException(err))
+            }
+            return Result.success(ReSession(displayName, labelPath, h))
         }
     }
 }

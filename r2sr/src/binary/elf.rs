@@ -138,24 +138,42 @@ impl SymbolKind {
     }
 }
 
-#[derive(Debug, Clone)]
+pub const OWNED_SYM_FLAG: u64 = 1u64 << 63;
+
+#[derive(Debug, Clone, Copy)]
 pub struct SymbolInfo {
-    pub raw_name: String,
     pub va: u64,
     pub size: u64,
+    pub name_off: u64,
+    pub name_len: u32,
     pub sym_type: u8,
     pub bind: u8,
     pub kind: SymbolKind,
 }
 
 impl SymbolInfo {
-    pub fn display_name(&self) -> Cow<'_, str> {
-        let mut scratch = DemangleScratch::default();
-        Cow::Owned(demangle_raw_with_scratch(&self.raw_name, &mut scratch).into_owned())
+    #[inline]
+    pub fn raw_bytes<'a>(&self, data: &'a [u8], elf: &'a ElfBinary) -> &'a [u8] {
+        elf.sym_raw_bytes(data, self)
     }
 
-    pub fn display_name_with_scratch(&self, scratch: &mut DemangleScratch) -> Cow<'_, str> {
-        demangle_raw_with_scratch(&self.raw_name, scratch)
+    #[inline]
+    pub fn raw_name<'a>(&self, data: &'a [u8], elf: &'a ElfBinary) -> Cow<'a, str> {
+        elf.sym_raw_name(data, self)
+    }
+
+    pub fn display_name<'a>(&self, data: &'a [u8], elf: &'a ElfBinary) -> Cow<'a, str> {
+        let mut scratch = DemangleScratch::default();
+        Cow::Owned(elf.sym_display_name(data, self, &mut scratch).into_owned())
+    }
+
+    pub fn display_name_with_scratch<'a>(
+        &self,
+        data: &'a [u8],
+        elf: &'a ElfBinary,
+        scratch: &mut DemangleScratch,
+    ) -> Cow<'a, str> {
+        elf.sym_display_name(data, self, scratch)
     }
 }
 
@@ -240,7 +258,62 @@ pub struct ElfBinary {
     pub arm_map: Vec<ArmMapEntry>,
     pub file_len: usize,
     pub relocs_by_target: RelocTable,
+    pub owned_sym_names: Vec<String>,
 }
+
+impl ElfBinary {
+    #[inline]
+    pub fn sym_raw_bytes<'a>(&'a self, data: &'a [u8], sym: &SymbolInfo) -> &'a [u8] {
+        if (sym.name_off & OWNED_SYM_FLAG) != 0 {
+            let idx = (sym.name_off & !OWNED_SYM_FLAG) as usize;
+            return self.owned_sym_names.get(idx).map(|s| s.as_bytes()).unwrap_or(&[]);
+        }
+        let start = sym.name_off as usize;
+        let end = start.saturating_add(sym.name_len as usize);
+        data.get(start..end).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn sym_raw_name<'a>(&'a self, data: &'a [u8], sym: &SymbolInfo) -> Cow<'a, str> {
+        String::from_utf8_lossy(self.sym_raw_bytes(data, sym))
+    }
+
+    pub fn sym_display_name<'a>(
+        &'a self,
+        data: &'a [u8],
+        sym: &SymbolInfo,
+        scratch: &mut DemangleScratch,
+    ) -> Cow<'a, str> {
+        let raw = self.sym_raw_name(data, sym);
+        match raw {
+            Cow::Borrowed(s) => demangle_raw_with_scratch(s, scratch),
+            Cow::Owned(s) => Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned()),
+        }
+    }
+
+    pub fn make_owned_symbol(
+        &mut self,
+        name: impl Into<String>,
+        va: u64,
+        size: u64,
+        sym_type: u8,
+        bind: u8,
+        kind: SymbolKind,
+    ) -> SymbolInfo {
+        let idx = self.owned_sym_names.len() as u64;
+        let s = name.into();
+        let len = s.len() as u32;
+        self.owned_sym_names.push(s);
+        SymbolInfo {
+            va,
+            size,
+            name_off: OWNED_SYM_FLAG | idx,
+            name_len: len,
+            sym_type,
+            bind,
+            kind,
+        }
+    }
 
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -420,6 +493,7 @@ impl ElfBinary {
                 None => continue,
             };
             let str_bytes = slice_range(data, str_sec.offset, str_sec.size).unwrap_or(&[]);
+            let str_base_off = str_sec.offset;
             let sym_bytes = slice_range(data, sec.offset, sec.size).unwrap_or(&[]);
             let default_ent = if is_64 { 24 } else { 16 };
             let entsize = if sec.entsize > 0 { sec.entsize as usize } else { default_ent };
@@ -437,7 +511,7 @@ impl ElfBinary {
             symbols.reserve(count);
 
             let n_threads = if count >= 4096 {
-                std::thread::available_parallelism().map(|n| n.get().clamp(1, 6)).unwrap_or(1)
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1)
             } else {
                 1
             };
@@ -446,6 +520,7 @@ impl ElfBinary {
                 let chunk = parse_symbol_chunk(
                     sym_bytes,
                     str_bytes,
+                    str_base_off,
                     0,
                     count,
                     entsize,
@@ -474,6 +549,7 @@ impl ElfBinary {
                             parse_symbol_chunk(
                                 sym_bytes,
                                 str_bytes,
+                                str_base_off,
                                 start_idx,
                                 end_idx,
                                 entsize,
@@ -522,18 +598,20 @@ impl ElfBinary {
             arm_map,
             file_len: data.len(),
             relocs_by_target: RelocTable::default(),
+            owned_sym_names: Vec::new(),
         };
 
-        let (plt_map, plt_syms, relocs, unwinds) = std::thread::scope(|scope| {
+        let (plt_map, plt_syms, plt_owned, relocs, unwinds) = std::thread::scope(|scope| {
             let b = &bin;
             let dv = &dynsym_vals;
             let doffs = &dynsym_name_offs;
             let rel_h = scope.spawn(move || b.collect_data_relocations(data, dv));
             let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
             let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, doffs);
-            (plt_res.0, plt_res.1, rel_h.join().unwrap(), unw_h.join().unwrap())
+            (plt_res.0, plt_res.1, plt_res.2, rel_h.join().unwrap(), unw_h.join().unwrap())
         });
         bin.plt_by_va = plt_map;
+        bin.owned_sym_names = plt_owned;
         bin.symbols.extend(plt_syms);
         bin.relocs_by_target = relocs;
         bin.unwind_funcs = unwinds;
@@ -962,18 +1040,19 @@ impl ElfBinary {
         data: &[u8],
         dynsym_str_bytes: &[u8],
         dynsym_name_offs: &[u32],
-    ) -> (HashMap<u64, String>, Vec<SymbolInfo>) {
+    ) -> (HashMap<u64, String>, Vec<SymbolInfo>, Vec<String>) {
         let mut plt_by_va = HashMap::new();
         let mut plt_syms = Vec::new();
+        let mut plt_owned = Vec::new();
         if dynsym_name_offs.is_empty() {
-            return (plt_by_va, plt_syms);
+            return (plt_by_va, plt_syms, plt_owned);
         }
 
         let Some(plt) = self.section_by_name(".plt") else {
-            return (plt_by_va, plt_syms);
+            return (plt_by_va, plt_syms, plt_owned);
         };
         let Some(plt_bytes) = slice_range(data, plt.offset, plt.size) else {
-            return (plt_by_va, plt_syms);
+            return (plt_by_va, plt_syms, plt_owned);
         };
 
         // Scan `.plt` first (usually a few KB) to find exact GOT VAs before scanning relocation tables.
@@ -1016,7 +1095,7 @@ impl ElfBinary {
         }
 
         if got_to_stub.is_empty() {
-            return (plt_by_va, plt_syms);
+            return (plt_by_va, plt_syms, plt_owned);
         }
 
         for sec in &self.sections {
@@ -1060,11 +1139,15 @@ impl ElfBinary {
                         let sym_name = read_cstr_cow(dynsym_str_bytes, str_off as usize);
                         if !sym_name.is_empty() {
                             let label = format!("{sym_name}@plt");
+                            let owned_idx = plt_owned.len() as u64;
+                            let name_len = label.len() as u32;
                             plt_by_va.insert(stub_va, label.clone());
+                            plt_owned.push(label);
                             plt_syms.push(SymbolInfo {
-                                raw_name: label,
                                 va: stub_va,
                                 size: stub_size,
+                                name_off: OWNED_SYM_FLAG | owned_idx,
+                                name_len,
                                 sym_type: 2,
                                 bind: 1,
                                 kind: SymbolKind::PltStub,
@@ -1074,7 +1157,7 @@ impl ElfBinary {
                 }
             }
         }
-        (plt_by_va, plt_syms)
+        (plt_by_va, plt_syms, plt_owned)
     }
 
     fn collect_unwind_tables(&self, data: &[u8]) -> Vec<UnwindFunc> {
@@ -1192,6 +1275,7 @@ fn read_cstr_cow(bytes: &[u8], off: usize) -> Cow<'_, str> {
 fn parse_symbol_chunk(
     sym_bytes: &[u8],
     str_bytes: &[u8],
+    str_base_off: u64,
     start_idx: usize,
     end_idx: usize,
     entsize: usize,
@@ -1226,16 +1310,23 @@ fn parse_symbol_chunk(
             )
         };
 
-        let raw_cow = read_cstr_cow(str_bytes, st_name as usize);
+        let slice_off = st_name as usize;
+        let name_len = if slice_off < str_bytes.len() {
+            let sub = &str_bytes[slice_off..];
+            sub.iter().position(|&b| b == 0).unwrap_or(sub.len())
+        } else {
+            0
+        };
         if is_dynsym {
             dyn_offs.push(st_name);
             let rel_val = if arch == Arch::Arm && (info & 0x0F) == 2 { value & !1 } else { value };
             dyn_vals.push(if shndx != 0 { rel_val } else { 0 });
         }
-        if raw_cow.is_empty() {
+        if name_len == 0 {
             continue;
         }
-        if let Some(mode) = mapping_symbol_mode(arch, &raw_cow) {
+        let raw_b = &str_bytes[slice_off..slice_off + name_len];
+        if let Some(mode) = mapping_symbol_mode_bytes(arch, raw_b) {
             if shndx != 0 && value != 0 {
                 arm_map.push(ArmMapEntry { va: value & !1, mode, priority: 3 });
             }
@@ -1264,9 +1355,10 @@ fn parse_symbol_chunk(
         };
 
         syms.push(SymbolInfo {
-            raw_name: raw_cow.into_owned(),
             va: norm_va,
             size,
+            name_off: str_base_off.saturating_add(slice_off as u64),
+            name_len: name_len as u32,
             sym_type,
             bind,
             kind,
@@ -1276,13 +1368,20 @@ fn parse_symbol_chunk(
     (syms, arm_map, dyn_offs, dyn_vals)
 }
 
-fn mapping_symbol_mode(arch: Arch, name: &str) -> Option<ArmMode> {
-    let base = name.split('.').next().unwrap_or(name);
-    match (arch, base) {
-        (Arch::Arm, "$a") => Some(ArmMode::Arm),
-        (Arch::Arm, "$t") => Some(ArmMode::Thumb),
-        (Arch::Arm | Arch::AArch64, "$d") => Some(ArmMode::Data),
-        (Arch::AArch64, "$x") => Some(ArmMode::Arm),
+#[inline]
+fn mapping_symbol_mode_bytes(arch: Arch, name: &[u8]) -> Option<ArmMode> {
+    if name.first().copied() != Some(b'$') {
+        return None;
+    }
+    let second = name.get(1).copied()?;
+    if matches!(name.get(2), Some(&b) if b != b'.') {
+        return None;
+    }
+    match (arch, second) {
+        (Arch::Arm, b'a') => Some(ArmMode::Arm),
+        (Arch::Arm, b't') => Some(ArmMode::Thumb),
+        (Arch::Arm | Arch::AArch64, b'd') => Some(ArmMode::Data),
+        (Arch::AArch64, b'x') => Some(ArmMode::Arm),
         _ => None,
     }
 }
@@ -1718,14 +1817,15 @@ mod tests {
                 if let Ok(elf) = ElfBinary::parse(&mutated) {
                     let strings = scan_strings(&mutated, &elf);
                     let funcs = discover_functions(&mutated, &elf);
-                    let syms: HashMap<u64, &str> = elf
+                    let syms: HashMap<u64, String> = elf
                         .symbols
                         .iter()
-                        .map(|s| (s.va, s.raw_name.as_str()))
+                        .map(|s| (s.va, s.raw_name(&mutated, &elf).into_owned()))
                         .collect();
+                    let syms_ref: HashMap<u64, &str> = syms.iter().map(|(&k, v)| (k, v.as_str())).collect();
                     let str_map: HashMap<u64, _> = strings.iter().map(|s| (s.va, s)).collect();
                     if let Some(f) = funcs.first() {
-                        let _ = inspect_function_flow(&mutated, &elf, &funcs, &str_map, &syms, f.va);
+                        let _ = inspect_function_flow(&mutated, &elf, &funcs, &str_map, &syms_ref, f.va);
                         let _ = find_xrefs_to(&mutated, &elf, &funcs, f.va);
                     }
                     let _ = decode_instruction_ex(elf.arch, 0x1000, &mutated[..mutated.len().min(16)], elf.is_le, false);

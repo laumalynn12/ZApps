@@ -93,6 +93,7 @@ jobs:
             Java_com_zapp_app_il2cpp_NativeTools_nativeRun \
             Java_com_zapp_app_il2cpp_NativeTools_nativeCancel \
             Java_com_zapp_app_re_ReEngineNative_nativeOpen \
+            Java_com_zapp_app_re_ReEngineNative_nativeOpenFd \
             Java_com_zapp_app_re_ReEngineNative_nativeLastError \
             Java_com_zapp_app_re_ReEngineNative_nativeClose \
             Java_com_zapp_app_re_ReEngineNative_nativeGetSummary \

@@ -129,12 +129,13 @@ fn main() {
         for s in &session.strings {
             str_map.insert(s.va, s);
         }
-        let mut sym_map: HashMap<u64, &str> = HashMap::with_capacity(session.elf.symbols.len());
+        let mut sym_own: HashMap<u64, String> = HashMap::with_capacity(session.elf.symbols.len());
         for s in &session.elf.symbols {
             if s.va != 0 {
-                sym_map.insert(s.va, s.raw_name.as_str());
+                sym_own.insert(s.va, s.raw_name(&session.mmap, &session.elf).into_owned());
             }
         }
+        let sym_map: HashMap<u64, &str> = sym_own.iter().map(|(&k, v)| (k, v.as_str())).collect();
 
         let n = session.functions.len();
         let indices = [0, n / 4, n / 2, (n * 3) / 4, n.saturating_sub(1)];

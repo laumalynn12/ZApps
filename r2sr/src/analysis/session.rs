@@ -28,9 +28,29 @@ pub struct AnalysisSession {
 impl AnalysisSession {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open library: {e}"))?;
+        Self::open_file(file)
+    }
+
+    #[cfg(unix)]
+    pub fn open_fd(raw_fd: i32) -> Result<Self, String> {
+        use std::os::fd::BorrowedFd;
+        if raw_fd < 0 {
+            return Err("Invalid file descriptor.".to_string());
+        }
+        let dup_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) }
+            .try_clone_to_owned()
+            .map_err(|e| format!("Failed to duplicate fd {raw_fd}: {e}"))?;
+        Self::open_file(File::from(dup_fd))
+    }
+
+    fn open_file(file: File) -> Result<Self, String> {
         let meta = file.metadata().map_err(|e| format!("Failed to stat library: {e}"))?;
         let file_size = meta.len();
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(memmap2::Advice::WillNeed);
+        }
 
         let elf = ElfBinary::parse(&mmap)?;
         let (strings, functions, symbol_va_index) = std::thread::scope(|scope| {
@@ -181,11 +201,12 @@ impl AnalysisSession {
                 _ => {}
             }
             if !needle_bytes.is_empty() {
-                let name_hit = if let Some(raw) = func.raw_name(&self.elf) {
+                let name_hit = if let Some(raw_bytes) = func.raw_bytes(&self.mmap, &self.elf) {
                     if !needs_demangle {
-                        contains_ascii_icase(raw.as_bytes(), needle_bytes)
-                    } else if prefilter.is_empty() || contains_ascii_icase(raw.as_bytes(), prefilter) {
-                        let dem = demangle_raw_with_scratch(raw, &mut scratch);
+                        contains_ascii_icase(raw_bytes, needle_bytes)
+                    } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
+                        let raw_str = String::from_utf8_lossy(raw_bytes);
+                        let dem = demangle_raw_with_scratch(&raw_str, &mut scratch);
                         contains_ascii_icase(dem.as_bytes(), needle_bytes)
                     } else {
                         false
@@ -207,7 +228,7 @@ impl AnalysisSession {
         let _ = writeln!(&mut out, "{total}");
         for f in matched {
             let file_off = self.elf.va_to_offset(f.va).unwrap_or(0);
-            let name = f.display_name(&self.elf, &mut scratch);
+            let name = f.display_name(&self.mmap, &self.elf, &mut scratch);
             let _ = writeln!(
                 &mut out,
                 "{}\t{} • {} bytes\t0x{:X}\t0x{:X}",
@@ -243,11 +264,11 @@ impl AnalysisSession {
                 _ => {}
             }
             if !needle_bytes.is_empty() {
-                let raw = sym.raw_name.as_str();
+                let raw_bytes = sym.raw_bytes(&self.mmap, &self.elf);
                 let name_hit = if !needs_demangle {
-                    contains_ascii_icase(raw.as_bytes(), needle_bytes)
-                } else if prefilter.is_empty() || contains_ascii_icase(raw.as_bytes(), prefilter) {
-                    let dem = sym.display_name_with_scratch(&mut scratch);
+                    contains_ascii_icase(raw_bytes, needle_bytes)
+                } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
+                    let dem = sym.display_name_with_scratch(&self.mmap, &self.elf, &mut scratch);
                     contains_ascii_icase(dem.as_bytes(), needle_bytes)
                 } else {
                     false
@@ -266,7 +287,7 @@ impl AnalysisSession {
         let _ = writeln!(&mut out, "{total}");
         for s in matched {
             let file_off = if s.va > 0 { self.elf.va_to_offset(s.va).unwrap_or(0) } else { 0 };
-            let name = s.display_name_with_scratch(&mut scratch);
+            let name = s.display_name_with_scratch(&self.mmap, &self.elf, &mut scratch);
             let _ = writeln!(
                 &mut out,
                 "{}\t{}\t0x{:X}\t0x{:X}",
@@ -412,7 +433,7 @@ impl AnalysisSession {
                     .or_else(|| {
                         find_containing_function(&self.functions, norm_bt)
                             .filter(|f| f.va == norm_bt)
-                            .map(|f| f.display_name(&self.elf, &mut scratch))
+                            .map(|f| f.display_name(&self.mmap, &self.elf, &mut scratch))
                     })
                 {
                     comment = lbl;
@@ -458,7 +479,10 @@ impl AnalysisSession {
                 if let Some(fn_start) = find_containing_function(&self.functions, cur_va)
                     .filter(|f| f.va == cur_va)
                 {
-                    comment = format!("; fn {}", fn_start.display_name(&self.elf, &mut scratch));
+                    comment = format!(
+                        "; fn {}",
+                        fn_start.display_name(&self.mmap, &self.elf, &mut scratch)
+                    );
                 }
             }
 
@@ -495,10 +519,13 @@ impl AnalysisSession {
     }
 
     #[inline]
-    fn lookup_symbol_raw(&self, va: u64) -> Option<&str> {
+    fn lookup_symbol_raw(&self, va: u64) -> Option<Cow<'_, str>> {
         let pos = self.symbol_va_index.binary_search_by_key(&va, |p| p.0).ok()?;
         let (_, idx) = self.symbol_va_index[pos];
-        self.elf.symbols.get(idx as usize).map(|s| s.raw_name.as_str())
+        self.elf
+            .symbols
+            .get(idx as usize)
+            .map(|s| self.elf.sym_raw_name(&self.mmap, s))
     }
 
     #[inline]
@@ -508,17 +535,20 @@ impl AnalysisSession {
         scratch: &mut DemangleScratch,
     ) -> Option<Cow<'a, str>> {
         let raw = self.lookup_symbol_raw(va)?;
-        Some(demangle_raw_with_scratch(raw, scratch))
+        match raw {
+            Cow::Borrowed(s) => Some(demangle_raw_with_scratch(s, scratch)),
+            Cow::Owned(s) => Some(Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned())),
+        }
     }
 
     #[inline]
     fn lookup_symbol_cow(&self, va: u64) -> Option<Cow<'_, str>> {
         let raw = self.lookup_symbol_raw(va)?;
         if !raw.starts_with("_Z") {
-            return Some(Cow::Borrowed(raw));
+            return Some(raw);
         }
         let mut scratch = DemangleScratch::default();
-        Some(Cow::Owned(demangle_raw_with_scratch(raw, &mut scratch).into_owned()))
+        Some(Cow::Owned(demangle_raw_with_scratch(&raw, &mut scratch).into_owned()))
     }
 }
 

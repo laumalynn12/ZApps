@@ -5,7 +5,7 @@ use crate::binary::demangle::DemangleScratch;
 use crate::binary::elf::{demangle_raw_with_scratch, read_u16, read_u32, Arch, ElfBinary, SymbolKind};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const SYNTHETIC_SYM: u32 = u32::MAX;
 
@@ -50,25 +50,54 @@ pub struct FunctionEntry {
 }
 
 impl FunctionEntry {
-    pub fn raw_name<'a>(&self, elf: &'a ElfBinary) -> Option<&'a str> {
+    #[inline]
+    pub fn raw_bytes<'a>(&self, data: &'a [u8], elf: &'a ElfBinary) -> Option<&'a [u8]> {
         if self.sym_idx == SYNTHETIC_SYM {
             None
         } else {
-            elf.symbols.get(self.sym_idx as usize).map(|s| s.raw_name.as_str())
+            elf.symbols
+                .get(self.sym_idx as usize)
+                .map(|s| elf.sym_raw_bytes(data, s))
         }
     }
 
-    pub fn display_name(&self, elf: &ElfBinary, scratch: &mut DemangleScratch) -> String {
-        if let Some(raw) = self.raw_name(elf) {
-            demangle_raw_with_scratch(raw, scratch).into_owned()
+    pub fn raw_name<'a>(&self, data: &'a [u8], elf: &'a ElfBinary) -> Option<Cow<'a, str>> {
+        if self.sym_idx == SYNTHETIC_SYM {
+            None
+        } else {
+            elf.symbols
+                .get(self.sym_idx as usize)
+                .map(|s| elf.sym_raw_name(data, s))
+        }
+    }
+
+    pub fn display_name(
+        &self,
+        data: &[u8],
+        elf: &ElfBinary,
+        scratch: &mut DemangleScratch,
+    ) -> String {
+        if let Some(raw) = self.raw_name(data, elf) {
+            match raw {
+                Cow::Borrowed(s) => demangle_raw_with_scratch(s, scratch).into_owned(),
+                Cow::Owned(s) => demangle_raw_with_scratch(&s, scratch).into_owned(),
+            }
         } else {
             format!("sub_{:X}", self.va)
         }
     }
 
-    pub fn name_cow<'a>(&self, elf: &'a ElfBinary, scratch: &mut DemangleScratch) -> Cow<'a, str> {
-        if let Some(raw) = self.raw_name(elf) {
-            demangle_raw_with_scratch(raw, scratch)
+    pub fn name_cow<'a>(
+        &'a self,
+        data: &'a [u8],
+        elf: &'a ElfBinary,
+        scratch: &mut DemangleScratch,
+    ) -> Cow<'a, str> {
+        if let Some(raw) = self.raw_name(data, elf) {
+            match raw {
+                Cow::Borrowed(s) => demangle_raw_with_scratch(s, scratch),
+                Cow::Owned(s) => Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned()),
+            }
         } else {
             Cow::Owned(format!("sub_{:X}", self.va))
         }
@@ -154,7 +183,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
             let mut pro_vas: Vec<u64> = Vec::new();
             let is_le = elf.is_le;
             let n_threads = if end_off.saturating_sub(start_off) >= 512 * 1024 {
-                std::thread::available_parallelism().map(|n| n.get().clamp(1, 6)).unwrap_or(1)
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1)
             } else {
                 1
             };
@@ -177,31 +206,35 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
                         &mut pro_vas,
                     );
                 } else {
-                    let per_words = reg_words.div_ceil(n_threads);
+                    const BATCH_WORDS: usize = 16_384; // 64 KiB work-stealing units for big.LITTLE balance
+                    let next_word = AtomicUsize::new(0);
                     let chunk_pros: Vec<Vec<u64>> = std::thread::scope(|scope| {
                         let cb = &call_bits;
                         let cov = &covered;
+                        let cursor = &next_word;
                         let mut handles = Vec::with_capacity(n_threads);
-                        for tid in 0..n_threads {
-                            let ws = tid * per_words;
-                            if ws >= reg_words {
-                                break;
-                            }
-                            let we = ((tid + 1) * per_words).min(reg_words);
-                            let sub_slice = &slice[ws * 4..we * 4];
-                            let sub_va = reg_va.wrapping_add((ws * 4) as u64);
+                        for _ in 0..n_threads {
                             handles.push(scope.spawn(move || {
                                 let mut local_pro = Vec::new();
-                                scan_a64_l3_chunk(
-                                    sub_slice,
-                                    sub_va,
-                                    text_va,
-                                    text_end_va,
-                                    is_le,
-                                    cov,
-                                    cb,
-                                    &mut local_pro,
-                                );
+                                loop {
+                                    let ws = cursor.fetch_add(BATCH_WORDS, Ordering::Relaxed);
+                                    if ws >= reg_words {
+                                        break;
+                                    }
+                                    let we = (ws + BATCH_WORDS).min(reg_words);
+                                    let sub_slice = &slice[ws * 4..we * 4];
+                                    let sub_va = reg_va.wrapping_add((ws * 4) as u64);
+                                    scan_a64_l3_chunk(
+                                        sub_slice,
+                                        sub_va,
+                                        text_va,
+                                        text_end_va,
+                                        is_le,
+                                        cov,
+                                        cb,
+                                        &mut local_pro,
+                                    );
+                                }
                                 local_pro
                             }));
                         }
@@ -603,6 +636,7 @@ mod tests {
             arm_map: vec![],
             file_len: bytes.len(),
             relocs_by_target: RelocTable::default(),
+            owned_sym_names: vec![],
         };
 
         let funcs = discover_functions(&bytes, &elf);
@@ -622,7 +656,7 @@ mod tests {
         for w in words {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        let elf = ElfBinary {
+        let mut elf = ElfBinary {
             is_64: true,
             is_le: true,
             arch: Arch::AArch64,
@@ -640,22 +674,18 @@ mod tests {
                 entsize: 0,
                 link: 0,
             }],
-            symbols: vec![crate::binary::elf::SymbolInfo {
-                raw_name: "real_fn".to_string(),
-                va: 0x1000,
-                size: 0x14,
-                sym_type: 2,
-                bind: 1,
-                kind: SymbolKind::Export,
-            }],
+            symbols: vec![],
             plt_by_va: HashMap::new(),
             unwind_funcs: vec![],
             arm_map: vec![],
             file_len: bytes.len(),
             relocs_by_target: RelocTable::default(),
+            owned_sym_names: vec![],
         };
+        let sym = elf.make_owned_symbol("real_fn", 0x1000, 0x14, 2, 1, SymbolKind::Export);
+        elf.symbols.push(sym);
         let funcs = discover_functions(&bytes, &elf);
         assert_eq!(funcs.len(), 1);
-        assert_eq!(funcs[0].raw_name(&elf), Some("real_fn"));
+        assert_eq!(funcs[0].raw_name(&bytes, &elf).as_deref(), Some("real_fn"));
     }
 }

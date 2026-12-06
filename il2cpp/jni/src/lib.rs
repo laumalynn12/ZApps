@@ -211,6 +211,15 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOpen(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOpenFd(
+    env: JNIEnv,
+    cls: JClass,
+    fd: jint,
+) -> jlong {
+    r2sr::jni::jni_open_fd(env, cls, fd)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeLastError(
     env: JNIEnv,
     cls: JClass,
