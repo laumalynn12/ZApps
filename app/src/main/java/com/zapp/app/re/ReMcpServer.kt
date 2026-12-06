@@ -222,6 +222,26 @@ class ReMcpServer(
         }
     }
 
+    @Synchronized
+    fun restart(config: McpServerConfig): Result<McpServerStatus> {
+        val wasRunning = running.getAndSet(false)
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        for ((_, client) in sseClients) {
+            client.close()
+        }
+        sseClients.clear()
+        httpSessions.clear()
+        heartbeatExecutor?.shutdownNow()
+        acceptExecutor?.shutdownNow()
+        clientExecutor?.shutdownNow()
+        heartbeatExecutor = null
+        acceptExecutor = null
+        clientExecutor = null
+        val _ignored = wasRunning
+        return start(config)
+    }
+
     fun isRunning(): Boolean = running.get()
 
     fun status(): McpServerStatus {

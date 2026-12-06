@@ -1,11 +1,14 @@
 package com.zapp.app.re
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +30,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
 import com.zapp.app.databinding.FragmentReStudioBinding
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -172,6 +176,13 @@ class ReStudioFragment : Fragment() {
         if (uri != null) onBinaryUriPicked(uri)
     }
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private var lastOpenedCachedPath: String = ""
+    private var lastOpenedDisplayName: String = ""
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -196,8 +207,51 @@ class ReStudioFragment : Fragment() {
         setupXrefAndDisasmBars()
         ReMcpController.addListener(mcpStatusListener)
         updateMcpChipUi(ReMcpController.server.status())
+
+        if (savedInstanceState != null && session == null) {
+            val savedPath = savedInstanceState.getString(STATE_CACHED_PATH).orEmpty()
+            val savedName = savedInstanceState.getString(STATE_DISPLAY_NAME).orEmpty()
+            val savedTabName = savedInstanceState.getString(STATE_TAB)
+            val savedDisasmVa = savedInstanceState.getLong(STATE_DISASM_START, 0L)
+            val savedDisasmHl = savedInstanceState.getLong(STATE_DISASM_HIGHLIGHT, 0L)
+            val savedScope = savedInstanceState.getBoolean(STATE_DISASM_SCOPE, true)
+            val savedXrefVa = savedInstanceState.getLong(STATE_XREF_VA, 0L)
+            val savedXrefLabel = savedInstanceState.getString(STATE_XREF_LABEL).orEmpty()
+            if (savedPath.isNotEmpty() && !savedPath.startsWith("apk://") && File(savedPath).exists()) {
+                val restoredTab = runCatching { Tab.valueOf(savedTabName ?: "SECTIONS") }
+                    .getOrDefault(Tab.SECTIONS)
+                reopenFromSavedState(
+                    cachedPath = savedPath,
+                    displayName = savedName.ifBlank { File(savedPath).name },
+                    restoredTab = restoredTab,
+                    savedDisasmVa = savedDisasmVa,
+                    savedDisasmHl = savedDisasmHl,
+                    savedScope = savedScope,
+                    savedXrefVa = savedXrefVa,
+                    savedXrefLabel = savedXrefLabel,
+                )
+                return
+            }
+        }
+
         applyTabChrome()
         renderEmptyState()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val curPath = session?.cachedPath.orEmpty().ifBlank { lastOpenedCachedPath }
+        val curName = session?.displayName.orEmpty().ifBlank { lastOpenedDisplayName }
+        if (curPath.isNotEmpty()) {
+            outState.putString(STATE_CACHED_PATH, curPath)
+            outState.putString(STATE_DISPLAY_NAME, curName)
+        }
+        outState.putString(STATE_TAB, currentTab.name)
+        outState.putLong(STATE_DISASM_START, disasmStartVa)
+        outState.putLong(STATE_DISASM_HIGHLIGHT, disasmHighlightVa)
+        outState.putBoolean(STATE_DISASM_SCOPE, disasmScopeFunc)
+        outState.putLong(STATE_XREF_VA, xrefTargetVa)
+        outState.putString(STATE_XREF_LABEL, xrefTargetLabel)
     }
 
     override fun onDestroyView() {
@@ -538,6 +592,8 @@ class ReStudioFragment : Fragment() {
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
+                    lastOpenedCachedPath = sess.cachedPath
+                    lastOpenedDisplayName = sess.displayName
                     ReMcpController.attachSession(sess)
                     lastLoadTimingBadge = String.format(
                         Locale.US,
@@ -1812,25 +1868,96 @@ class ReStudioFragment : Fragment() {
         }
     }
 
+    private fun reopenFromSavedState(
+        cachedPath: String,
+        displayName: String,
+        restoredTab: Tab,
+        savedDisasmVa: Long,
+        savedDisasmHl: Long,
+        savedScope: Boolean,
+        savedXrefVa: Long,
+        savedXrefLabel: String,
+    ) {
+        startLoadTimer(displayName)
+        setLoading(true)
+        val t0 = System.nanoTime()
+        worker.execute {
+            val opened = ReSession.open(displayName, cachedPath)
+            val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
+            val newSession = opened.getOrNull()
+            val newSummary = newSession?.getSummary()
+            mainHandler.post {
+                if (!isAdded || _binding == null) {
+                    worker.execute { newSession?.close() }
+                    return@post
+                }
+                stopLoadTimer()
+                setLoading(false)
+                opened.onSuccess { sess ->
+                    session = sess
+                    summary = newSummary
+                    lastOpenedCachedPath = sess.cachedPath
+                    lastOpenedDisplayName = sess.displayName
+                    ReMcpController.attachSession(sess)
+                    lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
+                    resetSessionViewState()
+                    if (savedDisasmVa != 0L) {
+                        disasmStartVa = savedDisasmVa
+                        disasmHighlightVa = if (savedDisasmHl != 0L) savedDisasmHl else savedDisasmVa
+                    }
+                    disasmScopeFunc = savedScope
+                    xrefTargetVa = savedXrefVa
+                    xrefTargetLabel = savedXrefLabel
+                    currentTab = restoredTab
+                    updateLibInfoHeader(sess.displayName, newSummary)
+                    applyTabChrome()
+                    restoreOrRefreshActiveTab()
+                }.onFailure {
+                    applyTabChrome()
+                    renderEmptyState()
+                }
+            }
+        }
+    }
+
+    private fun startMcpServerWithService(): Result<ReMcpServer.McpServerStatus> {
+        val ctx = requireContext()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val res = ReMcpController.server.start(
+            ReMcpServer.McpServerConfig(
+                port = ReMcpServer.DEFAULT_PORT,
+                lanExposed = mcpLanExposed,
+                authToken = mcpAuthToken,
+            )
+        )
+        res.onSuccess {
+            ReMcpForegroundService.startOrUpdate(ctx.applicationContext)
+        }
+        return res
+    }
+
+    private fun stopMcpServerWithService() {
+        ReMcpController.server.stop()
+        context?.applicationContext?.let { ReMcpForegroundService.stop(it) }
+    }
+
     private fun toggleMcpQuick() {
         val ctx = context ?: return
         val srv = ReMcpController.server
         if (srv.isRunning()) {
-            srv.stop()
+            stopMcpServerWithService()
             Toast.makeText(ctx, "MCP server stopped", Toast.LENGTH_SHORT).show()
         } else {
-            val res = srv.start(
-                ReMcpServer.McpServerConfig(
-                    port = ReMcpServer.DEFAULT_PORT,
-                    lanExposed = mcpLanExposed,
-                    authToken = mcpAuthToken,
-                )
-            )
-            res.onSuccess { st ->
-                Toast.makeText(ctx, "MCP running: ${st.sseUrl}", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(ctx, "MCP error: ${err.message}", Toast.LENGTH_LONG).show()
-            }
+            startMcpServerWithService()
+                .onSuccess { st ->
+                    Toast.makeText(ctx, "MCP running: ${st.sseUrl}", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(ctx, "MCP error: ${err.message}", Toast.LENGTH_LONG).show()
+                }
         }
     }
 
@@ -1924,8 +2051,8 @@ class ReStudioFragment : Fragment() {
         btnLocal.setOnClickListener {
             mcpLanExposed = false
             if (srv.isRunning()) {
-                srv.stop()
-                srv.start(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, false, mcpAuthToken))
+                srv.restart(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, false, mcpAuthToken))
+                    .onSuccess { ReMcpForegroundService.startOrUpdate(ctx.applicationContext) }
             }
             renderDialogState()
         }
@@ -1935,16 +2062,16 @@ class ReStudioFragment : Fragment() {
                 mcpAuthToken = ReMcpServer.generateToken(10)
             }
             if (srv.isRunning()) {
-                srv.stop()
-                srv.start(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, true, mcpAuthToken))
+                srv.restart(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, true, mcpAuthToken))
+                    .onSuccess { ReMcpForegroundService.startOrUpdate(ctx.applicationContext) }
             }
             renderDialogState()
         }
         btnToggleAuth.setOnClickListener {
             mcpAuthToken = if (mcpAuthToken.isEmpty()) ReMcpServer.generateToken(10) else ""
             if (srv.isRunning()) {
-                srv.stop()
-                srv.start(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, mcpLanExposed, mcpAuthToken))
+                srv.restart(ReMcpServer.McpServerConfig(ReMcpServer.DEFAULT_PORT, mcpLanExposed, mcpAuthToken))
+                    .onSuccess { ReMcpForegroundService.startOrUpdate(ctx.applicationContext) }
             }
             renderDialogState()
         }
@@ -1972,16 +2099,9 @@ class ReStudioFragment : Fragment() {
         btnClose.setOnClickListener { dialog.dismiss() }
         btnStartStop.setOnClickListener {
             if (srv.isRunning()) {
-                srv.stop()
+                stopMcpServerWithService()
             } else {
-                val res = srv.start(
-                    ReMcpServer.McpServerConfig(
-                        port = ReMcpServer.DEFAULT_PORT,
-                        lanExposed = mcpLanExposed,
-                        authToken = mcpAuthToken,
-                    )
-                )
-                res.onFailure { err ->
+                startMcpServerWithService().onFailure { err ->
                     Toast.makeText(ctx, "Failed to start MCP: ${err.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2038,5 +2158,14 @@ class ReStudioFragment : Fragment() {
         private const val TAG_FLOW_DEEP_CALL = 12
         private const val TAG_FLOW_STRUCT_ACCESS = 13
         private const val TAG_FLOW_INFO = 14
+
+        private const val STATE_CACHED_PATH = "re_cached_path"
+        private const val STATE_DISPLAY_NAME = "re_display_name"
+        private const val STATE_TAB = "re_tab"
+        private const val STATE_DISASM_START = "re_disasm_start"
+        private const val STATE_DISASM_HIGHLIGHT = "re_disasm_hl"
+        private const val STATE_DISASM_SCOPE = "re_disasm_scope"
+        private const val STATE_XREF_VA = "re_xref_va"
+        private const val STATE_XREF_LABEL = "re_xref_label"
     }
 }

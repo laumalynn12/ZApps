@@ -13,6 +13,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.ActivityMainBinding
+import com.zapp.app.re.ReMcpController
 import com.zapp.app.re.ReStudioFragment
 import com.zapp.app.ui.antisplit.AntiSplitFragment
 import com.zapp.app.ui.dashboard.DashboardFragment
@@ -56,11 +57,13 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // Back closes the drawer first, then falls back to the default behavior.
+        // Back closes the drawer first, moves task to background if MCP is running, else default back.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (binding.drawerLayout.isDrawerOpen(GravityCompat.START)) {
                     binding.drawerLayout.closeDrawer(GravityCompat.START)
+                } else if (ReMcpController.server.isRunning()) {
+                    moveTaskToBack(true)
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -78,8 +81,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } else {
-            // A restored fragment is already on screen; just resync the state.
-            currentSectionId = when (supportFragmentManager.findFragmentById(R.id.fragment_container)) {
+            // A restored fragment is already on screen; match the visible one so state stays intact.
+            val visible = supportFragmentManager.fragments.firstOrNull { !it.isHidden }
+                ?: supportFragmentManager.findFragmentById(R.id.fragment_container)
+            currentSectionId = when (visible) {
                 is Il2CppDumperFragment -> R.id.nav_dumper
                 is AntiSplitFragment -> R.id.nav_antisplit
                 is InjectLibFragment -> R.id.nav_inject
@@ -107,29 +112,37 @@ class MainActivity : AppCompatActivity() {
         button.isClickable = visible
     }
 
-    // Shows a drawer section and marks it as selected. Re-selecting the
-    // section that is already open keeps its state untouched.
+    // Shows/hides cached drawer fragments so switching sections never destroys RE Studio / active sessions.
     fun openSection(menuId: Int) {
         setMenuButtonVisible(true)
-        if (menuId == currentSectionId &&
-            supportFragmentManager.findFragmentById(R.id.fragment_container) != null
-        ) {
+        val tag = "sec_$menuId"
+        val existing = supportFragmentManager.findFragmentByTag(tag)
+        if (menuId == currentSectionId && existing != null && !existing.isHidden) {
             binding.navView.setCheckedItem(menuId)
             return
         }
         currentSectionId = menuId
-        val fragment: Fragment = when (menuId) {
-            R.id.nav_hex -> HexViewerFragment()
-            R.id.nav_re_studio -> ReStudioFragment()
-            R.id.nav_dumper -> Il2CppDumperFragment()
-            R.id.nav_antisplit -> AntiSplitFragment()
-            R.id.nav_inject -> InjectLibFragment()
-            R.id.nav_settings -> SettingsFragment()
-            else -> DashboardFragment()
+        val tx = supportFragmentManager.beginTransaction()
+        for (frag in supportFragmentManager.fragments) {
+            if (frag.tag != tag && !frag.isHidden) {
+                tx.hide(frag)
+            }
         }
-        supportFragmentManager.beginTransaction()
-            .replace(R.id.fragment_container, fragment)
-            .commit()
+        if (existing != null) {
+            tx.show(existing)
+        } else {
+            val fragment: Fragment = when (menuId) {
+                R.id.nav_hex -> HexViewerFragment()
+                R.id.nav_re_studio -> ReStudioFragment()
+                R.id.nav_dumper -> Il2CppDumperFragment()
+                R.id.nav_antisplit -> AntiSplitFragment()
+                R.id.nav_inject -> InjectLibFragment()
+                R.id.nav_settings -> SettingsFragment()
+                else -> DashboardFragment()
+            }
+            tx.add(R.id.fragment_container, fragment, tag)
+        }
+        tx.commit()
         binding.navView.setCheckedItem(menuId)
     }
 }
