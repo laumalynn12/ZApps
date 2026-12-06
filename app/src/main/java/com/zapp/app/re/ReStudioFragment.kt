@@ -240,7 +240,7 @@ class ReStudioFragment : Fragment() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        val curPath = session?.cachedPath.orEmpty().ifBlank { lastOpenedCachedPath }
+        val curPath = session?.filePath.orEmpty().ifBlank { lastOpenedCachedPath }
         val curName = session?.displayName.orEmpty().ifBlank { lastOpenedDisplayName }
         if (curPath.isNotEmpty()) {
             outState.putString(STATE_CACHED_PATH, curPath)
@@ -592,7 +592,7 @@ class ReStudioFragment : Fragment() {
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
-                    lastOpenedCachedPath = sess.cachedPath
+                    lastOpenedCachedPath = sess.filePath
                     lastOpenedDisplayName = sess.displayName
                     ReMcpController.attachSession(sess)
                     lastLoadTimingBadge = String.format(
@@ -1896,7 +1896,7 @@ class ReStudioFragment : Fragment() {
                 opened.onSuccess { sess ->
                     session = sess
                     summary = newSummary
-                    lastOpenedCachedPath = sess.cachedPath
+                    lastOpenedCachedPath = sess.filePath
                     lastOpenedDisplayName = sess.displayName
                     ReMcpController.attachSession(sess)
                     lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
