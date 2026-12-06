@@ -64,7 +64,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
 
     // Determine incoming parameter count from x0..x7 live at entry (block 0),
     // and check if x0 is ever produced as a return value.
-    let entry_live = live_in[0] & 0xFF;
+    let entry_live: u8 = (live_in[0] & 0xFF) as u8;
     let mut param_count = if entry_live == 0 {
         0
     } else {
@@ -159,7 +159,7 @@ fn compute_block_use_def(blk: &LiftedBlock) -> (u32, u32, u32) {
     let mut def_mask = 0u32;
     let mut written_any = 0u32;
 
-    let mut note_read_expr = |e: &Expr, def: u32, u: &mut u32| {
+    let note_read_expr = |e: &Expr, def: u32, u: &mut u32| {
         for r in 0..31u8 {
             if e.count_reg_uses(r) > 0 && (def & (1u32 << r)) == 0 {
                 *u |= 1u32 << r;
@@ -472,7 +472,7 @@ fn propagate_block(
 
     // Determine which Env defs actually got substituted into live expressions vs dead-eliminated
     let mut still_referenced_var_mask = 0u32;
-    let mut collect_regs_in_stmt = |s: &Stmt, mask: &mut u32| match s {
+    let collect_regs_in_stmt = |s: &Stmt, mask: &mut u32| match s {
         Stmt::Assign { dst, src, .. } => {
             for r in 0..31u8 {
                 if src.count_reg_uses(r) > 0 {

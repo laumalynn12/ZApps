@@ -491,8 +491,7 @@ where
                     if rd < 31 {
                         let shift = ops
                             .get(2)
-                            .and_then(|s| s.to_ascii_lowercase().strip_prefix("lsl").map(str::trim))
-                            .and_then(parse_imm_u64)
+                            .and_then(|s| parse_lsl_shift(s))
                             .unwrap_or(0)
                             .min(48);
                         let part = imm.wrapping_shl(shift as u32);
@@ -520,8 +519,7 @@ where
                     if rd < 31 {
                         let shift = ops
                             .get(2)
-                            .and_then(|s| s.to_ascii_lowercase().strip_prefix("lsl").map(str::trim))
-                            .and_then(parse_imm_u64)
+                            .and_then(|s| parse_lsl_shift(s))
                             .unwrap_or(0)
                             .min(48);
                         let val = !imm.wrapping_shl(shift as u32);
@@ -1117,6 +1115,12 @@ fn apply_optional_shift(expr: Expr, shift_tok: &str) -> Expr {
         }
     }
     expr
+}
+
+fn parse_lsl_shift(tok: &str) -> Option<u64> {
+    let lower = tok.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("lsl")?.trim();
+    parse_imm_u64(rest)
 }
 
 fn clear_adrp_mask(pages: &mut [Option<u64>; 33], mut mask: u32) {
