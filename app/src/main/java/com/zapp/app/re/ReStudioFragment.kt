@@ -374,7 +374,16 @@ class ReStudioFragment : Fragment() {
                         return@post
                     }
                     extracted.onSuccess { ready ->
-                        openCachedElf(ready.displayName, ready.cachedPath, ready.pfd, null, ioMs)
+                        openCachedElf(
+                            displayName = ready.displayName,
+                            cachedPath = ready.cachedPath,
+                            pfd = ready.pfd,
+                            mmapOffset = ready.mmapOffset,
+                            mmapLen = ready.mmapLen,
+                            fallbackUri = null,
+                            fallbackApkEntry = apkUri to chosen,
+                            initialIoMs = ioMs,
+                        )
                     }.onFailure { err ->
                         stopLoadTimer()
                         setLoading(false)
@@ -391,6 +400,9 @@ class ReStudioFragment : Fragment() {
         pfd: ParcelFileDescriptor? = null,
         fallbackUri: Uri? = null,
         initialIoMs: Long = 0L,
+        mmapOffset: Long = 0L,
+        mmapLen: Long = -1L,
+        fallbackApkEntry: Pair<Uri, ReLibraryLoader.ApkSoEntry>? = null,
     ) {
         val appCtx = context?.applicationContext
         setLoading(true)
@@ -401,20 +413,39 @@ class ReStudioFragment : Fragment() {
             var parseStartNs = System.nanoTime()
             var opened: Result<ReSession> = try {
                 if (pfd != null) {
-                    ReSession.openFd(displayName, cachedPath, pfd.fd)
+                    if (mmapLen > 0L) {
+                        ReSession.openFdRange(displayName, cachedPath, pfd.fd, mmapOffset, mmapLen)
+                    } else {
+                        ReSession.openFd(displayName, cachedPath, pfd.fd)
+                    }
                 } else {
                     ReSession.open(displayName, cachedPath)
                 }
             } finally {
                 runCatching { pfd?.close() }
             }
-            if (opened.isFailure && pfd != null && fallbackUri != null && appCtx != null) {
-                val copyStart = System.nanoTime()
-                val copied = runCatching { ReLibraryLoader.copyUriToCache(appCtx, fallbackUri) }.getOrNull()
-                ioMs += ((System.nanoTime() - copyStart) / 1_000_000L).coerceAtLeast(0L)
-                if (copied != null) {
-                    parseStartNs = System.nanoTime()
-                    opened = ReSession.open(displayName, copied.absolutePath)
+            if (opened.isFailure && pfd != null && appCtx != null) {
+                if (fallbackApkEntry != null) {
+                    val copyStart = System.nanoTime()
+                    val copied = ReLibraryLoader.extractApkEntry(
+                        appCtx,
+                        fallbackApkEntry.first,
+                        fallbackApkEntry.second,
+                        allowZeroCopy = false,
+                    ).getOrNull()
+                    ioMs += ((System.nanoTime() - copyStart) / 1_000_000L).coerceAtLeast(0L)
+                    if (copied != null) {
+                        parseStartNs = System.nanoTime()
+                        opened = ReSession.open(displayName, copied.cachedPath)
+                    }
+                } else if (fallbackUri != null) {
+                    val copyStart = System.nanoTime()
+                    val copied = runCatching { ReLibraryLoader.copyUriToCache(appCtx, fallbackUri) }.getOrNull()
+                    ioMs += ((System.nanoTime() - copyStart) / 1_000_000L).coerceAtLeast(0L)
+                    if (copied != null) {
+                        parseStartNs = System.nanoTime()
+                        opened = ReSession.open(displayName, copied.absolutePath)
+                    }
                 }
             }
             val parseMs = ((System.nanoTime() - parseStartNs) / 1_000_000L).coerceAtLeast(0L)

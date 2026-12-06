@@ -256,6 +256,7 @@ mod tests {
             file_len: blob.len(),
             relocs_by_target: Default::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
 
         let items = scan_strings(&blob, &elf);
@@ -297,6 +298,7 @@ mod tests {
             file_len: blob.len(),
             relocs_by_target: Default::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
 
         let items = scan_strings(&blob, &elf);

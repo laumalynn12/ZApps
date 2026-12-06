@@ -20,6 +20,9 @@ object ReEngineNative {
     external fun nativeOpenFd(fd: Int): Long
 
     @JvmStatic
+    external fun nativeOpenFdRange(fd: Int, offset: Long, len: Long): Long
+
+    @JvmStatic
     external fun nativeLastError(): String
 
     @JvmStatic
@@ -138,6 +141,21 @@ class ReSession private constructor(
             val h = ReEngineNative.nativeOpenFd(fd)
             if (h == 0L) {
                 val err = ReEngineNative.nativeLastError().ifBlank { "Unable to mmap ELF fd." }
+                return Result.failure(IllegalStateException(err))
+            }
+            return Result.success(ReSession(displayName, labelPath, h))
+        }
+
+        fun openFdRange(
+            displayName: String,
+            labelPath: String,
+            fd: Int,
+            offset: Long,
+            len: Long,
+        ): Result<ReSession> {
+            val h = ReEngineNative.nativeOpenFdRange(fd, offset, len)
+            if (h == 0L) {
+                val err = ReEngineNative.nativeLastError().ifBlank { "Unable to mmap ELF range." }
                 return Result.failure(IllegalStateException(err))
             }
             return Result.success(ReSession(displayName, labelPath, h))

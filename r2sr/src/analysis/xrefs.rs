@@ -156,12 +156,13 @@ pub fn find_xrefs_to(
     let norm_target = if elf.arch == Arch::Arm { target_va & !1 } else { target_va };
 
     // 1. Data relocation xrefs (.rel/.rela, Android packed .rela.dyn, .relr.dyn)
+    let relocs = elf.relocs(data);
     for key in [target_va, norm_target] {
         if key == 0 {
             continue;
         }
-        if !elf.relocs_by_target.is_empty() {
-            for slot_va in elf.relocs_by_target.slots(key) {
+        if !relocs.is_empty() {
+            for slot_va in relocs.slots(key) {
                 total += 1;
                 if out.len() < MAX_XREF_HITS {
                     out.push(make_caller_record(data, elf, funcs, slot_va, target_va, "RELOC", "DATA"));
@@ -678,6 +679,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: Default::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
         let s0 = elf.make_owned_symbol("caller_fn", 0x1000, 0x14, 2, 1, SymbolKind::Export);
         let s1 = elf.make_owned_symbol("helper_fn", 0x1014, 0x4, 2, 1, SymbolKind::Export);
@@ -740,6 +742,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: Default::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
         let funcs = vec![FunctionEntry {
             va: 0x1000,
@@ -796,6 +799,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: Default::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
         let funcs = vec![FunctionEntry {
             va: 0x1000,
@@ -851,6 +855,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: relocs.into(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
         let funcs = vec![FunctionEntry {
             va: 0x1000,

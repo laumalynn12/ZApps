@@ -3,6 +3,7 @@
 use crate::binary::demangle::{demangle_symbol_with_scratch, DemangleScratch};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arch {
@@ -242,6 +243,13 @@ impl From<HashMap<u64, Vec<u64>>> for RelocTable {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ElfLazyExtras {
+    dynsym_vals: Vec<u64>,
+    relocs: OnceLock<RelocTable>,
+    unwinds: OnceLock<Vec<UnwindFunc>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ElfBinary {
     pub is_64: bool,
@@ -259,6 +267,7 @@ pub struct ElfBinary {
     pub file_len: usize,
     pub relocs_by_target: RelocTable,
     pub owned_sym_names: Vec<String>,
+    pub lazy: ElfLazyExtras,
 }
 
 impl ElfBinary {
@@ -289,6 +298,27 @@ impl ElfBinary {
             Cow::Borrowed(s) => demangle_raw_with_scratch(s, scratch),
             Cow::Owned(s) => Cow::Owned(demangle_raw_with_scratch(&s, scratch).into_owned()),
         }
+    }
+
+    #[inline]
+    pub fn relocs<'a>(&'a self, data: &'a [u8]) -> &'a RelocTable {
+        if !self.relocs_by_target.is_empty() {
+            return &self.relocs_by_target;
+        }
+        self.lazy
+            .relocs
+            .get_or_init(|| self.collect_data_relocations(data, &self.lazy.dynsym_vals))
+    }
+
+    #[inline]
+    pub fn unwinds<'a>(&'a self, data: &'a [u8]) -> &'a [UnwindFunc] {
+        if !self.unwind_funcs.is_empty() {
+            return &self.unwind_funcs;
+        }
+        self.lazy
+            .unwinds
+            .get_or_init(|| self.collect_unwind_tables(data))
+            .as_slice()
     }
 
     pub fn make_owned_symbol(
@@ -328,6 +358,16 @@ const SHT_ANDROID_RELR: u32 = 0x6FFF_FFEF;
 
 impl ElfBinary {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
+        Self::parse_with_options(data, true)
+    }
+
+    /// Fast startup parse for `AnalysisSession`: defers `.eh_frame` and relocation parsing
+    /// until requested via `unwinds()` / `relocs()` or background enrichment.
+    pub fn parse_fast(data: &[u8]) -> Result<Self, String> {
+        Self::parse_with_options(data, false)
+    }
+
+    fn parse_with_options(data: &[u8], eager_unwind: bool) -> Result<Self, String> {
         if data.len() < 52 || &data[0..4] != b"\x7FELF" {
             return Err("Not a valid ELF binary (missing magic bytes).".to_string());
         }
@@ -600,22 +640,32 @@ impl ElfBinary {
             file_len: data.len(),
             relocs_by_target: RelocTable::default(),
             owned_sym_names: Vec::new(),
+            lazy: ElfLazyExtras {
+                dynsym_vals,
+                relocs: OnceLock::new(),
+                unwinds: OnceLock::new(),
+            },
         };
 
-        let (plt_map, plt_syms, plt_owned, relocs, unwinds) = std::thread::scope(|scope| {
-            let b = &bin;
-            let dv = &dynsym_vals;
-            let doffs = &dynsym_name_offs;
-            let rel_h = scope.spawn(move || b.collect_data_relocations(data, dv));
-            let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
-            let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, doffs);
-            (plt_res.0, plt_res.1, plt_res.2, rel_h.join().unwrap(), unw_h.join().unwrap())
-        });
-        bin.plt_by_va = plt_map;
-        bin.owned_sym_names = plt_owned;
-        bin.symbols.extend(plt_syms);
-        bin.relocs_by_target = relocs;
-        bin.unwind_funcs = unwinds;
+        if eager_unwind {
+            let (plt_map, plt_syms, plt_owned, unwinds) = std::thread::scope(|scope| {
+                let b = &bin;
+                let doffs = &dynsym_name_offs;
+                let unw_h = scope.spawn(move || b.collect_unwind_tables(data));
+                let plt_res = b.collect_plt_stubs(data, dynsym_str_bytes, doffs);
+                (plt_res.0, plt_res.1, plt_res.2, unw_h.join().unwrap())
+            });
+            bin.plt_by_va = plt_map;
+            bin.owned_sym_names = plt_owned;
+            bin.symbols.extend(plt_syms);
+            bin.unwind_funcs = unwinds;
+        } else {
+            let (plt_map, plt_syms, plt_owned) =
+                bin.collect_plt_stubs(data, dynsym_str_bytes, &dynsym_name_offs);
+            bin.plt_by_va = plt_map;
+            bin.owned_sym_names = plt_owned;
+            bin.symbols.extend(plt_syms);
+        }
         Ok(bin)
     }
 
@@ -1761,7 +1811,7 @@ mod tests {
         write_shdr64(&mut buf, 2, 11, SHT_RELR, 352, 8, 8);
 
         let elf = ElfBinary::parse(&buf).expect("parse RELR ELF64");
-        assert_eq!(elf.relocs_by_target.get_vec(0x5000), vec![0x1180]);
+        assert_eq!(elf.relocs(&buf).get_vec(0x5000), vec![0x1180]);
         assert_eq!(elf.va_to_offset(u64::MAX), None);
         assert!(read_u64(&buf, usize::MAX, true).is_err());
     }

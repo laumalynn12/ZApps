@@ -45,6 +45,14 @@ fn decode_handle(handle: jlong) -> Option<(usize, u32)> {
 
 fn insert_session(session: AnalysisSession) -> jlong {
     let arc = Arc::new(session);
+    if !arc.is_enriched() {
+        let weak = Arc::downgrade(&arc);
+        std::thread::spawn(move || {
+            if let Some(s) = weak.upgrade() {
+                s.run_enrichment();
+            }
+        });
+    }
     let Ok(mut table) = SESSION_TABLE.write() else {
         set_error("Session table lock poisoned.");
         return 0;
@@ -131,10 +139,25 @@ pub fn jni_open(mut env: JNIEnv, _cls: JClass, path: JString) -> jlong {
 }
 
 pub fn jni_open_fd(_env: JNIEnv, _cls: JClass, fd: jint) -> jlong {
+    jni_open_fd_range(_env, _cls, fd, 0, -1)
+}
+
+pub fn jni_open_fd_range(
+    _env: JNIEnv,
+    _cls: JClass,
+    fd: jint,
+    offset: jlong,
+    len: jlong,
+) -> jlong {
     let res = catch_unwind(AssertUnwindSafe(|| -> jlong {
         #[cfg(unix)]
         {
-            match AnalysisSession::open_fd(fd) {
+            if offset < 0 {
+                set_error("Invalid fd mapping offset.");
+                return 0;
+            }
+            let opt_len = if len > 0 { Some(len as u64) } else { None };
+            match AnalysisSession::open_fd_range(fd, offset as u64, opt_len) {
                 Ok(session) => insert_session(session),
                 Err(e) => {
                     set_error(e);
@@ -144,7 +167,7 @@ pub fn jni_open_fd(_env: JNIEnv, _cls: JClass, fd: jint) -> jlong {
         }
         #[cfg(not(unix))]
         {
-            let _ = fd;
+            let _ = (fd, offset, len);
             set_error("open_fd is only supported on Unix/Android.");
             0
         }

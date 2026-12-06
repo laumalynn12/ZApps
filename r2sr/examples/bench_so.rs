@@ -51,7 +51,7 @@ fn main() {
             if elf.is_64 { 64 } else { 32 },
             elf.sections.len(),
             elf.symbols.len(),
-            elf.relocs_by_target.len(),
+            elf.relocs(&mmap).len(),
             text_len as f64 / (1024.0 * 1024.0),
         );
         println!(
@@ -100,10 +100,16 @@ fn main() {
     let t_open = Instant::now();
     let session = AnalysisSession::open(path).expect("AnalysisSession::open failed");
     let open_s = t_open.elapsed().as_secs_f64();
+    let initial_funcs = session.functions_arc().len();
+    let t_enr = Instant::now();
+    session.run_enrichment();
+    let enrich_ms = t_enr.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "[session] open_ms={:.2} ({:.1} MiB/s) total_bench_so_far_ms={:.2}",
+        "[session] open_ms={:.2} ({:.1} MiB/s) initial_funcs={} enrich_ms={:.2} total_bench_so_far_ms={:.2}",
         open_s * 1000.0,
         fmt_mb_per_s(file_size as usize, open_s),
+        initial_funcs,
+        enrich_ms,
         t_total.elapsed().as_secs_f64() * 1000.0
     );
 
@@ -124,7 +130,8 @@ fn main() {
         qf_all_ms, qf_search_ms, qs_ms
     );
 
-    if !session.functions.is_empty() {
+    let funcs = session.functions_arc();
+    if !funcs.is_empty() {
         let mut str_map: HashMap<u64, _> = HashMap::with_capacity(session.strings.len());
         for s in &session.strings {
             str_map.insert(s.va, s);
@@ -137,19 +144,19 @@ fn main() {
         }
         let sym_map: HashMap<u64, &str> = sym_own.iter().map(|(&k, v)| (k, v.as_str())).collect();
 
-        let n = session.functions.len();
+        let n = funcs.len();
         let indices = [0, n / 4, n / 2, (n * 3) / 4, n.saturating_sub(1)];
         let mut flow_sum_ms = 0.0;
         let mut xref_sum_ms = 0.0;
         let mut disasm_sum_ms = 0.0;
 
         for &idx in &indices {
-            let f = &session.functions[idx];
+            let f = &funcs[idx];
             let tf = Instant::now();
             let flow = inspect_function_flow(
                 &session.mmap,
                 &session.elf,
-                &session.functions,
+                &funcs,
                 &str_map,
                 &sym_map,
                 f.va,
@@ -159,7 +166,7 @@ fn main() {
 
             let tx = Instant::now();
             let (_, callers_total) =
-                find_xrefs_to(&session.mmap, &session.elf, &session.functions, f.va);
+                find_xrefs_to(&session.mmap, &session.elf, &funcs, f.va);
             let xref_ms = tx.elapsed().as_secs_f64() * 1000.0;
             xref_sum_ms += xref_ms;
 

@@ -95,13 +95,14 @@ fn main() {
         return;
     }
 
+    let funcs = session.functions_arc();
     println!(
         "open_ms={:.2} arch={} bits={} funcs={} strs={} relocs={}",
         open_ms,
         session.elf.arch.display_name(),
         if session.elf.is_64 { 64 } else { 32 },
-        session.functions.len(),
+        funcs.len(),
         session.strings.len(),
-        session.elf.relocs_by_target.len()
+        session.elf.relocs(&session.mmap).len()
     );
 }

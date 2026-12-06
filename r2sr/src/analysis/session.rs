@@ -1,6 +1,8 @@
 //! Stateful mmap-backed RE analysis session with windowed TSV serialization.
 
-use crate::analysis::functions::{discover_functions, find_containing_function, FunctionEntry};
+use crate::analysis::functions::{
+    discover_functions, discover_layer1_functions, find_containing_function, FunctionEntry,
+};
 use crate::analysis::strings::{scan_strings, StringEncoding, StringEntry};
 use crate::analysis::xrefs::{
     describe_data_target_with, find_xrefs_to, inspect_function_flow_with, step_adrp_state,
@@ -11,28 +13,37 @@ use crate::binary::demangle::DemangleScratch;
 use crate::binary::elf::{
     demangle_raw_with_scratch, Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind,
 };
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub struct AnalysisSession {
     pub mmap: Mmap,
     pub file_size: u64,
     pub elf: ElfBinary,
     pub strings: Vec<StringEntry>,
-    pub functions: Vec<FunctionEntry>,
+    functions: RwLock<Arc<Vec<FunctionEntry>>>,
     symbol_va_index: Vec<(u64, u32)>,
+    is_enriched: AtomicBool,
+    enrich_started: AtomicBool,
 }
 
 impl AnalysisSession {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open library: {e}"))?;
-        Self::open_file(file)
+        Self::open_file_range(file, 0, None)
     }
 
     #[cfg(unix)]
     pub fn open_fd(raw_fd: i32) -> Result<Self, String> {
+        Self::open_fd_range(raw_fd, 0, None)
+    }
+
+    #[cfg(unix)]
+    pub fn open_fd_range(raw_fd: i32, offset: u64, len: Option<u64>) -> Result<Self, String> {
         use std::os::fd::BorrowedFd;
         if raw_fd < 0 {
             return Err("Invalid file descriptor.".to_string());
@@ -40,22 +51,42 @@ impl AnalysisSession {
         let dup_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) }
             .try_clone_to_owned()
             .map_err(|e| format!("Failed to duplicate fd {raw_fd}: {e}"))?;
-        Self::open_file(File::from(dup_fd))
+        Self::open_file_range(File::from(dup_fd), offset, len)
     }
 
-    fn open_file(file: File) -> Result<Self, String> {
+    fn open_file_range(file: File, offset: u64, map_len: Option<u64>) -> Result<Self, String> {
         let meta = file.metadata().map_err(|e| format!("Failed to stat library: {e}"))?;
-        let file_size = meta.len();
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))? };
+        let total_file_len = meta.len();
+        let file_size = match map_len {
+            Some(l) => {
+                if offset.checked_add(l).map(|e| e > total_file_len).unwrap_or(true) {
+                    return Err("Mapped range exceeds file size.".to_string());
+                }
+                l
+            }
+            None => total_file_len,
+        };
+        let mmap = unsafe {
+            if let Some(len) = map_len {
+                let len_usize = usize::try_from(len).map_err(|_| "Mapped length overflow".to_string())?;
+                MmapOptions::new()
+                    .offset(offset)
+                    .len(len_usize)
+                    .map(&file)
+                    .map_err(|e| format!("mmap range failed: {e}"))?
+            } else {
+                Mmap::map(&file).map_err(|e| format!("mmap failed: {e}"))?
+            }
+        };
         #[cfg(unix)]
         {
             let _ = mmap.advise(memmap2::Advice::WillNeed);
         }
 
-        let elf = ElfBinary::parse(&mmap)?;
-        let (strings, functions, symbol_va_index) = std::thread::scope(|scope| {
+        let elf = ElfBinary::parse_fast(&mmap)?;
+        let (strings, layer1_funcs, symbol_va_index) = std::thread::scope(|scope| {
             let s_handle = scope.spawn(|| scan_strings(&mmap, &elf));
-            let f_handle = scope.spawn(|| discover_functions(&mmap, &elf));
+            let f_handle = scope.spawn(|| discover_layer1_functions(&elf));
             let syms_ref = &elf.symbols;
             let sy_handle = scope.spawn(move || {
                 let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(syms_ref.len());
@@ -75,14 +106,46 @@ impl AnalysisSession {
             )
         });
 
+        let text_len = elf.text_range().map(|(_, _, l)| l).unwrap_or(0);
+        let eager_enrich = text_len < 2 * 1024 * 1024 || layer1_funcs.len() < 128;
+        let final_funcs = if eager_enrich {
+            discover_functions(&mmap, &elf)
+        } else {
+            layer1_funcs
+        };
+
         Ok(Self {
             mmap,
             file_size,
             elf,
             strings,
-            functions,
+            functions: RwLock::new(Arc::new(final_funcs)),
             symbol_va_index,
+            is_enriched: AtomicBool::new(eager_enrich),
+            enrich_started: AtomicBool::new(eager_enrich),
         })
+    }
+
+    #[inline]
+    pub fn functions_arc(&self) -> Arc<Vec<FunctionEntry>> {
+        self.functions.read().unwrap().clone()
+    }
+
+    #[inline]
+    pub fn is_enriched(&self) -> bool {
+        self.is_enriched.load(Ordering::Acquire)
+    }
+
+    /// Completes deferred `.eh_frame` + `.text` Layer-3 function discovery in the background.
+    pub fn run_enrichment(&self) {
+        if self.enrich_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let full = discover_functions(&self.mmap, &self.elf);
+        if let Ok(mut guard) = self.functions.write() {
+            *guard = Arc::new(full);
+        }
+        self.is_enriched.store(true, Ordering::Release);
     }
 
     pub fn summary_tsv(&self) -> String {
@@ -94,6 +157,7 @@ impl AnalysisSession {
         };
         let stripped = if self.elf.stripped { "Stripped" } else { "Symtab" };
         let text_size = self.elf.text_range().map(|(_, _, l)| l as u64).unwrap_or(0);
+        let funcs = self.functions_arc();
         format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:X}",
             self.elf.arch.display_name(),
@@ -104,7 +168,7 @@ impl AnalysisSession {
             text_size,
             self.elf.sections.len(),
             self.strings.len(),
-            self.functions.len(),
+            funcs.len(),
             self.elf.symbols.len(),
             self.elf.entry_va
         )
@@ -190,38 +254,87 @@ impl AnalysisSession {
         } else {
             &[]
         };
+        let funcs = self.functions_arc();
         let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&FunctionEntry> = Vec::new();
-        let mut total = 0usize;
+        let total: usize;
 
-        for func in &self.functions {
-            match filter {
-                1 if !func.is_named => continue,
-                2 if func.is_named => continue,
-                _ => {}
-            }
-            if !needle_bytes.is_empty() {
-                let name_hit = if let Some(raw_bytes) = func.raw_bytes(&self.mmap, &self.elf) {
-                    if !needs_demangle {
-                        contains_ascii_icase(raw_bytes, needle_bytes)
-                    } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
-                        let raw_str = String::from_utf8_lossy(raw_bytes);
-                        let dem = demangle_raw_with_scratch(&raw_str, &mut scratch);
-                        contains_ascii_icase(dem.as_bytes(), needle_bytes)
-                    } else {
-                        false
+        if !needle_bytes.is_empty() && funcs.len() >= 16_384 && limit > 0 {
+            let cap_per_thread = offset.saturating_add(limit);
+            let n_threads =
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1);
+            let chunk_size = funcs.len().div_ceil(n_threads);
+            let chunk_res: Vec<(usize, Vec<usize>)> = std::thread::scope(|scope| {
+                let funcs_ref = &funcs;
+                let mut handles = Vec::with_capacity(n_threads);
+                for tid in 0..n_threads {
+                    let start = tid * chunk_size;
+                    if start >= funcs_ref.len() {
+                        break;
                     }
-                } else {
-                    sub_va_contains_lower(func.va, needle_bytes)
-                };
-                if !name_hit && !(check_hex && va_contains_hex_lower(func.va, needle_bytes)) {
+                    let end = ((tid + 1) * chunk_size).min(funcs_ref.len());
+                    handles.push(scope.spawn(move || {
+                        let mut local_scratch = DemangleScratch::default();
+                        let mut local_total = 0usize;
+                        let mut local_hits = Vec::new();
+                        for (rel_idx, func) in funcs_ref[start..end].iter().enumerate() {
+                            if self.func_matches(
+                                func,
+                                filter,
+                                needle_bytes,
+                                check_hex,
+                                needs_demangle,
+                                prefilter,
+                                &mut local_scratch,
+                            ) {
+                                if local_hits.len() < cap_per_thread {
+                                    local_hits.push(start + rel_idx);
+                                }
+                                local_total += 1;
+                            }
+                        }
+                        (local_total, local_hits)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut sum = 0usize;
+            for (ct, hits) in &chunk_res {
+                let chunk_start = sum;
+                let chunk_end = sum + ct;
+                if chunk_end > offset && matched.len() < limit {
+                    let skip = offset.saturating_sub(chunk_start);
+                    for &gidx in hits.iter().skip(skip) {
+                        if matched.len() >= limit {
+                            break;
+                        }
+                        matched.push(&funcs[gidx]);
+                    }
+                }
+                sum = chunk_end;
+            }
+            total = sum;
+        } else {
+            let mut count = 0usize;
+            for func in funcs.iter() {
+                if !self.func_matches(
+                    func,
+                    filter,
+                    needle_bytes,
+                    check_hex,
+                    needs_demangle,
+                    prefilter,
+                    &mut scratch,
+                ) {
                     continue;
                 }
+                if count >= offset && matched.len() < limit {
+                    matched.push(func);
+                }
+                count += 1;
             }
-            if total >= offset && matched.len() < limit {
-                matched.push(func);
-            }
-            total += 1;
+            total = count;
         }
 
         let mut out = String::new();
@@ -242,6 +355,42 @@ impl AnalysisSession {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn func_matches(
+        &self,
+        func: &FunctionEntry,
+        filter: i32,
+        needle_bytes: &[u8],
+        check_hex: bool,
+        needs_demangle: bool,
+        prefilter: &[u8],
+        scratch: &mut DemangleScratch,
+    ) -> bool {
+        match filter {
+            1 if !func.is_named => return false,
+            2 if func.is_named => return false,
+            _ => {}
+        }
+        if needle_bytes.is_empty() {
+            return true;
+        }
+        let name_hit = if let Some(raw_bytes) = func.raw_bytes(&self.mmap, &self.elf) {
+            if !needs_demangle {
+                contains_ascii_icase(raw_bytes, needle_bytes)
+            } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
+                let raw_str = String::from_utf8_lossy(raw_bytes);
+                let dem = demangle_raw_with_scratch(&raw_str, scratch);
+                contains_ascii_icase(dem.as_bytes(), needle_bytes)
+            } else {
+                false
+            }
+        } else {
+            sub_va_contains_lower(func.va, needle_bytes)
+        };
+        name_hit || (check_hex && va_contains_hex_lower(func.va, needle_bytes))
+    }
+
     // filter: 0 = All, 1 = Imports/PLT, 2 = Exports
     pub fn query_symbols_tsv(&self, query: &str, filter: i32, offset: usize, limit: usize) -> String {
         let needle = query.trim().to_ascii_lowercase();
@@ -253,34 +402,86 @@ impl AnalysisSession {
         } else {
             &[]
         };
+        let syms = &self.elf.symbols;
         let mut scratch = DemangleScratch::default();
         let mut matched: Vec<&SymbolInfo> = Vec::new();
-        let mut total = 0usize;
+        let total: usize;
 
-        for sym in &self.elf.symbols {
-            match filter {
-                1 if sym.kind != SymbolKind::Import && sym.kind != SymbolKind::PltStub => continue,
-                2 if sym.kind != SymbolKind::Export => continue,
-                _ => {}
+        if !needle_bytes.is_empty() && syms.len() >= 16_384 && limit > 0 {
+            let cap_per_thread = offset.saturating_add(limit);
+            let n_threads =
+                std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(1);
+            let chunk_size = syms.len().div_ceil(n_threads);
+            let chunk_res: Vec<(usize, Vec<usize>)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for tid in 0..n_threads {
+                    let start = tid * chunk_size;
+                    if start >= syms.len() {
+                        break;
+                    }
+                    let end = ((tid + 1) * chunk_size).min(syms.len());
+                    handles.push(scope.spawn(move || {
+                        let mut local_scratch = DemangleScratch::default();
+                        let mut local_total = 0usize;
+                        let mut local_hits = Vec::new();
+                        for (rel_idx, sym) in syms[start..end].iter().enumerate() {
+                            if self.sym_matches(
+                                sym,
+                                filter,
+                                needle_bytes,
+                                check_hex,
+                                needs_demangle,
+                                prefilter,
+                                &mut local_scratch,
+                            ) {
+                                if local_hits.len() < cap_per_thread {
+                                    local_hits.push(start + rel_idx);
+                                }
+                                local_total += 1;
+                            }
+                        }
+                        (local_total, local_hits)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut sum = 0usize;
+            for (ct, hits) in &chunk_res {
+                let chunk_start = sum;
+                let chunk_end = sum + ct;
+                if chunk_end > offset && matched.len() < limit {
+                    let skip = offset.saturating_sub(chunk_start);
+                    for &gidx in hits.iter().skip(skip) {
+                        if matched.len() >= limit {
+                            break;
+                        }
+                        matched.push(&syms[gidx]);
+                    }
+                }
+                sum = chunk_end;
             }
-            if !needle_bytes.is_empty() {
-                let raw_bytes = sym.raw_bytes(&self.mmap, &self.elf);
-                let name_hit = if !needs_demangle {
-                    contains_ascii_icase(raw_bytes, needle_bytes)
-                } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
-                    let dem = sym.display_name_with_scratch(&self.mmap, &self.elf, &mut scratch);
-                    contains_ascii_icase(dem.as_bytes(), needle_bytes)
-                } else {
-                    false
-                };
-                if !name_hit && !(check_hex && va_contains_hex_lower(sym.va, needle_bytes)) {
+            total = sum;
+        } else {
+            let mut count = 0usize;
+            for sym in syms {
+                if !self.sym_matches(
+                    sym,
+                    filter,
+                    needle_bytes,
+                    check_hex,
+                    needs_demangle,
+                    prefilter,
+                    &mut scratch,
+                ) {
                     continue;
                 }
+                if count >= offset && matched.len() < limit {
+                    matched.push(sym);
+                }
+                count += 1;
             }
-            if total >= offset && matched.len() < limit {
-                matched.push(sym);
-            }
-            total += 1;
+            total = count;
         }
 
         let mut out = String::new();
@@ -300,8 +501,41 @@ impl AnalysisSession {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn sym_matches(
+        &self,
+        sym: &SymbolInfo,
+        filter: i32,
+        needle_bytes: &[u8],
+        check_hex: bool,
+        needs_demangle: bool,
+        prefilter: &[u8],
+        scratch: &mut DemangleScratch,
+    ) -> bool {
+        match filter {
+            1 if sym.kind != SymbolKind::Import && sym.kind != SymbolKind::PltStub => return false,
+            2 if sym.kind != SymbolKind::Export => return false,
+            _ => {}
+        }
+        if needle_bytes.is_empty() {
+            return true;
+        }
+        let raw_bytes = sym.raw_bytes(&self.mmap, &self.elf);
+        let name_hit = if !needs_demangle {
+            contains_ascii_icase(raw_bytes, needle_bytes)
+        } else if prefilter.is_empty() || contains_ascii_icase(raw_bytes, prefilter) {
+            let dem = sym.display_name_with_scratch(&self.mmap, &self.elf, scratch);
+            contains_ascii_icase(dem.as_bytes(), needle_bytes)
+        } else {
+            false
+        };
+        name_hit || (check_hex && va_contains_hex_lower(sym.va, needle_bytes))
+    }
+
     pub fn find_xrefs_to_tsv(&self, target_va: u64) -> String {
-        let (hits, total) = find_xrefs_to(&self.mmap, &self.elf, &self.functions, target_va);
+        let funcs = self.functions_arc();
+        let (hits, total) = find_xrefs_to(&self.mmap, &self.elf, &funcs, target_va);
         let mut out = String::new();
         let _ = writeln!(&mut out, "{total}");
         for h in hits {
@@ -319,10 +553,11 @@ impl AnalysisSession {
     }
 
     pub fn inspect_function_tsv(&self, target_va: u64) -> String {
+        let funcs = self.functions_arc();
         let flow = inspect_function_flow_with(
             &self.mmap,
             &self.elf,
-            &self.functions,
+            &funcs,
             |va| self.lookup_string(va),
             |va| self.lookup_symbol_cow(va),
             target_va,
@@ -371,6 +606,7 @@ impl AnalysisSession {
         let Some(start_off) = self.elf.va_to_offset(cur_va) else {
             return "0\n".to_string();
         };
+        let funcs = self.functions_arc();
 
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
         let mut arm_pic = ArmPicState::new();
@@ -431,7 +667,7 @@ impl AnalysisSession {
                             .map(|raw| demangle_raw_with_scratch(raw, &mut scratch).into_owned())
                     })
                     .or_else(|| {
-                        find_containing_function(&self.functions, norm_bt)
+                        find_containing_function(&funcs, norm_bt)
                             .filter(|f| f.va == norm_bt)
                             .map(|f| f.display_name(&self.mmap, &self.elf, &mut scratch))
                     })
@@ -476,7 +712,7 @@ impl AnalysisSession {
             }
 
             if comment.is_empty() && cur_va > start_va {
-                if let Some(fn_start) = find_containing_function(&self.functions, cur_va)
+                if let Some(fn_start) = find_containing_function(&funcs, cur_va)
                     .filter(|f| f.va == cur_va)
                 {
                     comment = format!(

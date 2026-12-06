@@ -7,9 +7,11 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
@@ -27,6 +29,8 @@ object ReLibraryLoader {
             val displayName: String,
             val cachedPath: String,
             val pfd: ParcelFileDescriptor? = null,
+            val mmapOffset: Long = 0L,
+            val mmapLen: Long = -1L,
         ) : PickInspection
 
         data class ApkWithLibs(val apkName: String, val entries: List<ApkSoEntry>) : PickInspection
@@ -36,6 +40,7 @@ object ReLibraryLoader {
         val zipEntryPath: String,
         val displayLabel: String,
         val sizeBytes: Long,
+        val zipMethod: Int = -1,
     )
 
     fun resolveFileName(context: Context, uri: Uri): String {
@@ -147,11 +152,33 @@ object ReLibraryLoader {
         return outFile
     }
 
-    fun extractApkEntry(context: Context, uri: Uri, entry: ApkSoEntry): Result<PickInspection.ReadyElf> =
+    fun extractApkEntry(
+        context: Context,
+        uri: Uri,
+        entry: ApkSoEntry,
+        allowZeroCopy: Boolean = true,
+    ): Result<PickInspection.ReadyElf> =
         runCatching {
-            val outFile = prepareCacheFile(context, "apk_${System.currentTimeMillis()}.so")
             val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
             if (pfd != null) {
+                val stMode = runCatching { Os.fstat(pfd.fileDescriptor).st_mode }.getOrDefault(0)
+                val isReg = OsConstants.S_ISREG(stMode)
+                if (allowZeroCopy && isReg && (entry.zipMethod == ZipEntry.STORED || entry.zipMethod < 0)) {
+                    val range = runCatching {
+                        findStoredEntryRange(pfd.fileDescriptor, entry.zipEntryPath)
+                    }.getOrNull()
+                    if (range != null) {
+                        cleanCacheDir(context)
+                        return@runCatching PickInspection.ReadyElf(
+                            displayName = entry.displayLabel,
+                            cachedPath = "/proc/self/fd/${pfd.fd}",
+                            pfd = pfd,
+                            mmapOffset = range.first,
+                            mmapLen = range.second,
+                        )
+                    }
+                }
+                val outFile = prepareCacheFile(context, "apk_${System.currentTimeMillis()}.so")
                 val extractedFast = runCatching {
                     pfd.use {
                         ZipFile(File("/proc/self/fd/${it.fd}")).use { zf ->
@@ -167,6 +194,7 @@ object ReLibraryLoader {
                 }
             }
 
+            val outFile = prepareCacheFile(context, "apk_${System.currentTimeMillis()}.so")
             var found = false
             context.contentResolver.openInputStream(uri)?.use { raw ->
                 ZipInputStream(raw.buffered(BUFFER_BYTES)).use { zis ->
@@ -185,6 +213,109 @@ object ReLibraryLoader {
             PickInspection.ReadyElf(entry.displayLabel, outFile.absolutePath, null)
         }
 
+    private fun findStoredEntryRange(fd: FileDescriptor, targetPath: String): Pair<Long, Long>? {
+        val fileSize = Os.fstat(fd).st_size
+        if (fileSize < 22L) return null
+        val tailLen = minOf(fileSize, 65_557L).toInt()
+        val tail = ByteArray(tailLen)
+        if (!preadExact(fd, tail, fileSize - tailLen)) return null
+
+        var eocdPos = -1
+        for (i in (tailLen - 22) downTo 0) {
+            if (tail[i] == 0x50.toByte() &&
+                tail[i + 1] == 0x4B.toByte() &&
+                tail[i + 2] == 0x05.toByte() &&
+                tail[i + 3] == 0x06.toByte()
+            ) {
+                val commentLen = leU16(tail, i + 20)
+                if (i + 22 + commentLen == tailLen) {
+                    eocdPos = i
+                    break
+                }
+            }
+        }
+        if (eocdPos < 0) return null
+
+        val cdSizeLong = leU32(tail, eocdPos + 12)
+        val cdOffset = leU32(tail, eocdPos + 16)
+        if (cdSizeLong == 0xFFFF_FFFFL || cdOffset == 0xFFFF_FFFFL) return null
+        if (cdSizeLong <= 0L || cdSizeLong > 16L * 1024L * 1024L || cdOffset + cdSizeLong > fileSize) {
+            return null
+        }
+
+        val cd = ByteArray(cdSizeLong.toInt())
+        if (!preadExact(fd, cd, cdOffset)) return null
+
+        var pos = 0
+        while (pos + 46 <= cd.size) {
+            if (cd[pos] != 0x50.toByte() ||
+                cd[pos + 1] != 0x4B.toByte() ||
+                cd[pos + 2] != 0x01.toByte() ||
+                cd[pos + 3] != 0x02.toByte()
+            ) {
+                break
+            }
+            val method = leU16(cd, pos + 10)
+            val compSize = leU32(cd, pos + 20)
+            val uncompSize = leU32(cd, pos + 24)
+            val nameLen = leU16(cd, pos + 28)
+            val extraLen = leU16(cd, pos + 30)
+            val commentLen = leU16(cd, pos + 32)
+            val localHdrOff = leU32(cd, pos + 42)
+            val next = pos + 46 + nameLen + extraLen + commentLen
+            if (next > cd.size) break
+
+            val entryName = String(cd, pos + 46, nameLen, Charsets.UTF_8)
+            if (entryName == targetPath) {
+                if (method != ZipEntry.STORED || uncompSize <= 0L || compSize != uncompSize) {
+                    return null
+                }
+                if (localHdrOff + 30L > fileSize) return null
+                val lfh = ByteArray(30)
+                if (!preadExact(fd, lfh, localHdrOff)) return null
+                if (lfh[0] != 0x50.toByte() ||
+                    lfh[1] != 0x4B.toByte() ||
+                    lfh[2] != 0x03.toByte() ||
+                    lfh[3] != 0x04.toByte()
+                ) {
+                    return null
+                }
+                val lfhNameLen = leU16(lfh, 26)
+                val lfhExtraLen = leU16(lfh, 28)
+                val dataOff = localHdrOff + 30L + lfhNameLen + lfhExtraLen
+                if (dataOff + uncompSize > fileSize) return null
+
+                val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
+                if (pageSize <= 0L || (dataOff % pageSize) != 0L) return null
+
+                val magic = ByteArray(4)
+                if (!preadExact(fd, magic, dataOff) || !isElfMagic(magic)) return null
+                return dataOff to uncompSize
+            }
+            pos = next
+        }
+        return null
+    }
+
+    private fun preadExact(fd: FileDescriptor, dst: ByteArray, fileOffset: Long): Boolean {
+        var total = 0
+        while (total < dst.size) {
+            val n = Os.pread(fd, dst, total, dst.size - total, fileOffset + total)
+            if (n <= 0) return false
+            total += n
+        }
+        return true
+    }
+
+    private fun leU16(buf: ByteArray, off: Int): Int =
+        (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun leU32(buf: ByteArray, off: Int): Long =
+        ((buf[off].toLong() and 0xFF)) or
+            ((buf[off + 1].toLong() and 0xFF) shl 8) or
+            ((buf[off + 2].toLong() and 0xFF) shl 16) or
+            ((buf[off + 3].toLong() and 0xFF) shl 24)
+
     private fun listZipEntries(zf: ZipFile): List<ApkSoEntry> {
         val entries = ArrayList<ApkSoEntry>()
         val e = zf.entries()
@@ -192,7 +323,7 @@ object ReLibraryLoader {
             val ze = e.nextElement()
             if (!ze.isDirectory && ze.name.endsWith(".so", ignoreCase = true)) {
                 val label = ze.name.removePrefix("lib/")
-                entries.add(ApkSoEntry(ze.name, label, ze.size.coerceAtLeast(0L)))
+                entries.add(ApkSoEntry(ze.name, label, ze.size.coerceAtLeast(0L), ze.method))
             }
         }
         entries.sortWith(compareBy<ApkSoEntry> { !it.zipEntryPath.contains("arm64-v8a") }.thenBy { it.displayLabel })

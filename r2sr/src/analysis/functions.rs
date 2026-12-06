@@ -104,6 +104,63 @@ impl FunctionEntry {
     }
 }
 
+/// Fast Layer-1 function discovery using only `.dynsym`/`.symtab`/`.plt` symbols (zero `.text` I/O).
+pub fn discover_layer1_functions(elf: &ElfBinary) -> Vec<FunctionEntry> {
+    let text_end_va = elf
+        .text_range()
+        .map(|(va, _, len)| va.saturating_add(len as u64))
+        .unwrap_or(0);
+    let mut list: Vec<FunctionEntry> = Vec::with_capacity(elf.symbols.len());
+    for (idx, sym) in elf.symbols.iter().enumerate() {
+        if sym.va == 0 {
+            continue;
+        }
+        let is_func = sym.sym_type == 2 || sym.kind == SymbolKind::PltStub;
+        if !is_func {
+            continue;
+        }
+        let source = if sym.kind == SymbolKind::PltStub {
+            FunctionSource::Plt
+        } else {
+            FunctionSource::Symbol
+        };
+        let norm_va = if elf.arch == Arch::Arm { sym.va & !1 } else { sym.va };
+        list.push(FunctionEntry {
+            va: norm_va,
+            size: sym.size,
+            sym_idx: idx as u32,
+            source,
+            is_named: true,
+        });
+    }
+    list.sort_unstable_by(|a, b| {
+        a.va.cmp(&b.va)
+            .then(b.source.priority().cmp(&a.source.priority()))
+            .then(b.size.cmp(&a.size))
+    });
+    list.dedup_by(|b, a| {
+        if a.va == b.va {
+            if a.size == 0 && b.size > 0 {
+                a.size = b.size;
+            }
+            true
+        } else {
+            false
+        }
+    });
+    for i in 0..list.len() {
+        if list[i].size == 0 {
+            let cur_va = list[i].va;
+            let next_va = list
+                .get(i + 1)
+                .map(|n| n.va)
+                .unwrap_or(text_end_va.max(cur_va));
+            list[i].size = next_va.saturating_sub(cur_va).min(0x10_000);
+        }
+    }
+    list
+}
+
 pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     let mut entries: Vec<FunctionEntry> =
         Vec::with_capacity(elf.symbols.len() + elf.unwind_funcs.len());
@@ -133,7 +190,7 @@ pub fn discover_functions(data: &[u8], elf: &ElfBinary) -> Vec<FunctionEntry> {
     }
 
     // Layer 2: Compiler unwind tables (.eh_frame / .ARM.exidx).
-    for unw in &elf.unwind_funcs {
+    for unw in elf.unwinds(data) {
         if unw.va == 0 {
             continue;
         }
@@ -637,6 +694,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: RelocTable::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
 
         let funcs = discover_functions(&bytes, &elf);
@@ -681,6 +739,7 @@ mod tests {
             file_len: bytes.len(),
             relocs_by_target: RelocTable::default(),
             owned_sym_names: vec![],
+            lazy: Default::default(),
         };
         let sym = elf.make_owned_symbol("real_fn", 0x1000, 0x14, 2, 1, SymbolKind::Export);
         elf.symbols.push(sym);
