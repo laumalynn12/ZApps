@@ -306,13 +306,16 @@ pub fn scan_instructions<F>(
                     return;
                 }
             }
-            let rem = iter.code();
-            if rem.is_empty() {
+            let off = (iter.addr().saturating_sub(start_va)) as usize;
+            if off >= bytes.len() {
                 break;
             }
-            let step = arch_fallback_step(arch, thumb).min(rem.len()).max(1);
-            let next_va = iter.addr().wrapping_add(step as u64);
-            iter.reset(&rem[step..], next_va);
+            let step = arch_fallback_step(arch, thumb).min(bytes.len() - off).max(1);
+            let next_off = off + step;
+            if next_off >= bytes.len() {
+                break;
+            }
+            iter.reset(&bytes[next_off..], start_va.wrapping_add(next_off as u64));
         }
     });
 }

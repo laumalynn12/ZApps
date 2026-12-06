@@ -949,7 +949,7 @@ fn read_eh_raw(bytes: &[u8], pos: usize, enc: u8, is_64: bool, is_le: bool) -> O
     }
 }
 
-fn skip_eh_value(bytes: &[u8], pos: usize, end: usize, enc: u8) -> Option<usize> {
+fn skip_eh_value(_bytes: &[u8], pos: usize, end: usize, enc: u8) -> Option<usize> {
     let sz = match enc & 0x0F {
         0x02 | 0x0A => 2,
         0x03 | 0x0B => 4,
