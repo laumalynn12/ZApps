@@ -83,3 +83,36 @@ pub fn decode_instruction(arch: Arch, va: u64, bytes: &[u8]) -> DecodedInsn {
         _ => DecodedInsn::fallback(va, &bytes[..bytes.len().min(4)]),
     }
 }
+
+/// Trivial Capstone smoke helper used in Langkah 0 toolchain verification.
+pub fn capstone_smoke_arm64_nop() -> Result<(String, (u32, u32)), String> {
+    use capstone::prelude::*;
+    let ver = Capstone::lib_version();
+    let cs = Capstone::new()
+        .arm64()
+        .mode(arch::arm64::ArchMode::Arm)
+        .build()
+        .map_err(|e| format!("capstone build: {e}"))?;
+    let insns = cs
+        .disasm_count(&[0x1F, 0x20, 0x03, 0xD5], 0x1000, 1)
+        .map_err(|e| format!("capstone disasm: {e}"))?;
+    let mnem = insns
+        .as_ref()
+        .first()
+        .and_then(|i| i.mnemonic())
+        .unwrap_or("")
+        .to_string();
+    Ok((mnem, ver))
+}
+
+#[cfg(test)]
+mod capstone_smoke_tests {
+    use super::capstone_smoke_arm64_nop;
+
+    #[test]
+    fn capstone_decodes_arm64_nop() {
+        let (mnem, (major, _minor)) = capstone_smoke_arm64_nop().expect("capstone smoke");
+        assert_eq!(mnem, "nop");
+        assert!(major >= 4);
+    }
+}

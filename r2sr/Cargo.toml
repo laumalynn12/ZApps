@@ -8,5 +8,6 @@ name = "r2sr"
 path = "src/lib.rs"
 
 [dependencies]
+capstone = "=0.14.0"
 jni = "0.21"
 memmap2 = "0.9"
