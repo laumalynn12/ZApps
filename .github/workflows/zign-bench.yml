@@ -52,7 +52,6 @@ jobs:
           aarch64-linux-gnu-strip /tmp/zign/stripped_a64.so
           arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/orig_arm32.so /tmp/zign/orig.c
           arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/stripped_arm32.so /tmp/zign/stripped.c
-          arm-linux-gnueabihf-objcopy --adjust-vma=0x10000 /tmp/zign/stripped_arm32.so
           arm-linux-gnueabihf-strip /tmp/zign/stripped_arm32.so
           ls -lh /tmp/zign/*.so
           file /tmp/zign/*.so
