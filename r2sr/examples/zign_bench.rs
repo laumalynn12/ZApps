@@ -239,7 +239,7 @@ fn main() {
             .collect();
         eprintln!("zign_bench: no sub_ targets; stripped sample={sample:?}");
     }
-    if evaluated == 0 || accuracy < 80.0 {
+    if evaluated == 0 || targets.len() < 40 || accuracy < 80.0 {
         eprintln!("zign_bench: accuracy check failed");
         std::process::exit(1);
     }
