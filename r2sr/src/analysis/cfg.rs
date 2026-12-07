@@ -1371,7 +1371,11 @@ mod tests {
             .iter()
             .filter(|e| e.kind == CfgEdgeKind::SwitchCase)
             .count();
-        assert_eq!(cases, 4, "edges: {:?}", cfg.edges);
+        assert_eq!(
+            cases, 4,
+            "edges: {:?} blocks: {:?}",
+            cfg.edges, cfg.blocks
+        );
         for block in &cfg.blocks {
             for insn in &block.insns {
                 assert!(
