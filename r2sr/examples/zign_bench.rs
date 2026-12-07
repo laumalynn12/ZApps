@@ -45,6 +45,28 @@ fn main() {
             "[debug] orig arm_at_2e8={:?} near={near:?}",
             orig.elf.arm_mode_at(0x2e8)
         );
+        if orig.elf.arch == r2sr::binary::elf::Arch::Arm {
+            for (label, sess, va) in [("orig", &orig, 0x2e8u64)] {
+                let cfg = sess.get_or_build_cfg(va);
+                for b in &cfg.blocks {
+                    println!(
+                        "[debug] {label} blk {:x}..{:x} n={} tail={:?} first={} last={}",
+                        b.start_va,
+                        b.end_va,
+                        b.insns.len(),
+                        b.tail,
+                        b.insns.first().map(|i| i.mnemonic.as_str()).unwrap_or(""),
+                        b.insns.last().map(|i| i.mnemonic.as_str()).unwrap_or("")
+                    );
+                }
+                for e in &cfg.edges {
+                    println!(
+                        "[debug] {label} edge {}->{:?} {:x} {:?}",
+                        e.from_block, e.to_block, e.to_va, e.kind
+                    );
+                }
+            }
+        }
         if let Some(off) = orig.elf.va_to_offset(0x2e8) {
             let mut pos = off;
             let mut cur = 0x2e8u64;
@@ -126,6 +148,25 @@ fn main() {
                 cfg.blocks.len(),
                 cfg.edges.len()
             );
+            if f.va == funcs.first().map(|x| x.va).unwrap_or(u64::MAX) {
+                for b in &cfg.blocks {
+                    println!(
+                        "[debug] stripped blk {:x}..{:x} n={} tail={:?} first={} last={}",
+                        b.start_va,
+                        b.end_va,
+                        b.insns.len(),
+                        b.tail,
+                        b.insns.first().map(|i| i.mnemonic.as_str()).unwrap_or(""),
+                        b.insns.last().map(|i| i.mnemonic.as_str()).unwrap_or("")
+                    );
+                }
+                for e in &cfg.edges {
+                    println!(
+                        "[debug] stripped edge {}->{:?} {:x} {:?}",
+                        e.from_block, e.to_block, e.to_va, e.kind
+                    );
+                }
+            }
         }
         if let Some(f) = funcs.iter().find(|f| !f.is_named) {
             if let Some(off) = stripped.elf.va_to_offset(f.va) {
