@@ -13,6 +13,16 @@
     <string name="antisplit_preset_device">THIS DEVICE</string>
     <string name="antisplit_preset_all">ALL</string>
     <string name="antisplit_select_at_least_one">Select at least one APK module.</string>
+    <string name="antisplit_source_storage">Storage</string>
+    <string name="antisplit_source_installed">Installed apps</string>
+    <string name="antisplit_installed_title">Installed apps</string>
+    <string name="antisplit_installed_search_hint">Search app or package...</string>
+    <string name="antisplit_show_system">System apps</string>
+    <string name="antisplit_loading_apps">Loading installed apps...</string>
+    <string name="antisplit_no_apps">No apps found.</string>
+    <string name="antisplit_single_apk">single APK</string>
+    <string name="antisplit_splits_count">%1$d splits</string>
+    <string name="antisplit_system_tag">SYSTEM</string>
 
     <string name="antisplit_section_splits">Split Selection</string>
     <string name="antisplit_mode_device">This Device (Auto)</string>

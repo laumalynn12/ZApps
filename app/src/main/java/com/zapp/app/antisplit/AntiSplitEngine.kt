@@ -51,18 +51,45 @@ object AntiSplitEngine {
         cancel: AtomicBoolean,
         callback: AntiSplitCallback
     ): MergeResult {
+        callback.onLog(
+            LEVEL_INFO,
+            "Source: ${archiveFile.name} (${SplitSelector.formatSize(archiveFile.length())})"
+        )
+        return mergeStaged(context, outputFile, options, cancel, callback) { extractDir ->
+            callback.onLog(LEVEL_INFO, "Extracting ${selectedEntries.size} split module(s)...")
+            extractSelectedEntries(archiveFile, selectedEntries, extractDir, options, cancel, callback)
+        }
+    }
+
+    fun mergeInstalled(
+        context: Context,
+        sourceFiles: List<File>,
+        outputFile: File,
+        options: AntiSplitConfig.Options,
+        cancel: AtomicBoolean,
+        callback: AntiSplitCallback
+    ): MergeResult {
+        if (sourceFiles.isEmpty()) throw IOException("No APK modules selected.")
+        return mergeStaged(context, outputFile, options, cancel, callback) { extractDir ->
+            copySourceFiles(sourceFiles, extractDir, cancel, callback)
+        }
+    }
+
+    private fun mergeStaged(
+        context: Context,
+        outputFile: File,
+        options: AntiSplitConfig.Options,
+        cancel: AtomicBoolean,
+        callback: AntiSplitCallback,
+        stage: (File) -> Unit
+    ): MergeResult {
         val workDir = File(context.cacheDir, "antisplit_${System.currentTimeMillis()}")
         val extractDir = File(workDir, "splits")
         extractDir.mkdirs()
 
         try {
             checkCancelled(cancel)
-            callback.onLog(
-                LEVEL_INFO,
-                "Source: ${archiveFile.name} (${SplitSelector.formatSize(archiveFile.length())})"
-            )
-            callback.onLog(LEVEL_INFO, "Extracting ${selectedEntries.size} split module(s)...")
-            extractSelectedEntries(archiveFile, selectedEntries, extractDir, options, cancel, callback)
+            stage(extractDir)
 
             checkCancelled(cancel)
             callback.onLog(LEVEL_INFO, "Loading APK modules...")
@@ -133,6 +160,27 @@ object AntiSplitEngine {
             return MergeResult(outputFile, packageName)
         } finally {
             workDir.deleteRecursively()
+        }
+    }
+
+    private fun copySourceFiles(
+        sourceFiles: List<File>,
+        extractDir: File,
+        cancel: AtomicBoolean,
+        callback: AntiSplitCallback
+    ) {
+        val usedNames = HashSet<String>()
+        for (file in sourceFiles) {
+            checkCancelled(cancel)
+            if (!file.isFile || !file.canRead()) {
+                throw IOException("Cannot read split APK: ${file.name}")
+            }
+            val target = File(extractDir, uniqueFlatName(file.name, usedNames))
+            file.copyTo(target, overwrite = true)
+            callback.onLog(
+                LEVEL_INFO,
+                "Source: ${file.name} (${SplitSelector.formatSize(file.length())})"
+            )
         }
     }
 

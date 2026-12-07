@@ -4,25 +4,36 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
+import android.widget.PopupMenu
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
 import com.zapp.app.antisplit.AntiSplitCallback
 import com.zapp.app.antisplit.AntiSplitConfig
 import com.zapp.app.antisplit.AntiSplitEngine
+import com.zapp.app.antisplit.InstalledAppItem
+import com.zapp.app.antisplit.InstalledApps
 import com.zapp.app.antisplit.KeystoreStore
 import com.zapp.app.antisplit.SplitEntryInfo
 import com.zapp.app.antisplit.SplitSelector
+import com.zapp.app.databinding.DialogAntisplitInstalledBinding
 import com.zapp.app.databinding.DialogAntisplitSettingsBinding
 import com.zapp.app.databinding.DialogAntisplitSplitsBinding
 import com.zapp.app.databinding.FragmentAntisplitBinding
+import com.zapp.app.databinding.ItemAntisplitAppBinding
 import com.zapp.app.ui.common.PreparedLocalFile
 import com.zapp.app.ui.common.ToolUiHelper
 import com.zapp.app.ui.home.RecentActivity
@@ -42,6 +53,8 @@ class AntiSplitFragment : Fragment() {
     private var running = false
     private var pickedUri: Uri? = null
     private var pickedName: String? = null
+    private var installedSelection: InstalledAppItem? = null
+    private var installedDialogGen = 0
     private var lastAppliedHeight = -1
 
     private val bundlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -67,7 +80,7 @@ class AntiSplitFragment : Fragment() {
                 )
             }
         }
-        viewBinding.btnPickFile.setOnClickListener { bundlePicker.launch(arrayOf("*/*")) }
+        viewBinding.btnPickFile.setOnClickListener { anchor -> showSourceMenu(anchor) }
         viewBinding.btnSettings.setOnClickListener { showSettingsDialog() }
         viewBinding.btnMerge.setOnClickListener { onMergeClicked() }
         return viewBinding.root
@@ -87,7 +100,150 @@ class AntiSplitFragment : Fragment() {
         val realPath = ToolUiHelper.resolveRealPath(uri)
         pickedUri = uri
         pickedName = name
+        installedSelection = null
         viewBinding.etInputPath.setText(realPath ?: name)
+    }
+
+    private fun showSourceMenu(anchor: View) {
+        val popup = PopupMenu(requireContext(), anchor)
+        popup.menuInflater.inflate(R.menu.menu_antisplit_source, popup.menu)
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.source_storage -> bundlePicker.launch(arrayOf("*/*"))
+                R.id.source_installed -> showInstalledAppsDialog()
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun showInstalledAppsDialog() {
+        val host = activity ?: return
+        val db = DialogAntisplitInstalledBinding.inflate(layoutInflater)
+        val dialog = ToolUiHelper.customDialog(this, host, db.root)
+        val mainHandler = Handler(Looper.getMainLooper())
+        var allItems: List<InstalledAppItem> = emptyList()
+        var loadError: String? = null
+        var loaded = false
+
+        val adapter = InstalledAppsAdapter(emptyList()) { item ->
+            installedSelection = item
+            pickedUri = null
+            pickedName = null
+            binding?.etInputPath?.setText("${item.label} (${item.packageName})")
+            appendLog(
+                AntiSplitEngine.LEVEL_INFO,
+                "Source: Installed ${item.label} (${item.packageName}) - " +
+                    "${SplitSelector.formatSize(item.totalBytes)}"
+            )
+            dialog.dismiss()
+        }
+        db.rvApps.layoutManager = LinearLayoutManager(host)
+        db.rvApps.adapter = adapter
+        db.rvApps.setHasFixedSize(true)
+
+        fun applyFilter() {
+            val query = db.etAppSearch.text?.toString()?.trim()?.lowercase().orEmpty()
+            val showSystem = db.cbSystemApps.isChecked
+            val filtered = allItems.filter { item ->
+                (showSystem || !item.isSystem) &&
+                    (query.isEmpty() ||
+                        item.label.lowercase().contains(query) ||
+                        item.packageName.lowercase().contains(query))
+            }
+            adapter.submit(filtered)
+            db.tvAppCount.text = filtered.size.toString()
+            val empty = filtered.isEmpty()
+            db.tvAppsStatus.visibility = if (empty) View.VISIBLE else View.GONE
+            if (empty) {
+                db.tvAppsStatus.text = loadError
+                    ?: getString(
+                        if (loaded) R.string.antisplit_no_apps else R.string.antisplit_loading_apps
+                    )
+            }
+        }
+
+        val searchRunnable = Runnable { applyFilter() }
+        db.etAppSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                mainHandler.removeCallbacks(searchRunnable)
+                mainHandler.postDelayed(searchRunnable, 200L)
+            }
+        })
+        db.cbSystemApps.setOnCheckedChangeListener { _, _ ->
+            mainHandler.removeCallbacks(searchRunnable)
+            applyFilter()
+        }
+        db.btnAppsCancel.setOnClickListener { dialog.dismiss() }
+
+        val generation = ++installedDialogGen
+        val appCtx = host.applicationContext
+        worker.execute {
+            var items: List<InstalledAppItem> = emptyList()
+            var error: String? = null
+            try {
+                items = InstalledApps.load(appCtx)
+            } catch (t: Throwable) {
+                error = ToolUiHelper.formatErrorChain(t)
+            }
+            host.runOnUiThread {
+                if (generation != installedDialogGen || !dialog.isShowing) return@runOnUiThread
+                allItems = items
+                loadError = error
+                loaded = true
+                applyFilter()
+            }
+        }
+
+        dialog.setOnDismissListener {
+            installedDialogGen++
+            mainHandler.removeCallbacks(searchRunnable)
+        }
+        dialog.show()
+    }
+
+    private class InstalledAppsAdapter(
+        private var items: List<InstalledAppItem>,
+        private val onClick: (InstalledAppItem) -> Unit
+    ) : RecyclerView.Adapter<InstalledAppsAdapter.Holder>() {
+
+        class Holder(val binding: ItemAntisplitAppBinding) : RecyclerView.ViewHolder(binding.root)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val inflater = LayoutInflater.from(parent.context)
+            return Holder(ItemAntisplitAppBinding.inflate(inflater, parent, false))
+        }
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val item = items[position]
+            val b = holder.binding
+            b.tvAppAvatar.text = item.label.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            b.tvAppLabel.text = item.label
+            b.tvAppPackage.text = item.packageName
+            val splitPart = if (item.splitCount > 0) {
+                b.root.context.getString(R.string.antisplit_splits_count, item.splitCount)
+            } else {
+                b.root.context.getString(R.string.antisplit_single_apk)
+            }
+            val versionPart = item.versionName.ifBlank { "?" }
+            val systemPart = if (item.isSystem) {
+                " • " + b.root.context.getString(R.string.antisplit_system_tag)
+            } else {
+                ""
+            }
+            b.tvAppMeta.text = "v$versionPart • $splitPart • " +
+                "${SplitSelector.formatSize(item.totalBytes)}$systemPart"
+            b.root.setOnClickListener { onClick(item) }
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        fun submit(newItems: List<InstalledAppItem>) {
+            items = newItems
+            notifyDataSetChanged()
+        }
     }
 
     private fun onMergeClicked() {
@@ -99,7 +255,7 @@ class AntiSplitFragment : Fragment() {
         val viewBinding = binding ?: return
         val typed = viewBinding.etInputPath.text.toString().trim()
         val uri = pickedUri
-        if (typed.isEmpty() && uri == null) {
+        if (typed.isEmpty() && uri == null && installedSelection == null) {
             appendLog(AntiSplitEngine.LEVEL_ERROR, getString(R.string.antisplit_select_first))
             return
         }
@@ -117,6 +273,40 @@ class AntiSplitFragment : Fragment() {
         val appCtx = requireContext().applicationContext
         worker.execute {
             try {
+                val installed = installedSelection
+                if (installed != null) {
+                    val byName = installed.files.associateBy { it.name }
+                    val entries = SplitSelector.sortEntries(installed.files.map { it.name })
+                        .map { name -> SplitEntryInfo(name, byName[name]?.length() ?: 0L) }
+                    val prepared = PreparedLocalFile(installed.files.first(), installed.packageName, false)
+                    when (options.splitMode) {
+                        AntiSplitConfig.SplitMode.DEVICE -> {
+                            val picked = SplitSelector.defaultSelectedSplits(
+                                entries = installed.files.map { it.name },
+                                supportedAbis = Build.SUPPORTED_ABIS.toList(),
+                                localeLanguage = Locale.getDefault().language
+                            )
+                            runMergeOnWorker(
+                                prepared, picked, options,
+                                installed.files.filter { it.name in picked }
+                            )
+                        }
+                        AntiSplitConfig.SplitMode.ALL -> runMergeOnWorker(
+                            prepared, installed.files.map { it.name }.toSet(), options, installed.files
+                        )
+                        AntiSplitConfig.SplitMode.ASK -> {
+                            activity?.runOnUiThread {
+                                if (binding == null) {
+                                    setRunning(false)
+                                    return@runOnUiThread
+                                }
+                                showSplitPickerDialog(prepared, entries, options, installed.files)
+                            }
+                        }
+                    }
+                    return@execute
+                }
+
                 val prepared = ToolUiHelper.prepareLocalFile(
                     context = appCtx,
                     typedPath = typed,
@@ -170,7 +360,8 @@ class AntiSplitFragment : Fragment() {
     private fun showSplitPickerDialog(
         prepared: PreparedLocalFile,
         entries: List<SplitEntryInfo>,
-        options: AntiSplitConfig.Options
+        options: AntiSplitConfig.Options,
+        sourceFiles: List<File>? = null
     ) {
         val host = activity ?: run {
             if (prepared.deleteTemp) prepared.file.delete()
@@ -215,7 +406,8 @@ class AntiSplitFragment : Fragment() {
             }
             started = true
             dialog.dismiss()
-            worker.execute { runMergeOnWorker(prepared, chosen, options) }
+            val files = sourceFiles?.filter { it.name in chosen }
+            worker.execute { runMergeOnWorker(prepared, chosen, options, files) }
         }
         dialog.setOnDismissListener {
             if (!started) {
@@ -230,7 +422,8 @@ class AntiSplitFragment : Fragment() {
     private fun runMergeOnWorker(
         prepared: PreparedLocalFile,
         selectedEntries: Set<String>,
-        options: AntiSplitConfig.Options
+        options: AntiSplitConfig.Options,
+        sourceFiles: List<File>? = null
     ) {
         val appContext = requireContext().applicationContext
         val ksName = options.activeKeystoreId.takeIf { it.isNotEmpty() }
@@ -247,19 +440,31 @@ class AntiSplitFragment : Fragment() {
         var error: String? = null
 
         try {
-            AntiSplitEngine.merge(
-                context = appContext,
-                archiveFile = prepared.file,
-                selectedEntries = selectedEntries,
-                outputFile = outFile,
-                options = options,
-                cancel = cancelFlag,
-                callback = object : AntiSplitCallback {
-                    override fun onLog(level: Int, message: String) {
-                        activity?.runOnUiThread { appendLog(level, message) }
-                    }
+            val callback = object : AntiSplitCallback {
+                override fun onLog(level: Int, message: String) {
+                    activity?.runOnUiThread { appendLog(level, message) }
                 }
-            )
+            }
+            if (sourceFiles != null) {
+                AntiSplitEngine.mergeInstalled(
+                    context = appContext,
+                    sourceFiles = sourceFiles,
+                    outputFile = outFile,
+                    options = options,
+                    cancel = cancelFlag,
+                    callback = callback
+                )
+            } else {
+                AntiSplitEngine.merge(
+                    context = appContext,
+                    archiveFile = prepared.file,
+                    selectedEntries = selectedEntries,
+                    outputFile = outFile,
+                    options = options,
+                    cancel = cancelFlag,
+                    callback = callback
+                )
+            }
         } catch (t: Throwable) {
             error = ToolUiHelper.formatErrorChain(t)
         } finally {
