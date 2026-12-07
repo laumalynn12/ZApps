@@ -1,0 +1,73 @@
+name: r2sr Zignatures Benchmark (Manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust host toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cross compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu gcc-arm-linux-gnu
+
+      - name: Generate fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/zign
+          : > /tmp/zign/orig.c
+          for i in $(seq 0 47); do
+            printf 'static const char banner_%s[] = "banner-%s-abcdefghij";\n' "$i" "$i" >> /tmp/zign/orig.c
+          done
+          printf 'extern int zapp_ext(int);\n' >> /tmp/zign/orig.c
+          for i in $(seq 0 47); do
+            mul=$((7919 + i * 131))
+            add=$((i * 17 + 3))
+            cadd=$((111 * i + 5))
+            loopn=$((i % 5 + 1))
+            if [ "$i" -gt 0 ]; then
+              prev=$((i - 1))
+              call="acc += func_${prev}(acc);"
+            else
+              call="acc += x;"
+            fi
+            printf '__attribute__((noinline)) int func_%s(int x){int acc=x*%s+%s; const char *s=banner_%s; acc+=s[x&7]; switch((x+%s)&7){case 0:acc+=%s;break;case 1:acc^=acc<<3;break;case 2:acc+=zapp_ext(acc);break;case 3:acc*=33;break;default:acc-=77;} for(int k=0;k<%s;k++)acc=acc*3+k-%s; %s return acc;}\n' "$i" "$mul" "$add" "$i" "$i" "$cadd" "$loopn" "$i" "$call" >> /tmp/zign/orig.c
+          done
+          { printf '__attribute__((used,noinline)) int zapp_pad(int x){return x*31+17;}\n'; cat /tmp/zign/orig.c; } > /tmp/zign/stripped.c
+
+          aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/orig_a64.so /tmp/zign/orig.c
+          aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/stripped_a64.so /tmp/zign/stripped.c
+          aarch64-linux-gnu-strip /tmp/zign/stripped_a64.so
+          arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/orig_arm32.so /tmp/zign/orig.c
+          arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/stripped_arm32.so /tmp/zign/stripped.c
+          arm-linux-gnueabihf-strip /tmp/zign/stripped_arm32.so
+          ls -lh /tmp/zign/*.so
+          file /tmp/zign/*.so
+
+      - name: Build bench example
+        working-directory: r2sr
+        run: cargo build --release --example zign_bench
+
+      - name: Run zignatures benchmarks
+        run: |
+          set -euo pipefail
+          echo "=== ARM64 with refs ==="
+          ./r2sr/target/release/examples/zign_bench /tmp/zign/orig_a64.so /tmp/zign/stripped_a64.so
+          echo "=== ARM32 with refs ==="
+          ./r2sr/target/release/examples/zign_bench /tmp/zign/orig_arm32.so /tmp/zign/stripped_arm32.so
+          echo "=== ARM64 without refs ==="
+          ./r2sr/target/release/examples/zign_bench /tmp/zign/orig_a64.so /tmp/zign/stripped_a64.so --no-refs
+          echo "=== ARM32 without refs ==="
+          ./r2sr/target/release/examples/zign_bench /tmp/zign/orig_arm32.so /tmp/zign/stripped_arm32.so --no-refs

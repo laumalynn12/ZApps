@@ -1082,6 +1082,14 @@ impl AnalysisSession {
         }
     }
 
+    pub fn generate_signatures(
+        &self,
+        options: &crate::analysis::sign::SignOptions,
+        cancel: &AtomicBool,
+    ) -> Vec<crate::analysis::sign::SignItem> {
+        crate::analysis::sign::generate_signatures(self, options, cancel)
+    }
+
     #[inline]
     pub(crate) fn lookup_string_pub(&self, va: u64) -> Option<&StringEntry> {
         self.lookup_string(va)

@@ -153,6 +153,9 @@ pub struct DecodedInsn {
     /// rsi, rdi, r8-r11; x86-32: eax, ecx, edx).
     pub x86_regs_written: u32,
     pub x86_regs_read: u32,
+    /// Per-byte keep mask (1 = byte is significant) for signature
+    /// matching: address-immediate fields are cleared.
+    pub addr_mask: [u8; 16],
 }
 
 impl DecodedInsn {
@@ -217,6 +220,7 @@ impl DecodedInsn {
             decode_failed: true,
             x86_regs_written: 0,
             x86_regs_read: 0,
+            addr_mask: [0xFF; 16],
         }
     }
 
@@ -273,6 +277,7 @@ impl DecodedInsn {
             decode_failed: false,
             x86_regs_written: 0,
             x86_regs_read: 0,
+            addr_mask: [0xFF; 16],
         }
     }
 }
@@ -855,6 +860,7 @@ fn extract_decoded(
         decode_failed: false,
         x86_regs_written: 0,
         x86_regs_read: 0,
+        addr_mask: [0xFF; 16],
     };
 
     let Ok(detail) = cs.insn_detail(insn) else {
@@ -1946,7 +1952,109 @@ fn extract_decoded(
         _ => {}
     }
 
+    apply_addr_mask(&mut out, arch, thumb, is_le);
     out
+}
+
+fn load_raw_u32(raw: &[u8; 16], is_le: bool) -> u32 {
+    if is_le {
+        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+    } else {
+        u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+    }
+}
+
+fn load_raw_u16(raw: &[u8; 16], off: usize, is_le: bool) -> u16 {
+    if is_le {
+        u16::from_le_bytes([raw[off], raw[off + 1]])
+    } else {
+        u16::from_be_bytes([raw[off], raw[off + 1]])
+    }
+}
+
+fn mask_bit_ranges(mask: &mut [u8; 16], total_bytes: usize, is_le: bool, ranges: &[(u8, u8)]) {
+    for &(lo, hi) in ranges {
+        let mut bit = lo;
+        while bit <= hi {
+            let byte_idx = if is_le {
+                (bit / 8) as usize
+            } else {
+                total_bytes.saturating_sub(1) - (bit / 8) as usize
+            };
+            if byte_idx < mask.len() {
+                mask[byte_idx] &= !(1u8 << (bit % 8));
+            }
+            bit = bit.saturating_add(1);
+        }
+    }
+}
+
+fn apply_addr_mask(out: &mut DecodedInsn, arch: Arch, thumb: bool, is_le: bool) {
+    let len = out.len as usize;
+    if len == 0 || out.decode_failed {
+        return;
+    }
+    match arch {
+        Arch::AArch64 => {
+            if len < 4 {
+                return;
+            }
+            let w = load_raw_u32(&out.raw, is_le);
+            let top = (w >> 26) & 0x3F;
+            if top == 0b000101 || top == 0b100101 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(0, 25)]);
+            } else if w & 0xFF00_0010 == 0x5400_0000 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(5, 23)]);
+            } else if w & 0x7E00_0000 == 0x3400_0000 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(5, 23)]);
+            } else if w & 0x7E00_0000 == 0x3600_0000 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(5, 18)]);
+            } else if w & 0x1F00_0000 == 0x1000_0000 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(5, 23), (29, 30)]);
+            } else if w & 0x3F00_0000 == 0x1800_0000 {
+                mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(5, 23)]);
+            }
+        }
+        Arch::Arm => {
+            if thumb {
+                if len == 2 {
+                    let h = load_raw_u16(&out.raw, 0, is_le);
+                    if out.mnemonic.starts_with("cbz") || out.mnemonic.starts_with("cbnz") {
+                        mask_bit_ranges(&mut out.addr_mask, 2, is_le, &[(3, 9)]);
+                    } else if (h >> 11) == 0b11100 {
+                        mask_bit_ranges(&mut out.addr_mask, 2, is_le, &[(0, 10)]);
+                    } else if (h >> 12) == 0b1100 {
+                        mask_bit_ranges(&mut out.addr_mask, 2, is_le, &[(0, 7)]);
+                    } else if (h >> 11) == 0b01001 || (h >> 11) == 0b10100 {
+                        mask_bit_ranges(&mut out.addr_mask, 2, is_le, &[(0, 7)]);
+                    }
+                } else if len >= 4 {
+                    if out.branch_target.is_some() {
+                        let hw2 = load_raw_u16(&out.raw, 2, is_le);
+                        out.addr_mask[0] &= 0x00;
+                        out.addr_mask[1] &= if (hw2 >> 12) & 1 == 0 { 0xEB } else { 0xF8 };
+                        out.addr_mask[2] &= 0x00;
+                        out.addr_mask[3] &= 0xD0;
+                    } else if out.arm_ldr_pc.is_some()
+                        || (out.arm_add_pc.is_some() && out.operands.contains('#'))
+                    {
+                        out.addr_mask[2] &= 0x00;
+                        out.addr_mask[3] &= 0xF0;
+                    }
+                }
+            } else if len >= 4 {
+                let w = load_raw_u32(&out.raw, is_le);
+                if (w >> 25) & 0x7 == 0b101 {
+                    mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(0, 23)]);
+                } else if out.arm_ldr_pc.is_some() || out.mnemonic == "adr" {
+                    mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(0, 11)]);
+                } else if out.arm_add_pc.is_some() && out.operands.contains('#') {
+                    mask_bit_ranges(&mut out.addr_mask, 4, is_le, &[(0, 11)]);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extend code shared by `MemOpSummary::extend` and
@@ -2837,6 +2945,38 @@ mod tests {
         assert_eq!(dec.indirect_reg, Some(0));
         assert_eq!(dec.x86_regs_written & 0x0FC7, 0x0FC7);
         assert_eq!(dec.x86_regs_read & 1, 1);
+    }
+
+    #[test]
+    fn addr_mask_clears_address_immediates() {
+        // `bl` imm26: bytes 0..2 cleared, byte 3 keeps only the opcode bits.
+        let bl = decode_instruction(Arch::AArch64, 0x1000, &0x9400_0001u32.to_le_bytes());
+        assert_eq!(bl.mnemonic, "bl");
+        assert_eq!(bl.addr_mask[0], 0x00);
+        assert_eq!(bl.addr_mask[1], 0x00);
+        assert_eq!(bl.addr_mask[2], 0x00);
+        assert_eq!(bl.addr_mask[3], 0xFC);
+        // `adrp x0, page`: immlo/immhi cleared, opcode kept.
+        let adrp = decode_instruction(Arch::AArch64, 0x1000, &0x9000_0000u32.to_le_bytes());
+        assert_eq!(adrp.mnemonic, "adrp");
+        assert_eq!(adrp.addr_mask[0], 0xF8);
+        assert_eq!(adrp.addr_mask[1], 0x00);
+        assert_eq!(adrp.addr_mask[2], 0x00);
+        assert_eq!(adrp.addr_mask[3], 0x9F);
+        // `nop`: nothing masked.
+        let nop = decode_instruction(Arch::AArch64, 0x1000, &0xD503_201Fu32.to_le_bytes());
+        assert_eq!(nop.addr_mask[0], 0xFF);
+        assert_eq!(nop.addr_mask[3], 0xFF);
+        // A32 `bl`: imm24 cleared.
+        let bl32 = decode_instruction(Arch::Arm, 0x1000, &0xEB00_0001u32.to_le_bytes());
+        assert_eq!(bl32.addr_mask[0], 0x00);
+        assert_eq!(bl32.addr_mask[1], 0x00);
+        assert_eq!(bl32.addr_mask[2], 0x00);
+        assert_eq!(bl32.addr_mask[3], 0xFF);
+        // Thumb `b`: imm11 cleared.
+        let bt = decode_instruction_ex(Arch::Arm, 0x1000, &0xE001u16.to_le_bytes(), true, true);
+        assert_eq!(bt.addr_mask[0], 0x00);
+        assert_eq!(bt.addr_mask[1], 0xF8);
     }
 
     #[test]
