@@ -2959,7 +2959,7 @@ mod tests {
         // `adrp x0, page`: immlo/immhi cleared, opcode kept.
         let adrp = decode_instruction(Arch::AArch64, 0x1000, &0x9000_0000u32.to_le_bytes());
         assert_eq!(adrp.mnemonic, "adrp");
-        assert_eq!(adrp.addr_mask[0], 0xF8);
+        assert_eq!(adrp.addr_mask[0], 0x1F);
         assert_eq!(adrp.addr_mask[1], 0x00);
         assert_eq!(adrp.addr_mask[2], 0x00);
         assert_eq!(adrp.addr_mask[3], 0x9F);
