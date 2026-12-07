@@ -91,6 +91,37 @@ fn main() {
                 cfg.edges.len()
             );
         }
+        if let Some(f) = funcs.iter().find(|f| !f.is_named) {
+            if let Some(off) = stripped.elf.va_to_offset(f.va) {
+                let bytes = &stripped.mmap[off..(off + 24).min(stripped.mmap.len())];
+                println!(
+                    "[debug] first_func {:x} bytes={}",
+                    f.va,
+                    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                );
+                let mut pos = off;
+                let mut cur = f.va;
+                for _ in 0..8 {
+                    let Some(slice) = stripped.mmap.get(pos..) else { break };
+                    let dec = r2sr::arch::decode_instruction_ex(
+                        stripped.elf.arch,
+                        cur,
+                        slice,
+                        stripped.elf.is_le,
+                        true,
+                    );
+                    println!(
+                        "[debug] thumb@{cur:x} {} {} len={} failed={}",
+                        dec.mnemonic, dec.operands, dec.len, dec.decode_failed
+                    );
+                    if dec.len == 0 {
+                        break;
+                    }
+                    pos += dec.len as usize;
+                    cur += dec.len as u64;
+                }
+            }
+        }
     }
     let stripped_items = generate_signatures(
         &stripped,
