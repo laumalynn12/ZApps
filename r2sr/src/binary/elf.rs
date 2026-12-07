@@ -2807,7 +2807,7 @@ fn looks_like_thumb(data: &[u8], elf: &ElfBinary, va: u64) -> bool {
         return false;
     };
     let mut cur = va;
-    for _ in 0..8 {
+    for _ in 0..24 {
         let Some(slice) = data.get(pos..) else {
             return false;
         };
