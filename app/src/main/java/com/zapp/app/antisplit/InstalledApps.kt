@@ -3,6 +3,8 @@ package com.zapp.app.antisplit
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import java.io.File
 
 data class InstalledAppItem(
@@ -11,15 +13,32 @@ data class InstalledAppItem(
     val versionName: String,
     val isSystem: Boolean,
     val files: List<File>,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val icon: Bitmap?
 ) {
     val splitCount: Int get() = files.size - 1
 }
 
-// Loads installed apps; call off the main thread.
+// Loads installed apps off the main thread. Result is cached for this
+// process; it reloads only after the app process restarts.
 object InstalledApps {
 
+    @Volatile
+    private var cachedItems: List<InstalledAppItem>? = null
+
     fun load(context: Context): List<InstalledAppItem> {
+        cachedItems?.let { return it }
+        return synchronized(this) {
+            cachedItems?.let { return it }
+            val loaded = loadAll(context)
+            if (!Thread.currentThread().isInterrupted) {
+                cachedItems = loaded
+            }
+            loaded
+        }
+    }
+
+    private fun loadAll(context: Context): List<InstalledAppItem> {
         val pm = context.packageManager
         val packages = pm.getInstalledPackages(0)
         val ownPackage = context.packageName
@@ -48,12 +67,23 @@ object InstalledApps {
                     versionName = pkg.versionName.orEmpty(),
                     isSystem = isSystem,
                     files = files,
-                    totalBytes = total
+                    totalBytes = total,
+                    icon = loadIcon(pm, info)
                 )
             )
             if (Thread.currentThread().isInterrupted) break
         }
         out.sortWith(compareBy({ it.label.lowercase() }, { it.packageName }))
         return out
+    }
+
+    private fun loadIcon(pm: PackageManager, info: ApplicationInfo): Bitmap? {
+        val drawable = runCatching { info.loadIcon(pm) }.getOrNull() ?: return null
+        val size = 96
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(canvas)
+        return bitmap
     }
 }

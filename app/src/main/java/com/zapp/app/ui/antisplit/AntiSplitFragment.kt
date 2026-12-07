@@ -13,7 +13,6 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
-import android.widget.PopupMenu
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -31,6 +30,7 @@ import com.zapp.app.antisplit.SplitEntryInfo
 import com.zapp.app.antisplit.SplitSelector
 import com.zapp.app.databinding.DialogAntisplitInstalledBinding
 import com.zapp.app.databinding.DialogAntisplitSettingsBinding
+import com.zapp.app.databinding.DialogAntisplitSourceBinding
 import com.zapp.app.databinding.DialogAntisplitSplitsBinding
 import com.zapp.app.databinding.FragmentAntisplitBinding
 import com.zapp.app.databinding.ItemAntisplitAppBinding
@@ -80,7 +80,7 @@ class AntiSplitFragment : Fragment() {
                 )
             }
         }
-        viewBinding.btnPickFile.setOnClickListener { anchor -> showSourceMenu(anchor) }
+        viewBinding.btnPickFile.setOnClickListener { showSourceDialog() }
         viewBinding.btnSettings.setOnClickListener { showSettingsDialog() }
         viewBinding.btnMerge.setOnClickListener { onMergeClicked() }
         return viewBinding.root
@@ -104,17 +104,19 @@ class AntiSplitFragment : Fragment() {
         viewBinding.etInputPath.setText(realPath ?: name)
     }
 
-    private fun showSourceMenu(anchor: View) {
-        val popup = PopupMenu(requireContext(), anchor)
-        popup.menuInflater.inflate(R.menu.menu_antisplit_source, popup.menu)
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.source_storage -> bundlePicker.launch(arrayOf("*/*"))
-                R.id.source_installed -> showInstalledAppsDialog()
-            }
-            true
+    private fun showSourceDialog() {
+        val host = activity ?: return
+        val db = DialogAntisplitSourceBinding.inflate(layoutInflater)
+        val dialog = ToolUiHelper.customDialog(this, host, db.root)
+        db.btnSourceStorage.setOnClickListener {
+            dialog.dismiss()
+            bundlePicker.launch(arrayOf("*/*"))
         }
-        popup.show()
+        db.btnSourceInstalled.setOnClickListener {
+            dialog.dismiss()
+            showInstalledAppsDialog()
+        }
+        dialog.show()
     }
 
     private fun showInstalledAppsDialog() {
@@ -220,6 +222,16 @@ class AntiSplitFragment : Fragment() {
             val item = items[position]
             val b = holder.binding
             b.tvAppAvatar.text = item.label.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            val icon = item.icon
+            if (icon != null) {
+                b.ivAppIcon.setImageBitmap(icon)
+                b.ivAppIcon.visibility = View.VISIBLE
+                b.tvAppAvatar.visibility = View.GONE
+            } else {
+                b.ivAppIcon.setImageBitmap(null)
+                b.ivAppIcon.visibility = View.GONE
+                b.tvAppAvatar.visibility = View.VISIBLE
+            }
             b.tvAppLabel.text = item.label
             b.tvAppPackage.text = item.packageName
             val splitPart = if (item.splitCount > 0) {

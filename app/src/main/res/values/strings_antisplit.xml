@@ -13,6 +13,7 @@
     <string name="antisplit_preset_device">THIS DEVICE</string>
     <string name="antisplit_preset_all">ALL</string>
     <string name="antisplit_select_at_least_one">Select at least one APK module.</string>
+    <string name="antisplit_source_title">Select source</string>
     <string name="antisplit_source_storage">Storage</string>
     <string name="antisplit_source_installed">Installed apps</string>
     <string name="antisplit_installed_title">Installed apps</string>
