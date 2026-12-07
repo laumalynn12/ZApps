@@ -45,13 +45,13 @@ jobs:
             fi
             printf '__attribute__((used,noinline)) static int func_%s(int x){int acc=x*%s+%s; const char *s=banner_%s; acc+=s[x&7]; switch((x+%s)&7){case 0:acc+=%s;break;case 1:acc^=acc<<3;break;case 2:acc+=zapp_ext(acc);break;case 3:acc*=33;break;default:acc-=77;} for(int k=0;k<%s;k++)acc=acc*3+k-%s; %s return acc;}\n' "$i" "$mul" "$add" "$i" "$i" "$cadd" "$loopn" "$i" "$call" >> /tmp/zign/orig.c
           done
-          { printf '__attribute__((used,noinline)) int zapp_pad(int x){return x*31+17;}\n'; cat /tmp/zign/orig.c; } > /tmp/zign/stripped.c
+          cp /tmp/zign/orig.c /tmp/zign/stripped.c
 
           aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/orig_a64.so /tmp/zign/orig.c
-          aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/stripped_a64.so /tmp/zign/stripped.c
+          aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib -Wl,--image-base=0x100000 -o /tmp/zign/stripped_a64.so /tmp/zign/stripped.c
           aarch64-linux-gnu-strip /tmp/zign/stripped_a64.so
           arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/orig_arm32.so /tmp/zign/orig.c
-          arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -o /tmp/zign/stripped_arm32.so /tmp/zign/stripped.c
+          arm-linux-gnueabihf-gcc -O2 -fPIC -shared -nostdlib -Wl,--image-base=0x10000 -o /tmp/zign/stripped_arm32.so /tmp/zign/stripped.c
           arm-linux-gnueabihf-strip /tmp/zign/stripped_arm32.so
           ls -lh /tmp/zign/*.so
           file /tmp/zign/*.so

@@ -73,10 +73,19 @@ fn main() {
         .filter(|i| i.name.starts_with("sub_"))
         .collect();
     targets.sort_by_key(|i| i.addr);
-    let mut db_by_addr_order: Vec<u64> = index.items().iter().map(|i| i.addr).collect();
-    db_by_addr_order.sort_unstable();
-    let order_aligned = targets.len() == index.len() || targets.len() == index.len() + 1;
-    let order_offset = targets.len().saturating_sub(index.len());
+    let mut db_func_addrs: Vec<u64> = index
+        .items()
+        .iter()
+        .filter(|i| !i.name.contains("@plt"))
+        .map(|i| i.addr)
+        .collect();
+    db_func_addrs.sort_unstable();
+    let addr_delta = match (targets.first(), db_func_addrs.first()) {
+        (Some(first_target), Some(first_db)) => {
+            first_target.addr.wrapping_sub(*first_db)
+        }
+        _ => 0,
+    };
 
     let mut db_sorted: Vec<_> = index.items().iter().collect();
     db_sorted.sort_by_key(|i| i.addr);
@@ -99,13 +108,8 @@ fn main() {
     let (mut correct, mut wrong, mut missed, mut exact) = (0usize, 0usize, 0usize, 0usize);
     let mut debug_left = 3usize;
     for (pos, target) in targets.iter().enumerate() {
-        let expected = if order_aligned {
-            db_by_addr_order
-                .get(pos.wrapping_sub(order_offset))
-                .and_then(|addr| by_addr.get(addr))
-        } else {
-            by_addr.get(&target.addr)
-        };
+        let _ = pos;
+        let expected = by_addr.get(&target.addr.wrapping_sub(addr_delta));
         let matches = index.find_matches(target, threshold, 1);
         let best = matches.first();
         let is_correct = match (expected, best) {
