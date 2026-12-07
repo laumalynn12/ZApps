@@ -84,6 +84,7 @@ object ReStudioStore {
     @Volatile
     var summary: LibrarySummary? = null
 
+    var pendingOpenUri: String = ""
     var lastOpenedCachedPath: String = ""
     var lastOpenedDisplayName: String = ""
     var lastSourceUri: String = ""

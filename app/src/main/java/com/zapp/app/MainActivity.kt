@@ -2,6 +2,7 @@ package com.zapp.app
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
@@ -15,8 +16,11 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.ActivityMainBinding
+import com.zapp.app.hex.ui.editor.HexEditorActivity
+import com.zapp.app.re.ReLibraryLoader
 import com.zapp.app.re.ReMcpController
 import com.zapp.app.re.ReStudioFragment
+import com.zapp.app.re.ReStudioStore
 import com.zapp.app.ui.antisplit.AntiSplitFragment
 import com.zapp.app.ui.dashboard.DashboardFragment
 import com.zapp.app.ui.dumper.Il2CppDumperFragment
@@ -73,6 +77,10 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        if (savedInstanceState == null && handleExternalOpen(intent)) {
+            return
+        }
+
         if (savedInstanceState == null) {
             openSection(R.id.nav_dashboard)
             if (StorageAccess.shouldPromptOnFirstLaunch(this)) {
@@ -113,6 +121,43 @@ class MainActivity : AppCompatActivity() {
             if (changed) tx.commit()
             binding.navView.setCheckedItem(currentSectionId)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleExternalOpen(intent)
+    }
+
+    private fun handleExternalOpen(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val uri = intent.data ?: return false
+        val name = runCatching { ReLibraryLoader.resolveFileName(this, uri) }
+            .getOrDefault(uri.lastPathSegment.orEmpty()).lowercase()
+        val ext = name.substringAfterLast('.', "")
+        val isApk = ext == "apk" ||
+            contentResolver.getType(uri) == "application/vnd.android.package-archive"
+        if (ext == "so" || ext == "elf" || isApk) {
+            ReStudioStore.pendingOpenUri = uri.toString()
+            openSection(R.id.nav_re_studio)
+            (supportFragmentManager.findFragmentByTag("sec_${R.id.nav_re_studio}") as? ReStudioFragment)
+                ?.requestOpen(uri)
+            return true
+        }
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        openSection(R.id.nav_hex)
+        val hexIntent = Intent(this, HexEditorActivity::class.java)
+        hexIntent.data = uri
+        hexIntent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        startActivity(hexIntent)
+        return true
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

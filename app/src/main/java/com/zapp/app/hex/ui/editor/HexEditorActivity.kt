@@ -83,6 +83,13 @@ class HexEditorActivity : AppCompatActivity() {
         if (document?.writable != true) {
             toast("Opened read-only")
         }
+        val openOffset = intent.getLongExtra(EXTRA_OFFSET, -1L)
+        val openedDoc = document
+        if (openOffset >= 0L && openedDoc != null && openedDoc.size > 0L) {
+            binding.hexView.setCursor(openOffset.coerceAtMost(openedDoc.size - 1L))
+            binding.hexView.refresh()
+            updateStatus()
+        }
         // Come back where the user left off after a recreation.
         val savedCursor = savedInstanceState?.getLong("cursor", 0L) ?: 0L
         if (savedCursor > 0L) {
@@ -610,5 +617,9 @@ class HexEditorActivity : AppCompatActivity() {
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        const val EXTRA_OFFSET = "hex_offset"
     }
 }

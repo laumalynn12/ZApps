@@ -29,11 +29,13 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.zapp.app.R
 import com.zapp.app.databinding.FragmentReStudioBinding
+import com.zapp.app.hex.ui.editor.HexEditorActivity
 import java.io.File
 import java.util.Locale
 
@@ -251,6 +253,8 @@ class ReStudioFragment : Fragment() {
         ReMcpController.addListener(mcpStatusListener)
         updateMcpChipUi(ReMcpController.server.status())
 
+        if (consumePendingOpen()) return
+
         val liveSession = session
         if (liveSession != null && liveSession.isOpen) {
             ReMcpController.attachSession(liveSession)
@@ -316,6 +320,7 @@ class ReStudioFragment : Fragment() {
             saveActiveTabScrollState()
             hideSearchKeyboard()
         } else {
+            if (consumePendingOpen()) return
             updateMcpChipUi(ReMcpController.server.status())
             val liveSession = session
             if (liveSession != null && liveSession.isOpen) {
@@ -1151,6 +1156,7 @@ class ReStudioFragment : Fragment() {
                     rightVa = sec.vaHex,
                     rightSub = "off ${sec.fileOffsetHex}",
                     va = sec.va,
+                    fileOffset = ReTsvParser.parseHexAddress(sec.fileOffsetHex) ?: -1L,
                     tag = if (isExec) TAG_EXEC_SECTION else TAG_DATA_SECTION,
                 )
             }
@@ -1165,6 +1171,7 @@ class ReStudioFragment : Fragment() {
                     rightVa = str.vaHex,
                     rightSub = "off ${str.fileOffsetHex}",
                     va = str.va,
+                    fileOffset = ReTsvParser.parseHexAddress(str.fileOffsetHex) ?: -1L,
                     tag = TAG_STRING,
                 )
             }
@@ -1179,6 +1186,7 @@ class ReStudioFragment : Fragment() {
                     rightVa = fn.vaHex,
                     rightSub = "off ${fn.fileOffsetHex}",
                     va = fn.va,
+                    fileOffset = ReTsvParser.parseHexAddress(fn.fileOffsetHex) ?: -1L,
                     tag = TAG_FUNCTION,
                 )
             }
@@ -1193,6 +1201,11 @@ class ReStudioFragment : Fragment() {
                     rightVa = sym.vaHex,
                     rightSub = if (sym.va != 0L) "off ${sym.fileOffsetHex}" else "undef",
                     va = sym.va,
+                    fileOffset = if (sym.va != 0L) {
+                        ReTsvParser.parseHexAddress(sym.fileOffsetHex) ?: -1L
+                    } else {
+                        -1L
+                    },
                     tag = if (sym.kind == "Export") TAG_EXPORT_SYMBOL else TAG_IMPORT_SYMBOL,
                 )
             }
@@ -1985,13 +1998,21 @@ class ReStudioFragment : Fragment() {
     }
 
     private fun showRowContextActions(row: ReRowUi) {
-        val options = listOf(
+        val options = mutableListOf(
             ReDialogOption("Open in Disassembly", row.rightVa, "ASM", R.color.teal),
             ReDialogOption("Decompile (Pseudo-C)", row.rightVa, "PSEUDO", R.color.magenta),
             ReDialogOption("Find Xrefs To", "Cross-references targeting ${row.rightVa}", "XREF", R.color.pink),
             ReDialogOption("Copy Name / Value", row.primary.take(64), "COPY", R.color.orange),
             ReDialogOption("Copy VA Address", row.rightVa, "HEX", R.color.violet),
         )
+        if (row.fileOffset >= 0L) {
+            options.add(
+                ReDialogOption(
+                    "Open in Hex Editor", ReTsvParser.formatHex(row.fileOffset),
+                    "HEX", R.color.orange
+                )
+            )
+        }
         showCustomListDialog(
             title = row.primary.take(44),
             subtitle = "${row.meta} • ${row.rightVa}",
@@ -2006,6 +2027,7 @@ class ReStudioFragment : Fragment() {
                 }
                 3 -> copyToClipboard(row.primary, "value")
                 4 -> copyToClipboard(row.rightVa, "VA")
+                5 -> openInHex(row.fileOffset)
             }
         }
     }
@@ -2042,12 +2064,89 @@ class ReStudioFragment : Fragment() {
         options.add(ReDialogOption("Copy File Offset", row.fileOffsetHex, "OFF", R.color.text_secondary))
         actions.add { copyToClipboard(row.fileOffsetHex, "offset") }
 
+        val disasmOffset = ReTsvParser.parseHexAddress(row.fileOffsetHex) ?: -1L
+        if (disasmOffset >= 0L) {
+            options.add(ReDialogOption("Open in Hex Editor", row.fileOffsetHex, "HEX", R.color.orange))
+            actions.add { openInHex(disasmOffset) }
+        }
+
         showCustomListDialog(
             title = "${row.vaHex}  ${row.mnemonic}",
             subtitle = row.operands + if (row.comment.isNotEmpty()) "  ; ${row.comment}" else "",
             options = options,
         ) { idx ->
             actions[idx]()
+        }
+    }
+
+    fun requestOpen(uri: Uri) {
+        ReStudioStore.pendingOpenUri = uri.toString()
+        consumePendingOpen()
+    }
+
+    private fun consumePendingOpen(): Boolean {
+        if (_binding == null) return false
+        val raw = ReStudioStore.pendingOpenUri
+        if (raw.isEmpty()) return false
+        ReStudioStore.pendingOpenUri = ""
+        onBinaryUriPicked(Uri.parse(raw))
+        return true
+    }
+
+    private fun launchHex(uri: Uri, offset: Long) {
+        val ctx = context ?: return
+        val intent = Intent(ctx, HexEditorActivity::class.java)
+        intent.data = uri
+        intent.putExtra(HexEditorActivity.EXTRA_OFFSET, offset)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        startActivity(intent)
+    }
+
+    private fun openInHex(offset: Long) {
+        val sess = session ?: return
+        if (offset < 0L) return
+        if (ReStudioStore.lastApkEntryPath.isEmpty()) {
+            val src = ReStudioStore.lastSourceUri
+            when {
+                src.isNotEmpty() -> launchHex(Uri.parse(src), offset)
+                ReStudioStore.isDurableFilePath(sess.filePath) ->
+                    launchHex(File(sess.filePath).toUri(), offset)
+                else -> Toast.makeText(
+                    requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
+        if (ReStudioStore.isDurableFilePath(sess.filePath)) {
+            launchHex(File(sess.filePath).toUri(), offset)
+            return
+        }
+        val ctx = context ?: return
+        if (ReStudioStore.lastSourceUri.isEmpty()) return
+        val apkUri = Uri.parse(ReStudioStore.lastSourceUri)
+        val entry = ReLibraryLoader.ApkSoEntry(
+            zipEntryPath = ReStudioStore.lastApkEntryPath,
+            displayLabel = ReStudioStore.lastApkEntryLabel,
+            sizeBytes = ReStudioStore.lastApkEntrySize,
+            zipMethod = ReStudioStore.lastApkEntryZipMethod,
+        )
+        val appCtx = ctx.applicationContext
+        worker.execute {
+            val ready = ReLibraryLoader
+                .extractApkEntry(appCtx, apkUri, entry, allowZeroCopy = false)
+                .getOrNull()
+            mainHandler.post {
+                if (!isAdded) return@post
+                if (ready != null) {
+                    launchHex(File(ready.cachedPath).toUri(), offset)
+                } else {
+                    Toast.makeText(
+                        requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
     }
 

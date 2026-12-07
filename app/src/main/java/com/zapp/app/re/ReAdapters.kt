@@ -18,6 +18,7 @@ data class ReRowUi(
     val rightSub: String,
     val va: Long,
     val secondaryVa: Long = 0L,
+    val fileOffset: Long = -1L,
     val tag: Int = 0,
 )
 
