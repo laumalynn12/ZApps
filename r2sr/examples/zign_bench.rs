@@ -65,6 +65,14 @@ fn main() {
                         e.from_block, e.to_block, e.to_va, e.kind
                     );
                 }
+                for b in &cfg.blocks {
+                    for i in &b.insns {
+                        println!(
+                            "[debug] {label} insn {:x} {} {}",
+                            i.va, i.mnemonic, i.operands
+                        );
+                    }
+                }
             }
         }
         if let Some(off) = orig.elf.va_to_offset(0x2e8) {
