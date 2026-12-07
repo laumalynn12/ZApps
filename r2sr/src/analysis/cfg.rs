@@ -238,7 +238,12 @@ pub fn build_function_cfg(
                     break;
                 }
 
-                if dec.is_jump {
+                let pc_add_jump = elf.arch == Arch::Arm
+                    && dec.mnemonic == "add"
+                    && dec.cond.is_none()
+                    && dec.branch_target.is_none()
+                    && (dec.arm_regs_written >> 15) & 1 != 0;
+                if dec.is_jump || pc_add_jump {
                     if let Some(bt) = dec.branch_target {
                         let norm_bt = norm_target(elf, bt);
                         if norm_bt >= func_start && norm_bt < func_end {
@@ -861,6 +866,20 @@ fn resolve_br_tail_call(
 /// either one. The resolver is run once when the `br` decodes and again as
 /// a second pass after all blocks are decoded,
 /// because a `cmp` in a predecessor block may decode after the `br`.
+/// Immediate of `add rd, pc, #imm` (ARM mode), if `insn` has that shape.
+fn arm_add_pc_imm_value(insn: &DecodedInsn, rd: u8) -> Option<u64> {
+    if insn.len != 4 {
+        return None;
+    }
+    let w = u32::from_le_bytes(insn.raw[..4].try_into().ok()?);
+    if (w >> 21) & 0x7F != 0b000_0101 || (w >> 16) & 0xF != 15 || (w >> 12) & 0xF != rd as u32 {
+        return None;
+    }
+    let imm8 = (w & 0xFF) as u32;
+    let rot = ((w >> 8) & 0xF) * 2;
+    Some(imm8.rotate_right(rot) as u64)
+}
+
 fn try_resolve_switch_table(
     data: &[u8],
     elf: &ElfBinary,
@@ -901,6 +920,61 @@ fn try_resolve_switch_table(
                     slice[i] as u64
                 };
                 let target = table_va.wrapping_add(raw_off * 2);
+                if target < func_start || target >= func_end {
+                    return None;
+                }
+                targets.push(target);
+            }
+            Some(targets)
+        }
+        Arch::Arm => {
+            // `add rn, pc, #imm; ldr rt, [rn, ri, lsl #2]; add pc, rn, rt`:
+            // table entries are signed byte offsets from the table base.
+            // ponytail: ARM-mode encoding only; Thumb `add pc` tables use
+            // `tbb` or a literal load, already handled above / via ldr pc.
+            if elf.arm_mode_at(tail.va) != ArmMode::Arm {
+                return None;
+            }
+            let tail_off = elf.va_to_offset(tail.va)?;
+            let w = read_u32(data, tail_off, elf.is_le).ok()?;
+            if (w >> 21) & 0x7F != 0b000_0100 || (w >> 12) & 0xF != 15 {
+                return None;
+            }
+            let rn = ((w >> 16) & 0xF) as u8;
+            let rm = (w & 0xF) as u8;
+            let load = window.iter().rev().find(|d| {
+                d.mem_op.is_some_and(|m| {
+                    !m.is_write
+                        && m.base == rn
+                        && m.index.is_some()
+                        && m.reg == rm
+                        && m.width_bytes == 4
+                        && m.shift == 2
+                })
+            })?;
+            let load_idx = load.mem_op?.index?;
+            let max_idx = window.iter().rev().find_map(|d| match d.cmp_imm {
+                Some((r, v)) if r == load_idx => Some(v),
+                _ => None,
+            })?;
+            if max_idx == 0 || max_idx > MAX_SWITCH_CASES {
+                return None;
+            }
+            let count = (max_idx as usize) + 1;
+            let base_insn = window
+                .iter()
+                .rev()
+                .find(|d| d.va < load.va && arm_add_pc_imm_value(d, rn).is_some())?;
+            let table_va = base_insn
+                .va
+                .wrapping_add(8)
+                .wrapping_add(arm_add_pc_imm_value(base_insn, rn)?);
+            let table_off = elf.va_to_offset(table_va)?;
+            let mut targets = Vec::with_capacity(count);
+            for i in 0..count {
+                let entry = read_u32(data, table_off + (i as u64) * 4, elf.is_le).ok()?
+                    as i32 as i64;
+                let target = (table_va as i64).wrapping_add(entry) as u64;
                 if target < func_start || target >= func_end {
                     return None;
                 }
@@ -1259,6 +1333,54 @@ mod tests {
             .blocks
             .iter()
             .any(|b| b.start_va == 0x1020 && b.insns.len() == 1));
+    }
+
+    #[test]
+    fn stripped_arm_add_pc_switch_table_resolves() {
+        // 0x1000: and r1, r0, #7                  E2001007
+        // 0x1004: cmp r1, #3                      E3510003
+        // 0x1008: bhi 0x1028                      8A000006
+        // 0x100c: add r2, pc, #4 (->0x1018)       E28F2004
+        // 0x1010: ldr r1, [r2, r1, lsl #2]        E7921111
+        // 0x1014: add pc, r2, r1                  E082F001
+        // 0x1018..0x1028: table entries 0x10,0x14,0x18,0x1c
+        // 0x1028: add r0, r0, #1                  E2800001
+        // 0x102c: add r0, r0, #2                  E2800002
+        // 0x1030: add r0, r0, #3                  E2800003
+        // 0x1034: bx lr                           E12FFF1E
+        let words = [
+            0xE200_1007u32,
+            0xE351_0003,
+            0x8A00_0006,
+            0xE28F_2004,
+            0xE792_1111,
+            0xE082_F001,
+            0x0000_0010,
+            0x0000_0014,
+            0x0000_0018,
+            0x0000_001C,
+            0xE280_0001,
+            0xE280_0002,
+            0xE280_0003,
+            0xE12F_FF1E,
+        ];
+        let (bytes, elf, funcs) = make_arm_elf(&words);
+        let cfg = build_function_cfg(&bytes, &elf, &funcs, 0x1000);
+        let cases = cfg
+            .edges
+            .iter()
+            .filter(|e| e.kind == CfgEdgeKind::SwitchCase)
+            .count();
+        assert_eq!(cases, 4, "edges: {:?}", cfg.edges);
+        for block in &cfg.blocks {
+            for insn in &block.insns {
+                assert!(
+                    !(0x1018..0x1028).contains(&insn.va),
+                    "table word at {:#x} decoded as code",
+                    insn.va
+                );
+            }
+        }
     }
 
     #[test]
