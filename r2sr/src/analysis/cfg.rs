@@ -972,7 +972,7 @@ fn try_resolve_switch_table(
             let table_off = elf.va_to_offset(table_va)?;
             let mut targets = Vec::with_capacity(count);
             for i in 0..count {
-                let entry = read_u32(data, table_off + (i as u64) * 4, elf.is_le).ok()?
+                let entry = read_u32(data, table_off + i * 4, elf.is_le).ok()?
                     as i32 as i64;
                 let target = (table_va as i64).wrapping_add(entry) as u64;
                 if target < func_start || target >= func_end {
