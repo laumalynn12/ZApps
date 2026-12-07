@@ -9,6 +9,7 @@ import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
+import android.widget.OverScroller
 import androidx.core.content.ContextCompat
 import com.zapp.app.R
 import com.zapp.app.hex.core.HexFormat
@@ -33,6 +34,7 @@ class HexView @JvmOverloads constructor(
     var document: HexDocument? = null
         set(value) {
             field = value
+            value?.onPageLoaded = { postInvalidate() }
             cursorPos = 0
             nibble = 0
             scrollYPx = 0.0
@@ -353,43 +355,40 @@ class HexView @JvmOverloads constructor(
         }
     }
 
-    private var flingVelocity = 0.0
+    private val scroller = OverScroller(context)
     private var flinging = false
-    private var lastFrameTime = 0L
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!flinging) return
-            if (lastFrameTime != 0L) {
-                val dt = (frameTimeNanos - lastFrameTime) / 1_000_000_000.0
-                scrollYPx += flingVelocity * dt
-                val before = flingVelocity
-                flingVelocity *= Math.pow(0.12, dt)
-                if (scrollYPx <= 0 || scrollYPx >= maxScroll()) {
-                    clampScroll()
-                    flinging = false
-                }
-                if (abs(flingVelocity) < 24 || before == 0.0) {
-                    flinging = false
-                }
+            if (scroller.computeScrollOffset()) {
+                scrollYPx = scroller.currY.toDouble()
                 invalidate()
-            }
-            lastFrameTime = frameTimeNanos
-            if (flinging) {
                 Choreographer.getInstance().postFrameCallback(this)
+            } else {
+                flinging = false
+                clampScroll()
+                invalidate()
             }
         }
     }
 
     private fun startFling(velocityPxPerSec: Double) {
-        flingVelocity = velocityPxPerSec
+        if (flinging) return
         flinging = true
-        lastFrameTime = 0L
+        val maxY = min(maxScroll(), Int.MAX_VALUE.toDouble() / 2).toInt()
+        scroller.fling(
+            0, scrollYPx.toInt(), 0, velocityPxPerSec.toInt(),
+            0, 0, 0, maxY
+        )
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     private fun stopFling() {
+        if (!flinging) return
+        scrollYPx = scroller.currY.toDouble()
         flinging = false
+        scroller.abortAnimation()
     }
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {

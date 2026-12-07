@@ -1,5 +1,8 @@
 package com.zapp.app.hex.data
 
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+
 class HexDocument(
     private val source: ByteSource,
     val writable: Boolean
@@ -13,12 +16,19 @@ class HexDocument(
 
     val size: Long = source.size()
 
-    private val pageSize = 8192
-    private val cache = object : LinkedHashMap<Long, ByteArray>(32, 0.75f, true) {
+    var onPageLoaded: (() -> Unit)? = null
+
+    private val pageSize = 65536
+    private val cache = object : LinkedHashMap<Long, ByteArray>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>): Boolean {
-            return size > 32
+            return size > 128
         }
     }
+    private val loadExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hex-page-loader").apply { isDaemon = true }
+    }
+    private val inFlight = HashSet<Long>()
+    private val emptyPage = ByteArray(0)
 
     private val edits = HashMap<Long, Byte>()
     private val undoStack = ArrayDeque<Change>()
@@ -40,7 +50,18 @@ class HexDocument(
         val edited = edits[offset]
         if (edited != null) return edited.toInt() and 0xFF
         val pageIndex = offset / pageSize
-        val page = page(pageIndex) ?: return 0
+        val page = page(pageIndex)
+        val index = (offset - pageIndex * pageSize).toInt()
+        if (index >= page.size) return 0
+        return page[index].toInt() and 0xFF
+    }
+
+    private fun byteAtBlocking(offset: Long): Int {
+        if (offset < 0 || offset >= size) return 0
+        val edited = edits[offset]
+        if (edited != null) return edited.toInt() and 0xFF
+        val pageIndex = offset / pageSize
+        val page = pageBlocking(pageIndex) ?: return 0
         val index = (offset - pageIndex * pageSize).toInt()
         if (index >= page.size) return 0
         return page[index].toInt() and 0xFF
@@ -50,15 +71,13 @@ class HexDocument(
         val result = ByteArray(length)
         var i = 0
         while (i < length) {
-            result[i] = byteAt(offset + i).toByte()
+            result[i] = byteAtBlocking(offset + i).toByte()
             i++
         }
         return result
     }
 
-    private fun page(index: Long): ByteArray? {
-        val cached = cache[index]
-        if (cached != null) return cached
+    private fun loadPage(index: Long): ByteArray? {
         val buffer = ByteArray(pageSize)
         val count = try {
             source.read(index * pageSize, buffer, 0, pageSize)
@@ -66,9 +85,40 @@ class HexDocument(
             -1
         }
         if (count < 0) return null
-        val page = if (count == pageSize) buffer else buffer.copyOf(count)
-        cache[index] = page
-        return page
+        return if (count == pageSize) buffer else buffer.copyOf(count)
+    }
+
+    // Draw path: never blocks on disk. A missing page reads as empty and
+    // is loaded on the background thread, which pings onPageLoaded.
+    private fun page(index: Long): ByteArray {
+        synchronized(cache) {
+            cache[index]?.let { return it }
+        }
+        synchronized(inFlight) {
+            if (!inFlight.add(index)) return emptyPage
+        }
+        try {
+            loadExecutor.execute {
+                val loaded = loadPage(index)
+                synchronized(cache) {
+                    if (loaded != null) cache[index] = loaded
+                }
+                synchronized(inFlight) { inFlight.remove(index) }
+                onPageLoaded?.invoke()
+            }
+        } catch (e: RejectedExecutionException) {
+            synchronized(inFlight) { inFlight.remove(index) }
+        }
+        return emptyPage
+    }
+
+    private fun pageBlocking(index: Long): ByteArray? {
+        synchronized(cache) {
+            cache[index]?.let { return it }
+        }
+        val loaded = loadPage(index) ?: return null
+        synchronized(cache) { cache[index] = loaded }
+        return loaded
     }
 
     fun setBytes(offset: Long, data: ByteArray) {
@@ -94,7 +144,7 @@ class HexDocument(
         while (i < data.size) {
             val pos = offset + i
             val pageIndex = pos / pageSize
-            val page = page(pageIndex)
+            val page = pageBlocking(pageIndex)
             val original = if (page == null) 0 else {
                 val index = (pos - pageIndex * pageSize).toInt()
                 if (index < page.size) page[index].toInt() and 0xFF else 0
@@ -142,7 +192,7 @@ class HexDocument(
         edits.clear()
         undoStack.clear()
         redoStack.clear()
-        cache.clear()
+        synchronized(cache) { cache.clear() }
     }
 
     fun find(pattern: ByteArray, from: Long): Long {
@@ -178,6 +228,7 @@ class HexDocument(
     }
 
     fun close() {
+        loadExecutor.shutdownNow()
         source.close()
     }
 }
