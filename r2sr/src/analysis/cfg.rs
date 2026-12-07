@@ -872,7 +872,7 @@ fn arm_add_pc_imm_value(insn: &DecodedInsn, rd: u8) -> Option<u64> {
         return None;
     }
     let w = u32::from_le_bytes(insn.raw[..4].try_into().ok()?);
-    if (w >> 21) & 0x7F != 0b000_0101 || (w >> 16) & 0xF != 15 || (w >> 12) & 0xF != rd as u32 {
+    if (w >> 21) & 0x7F != 0b001_0100 || (w >> 16) & 0xF != 15 || (w >> 12) & 0xF != rd as u32 {
         return None;
     }
     let imm8 = (w & 0xFF) as u32;
