@@ -270,10 +270,14 @@ pub fn generate_signatures(
 
     let mut items: Vec<SignItem> = Vec::new();
     let mut caller_map: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut seen_addrs: HashSet<u64> = HashSet::new();
 
     for f in funcs.iter() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if !seen_addrs.insert(f.va) {
+            continue;
         }
         if f.va == 0 || (f.size as usize) < options.min_size {
             continue;

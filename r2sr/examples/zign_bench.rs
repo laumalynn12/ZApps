@@ -133,6 +133,14 @@ fn main() {
         targets.len()
     );
 
+    if targets.is_empty() {
+        let sample: Vec<&str> = stripped_items
+            .iter()
+            .take(8)
+            .map(|i| i.name.as_str())
+            .collect();
+        eprintln!("zign_bench: no sub_ targets; stripped sample={sample:?}");
+    }
     if evaluated == 0 || accuracy < 80.0 {
         eprintln!("zign_bench: accuracy check failed");
         std::process::exit(1);

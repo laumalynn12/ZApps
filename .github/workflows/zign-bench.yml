@@ -43,7 +43,7 @@ jobs:
             else
               call="acc += x;"
             fi
-            printf '__attribute__((noinline)) int func_%s(int x){int acc=x*%s+%s; const char *s=banner_%s; acc+=s[x&7]; switch((x+%s)&7){case 0:acc+=%s;break;case 1:acc^=acc<<3;break;case 2:acc+=zapp_ext(acc);break;case 3:acc*=33;break;default:acc-=77;} for(int k=0;k<%s;k++)acc=acc*3+k-%s; %s return acc;}\n' "$i" "$mul" "$add" "$i" "$i" "$cadd" "$loopn" "$i" "$call" >> /tmp/zign/orig.c
+            printf '__attribute__((used,noinline)) static int func_%s(int x){int acc=x*%s+%s; const char *s=banner_%s; acc+=s[x&7]; switch((x+%s)&7){case 0:acc+=%s;break;case 1:acc^=acc<<3;break;case 2:acc+=zapp_ext(acc);break;case 3:acc*=33;break;default:acc-=77;} for(int k=0;k<%s;k++)acc=acc*3+k-%s; %s return acc;}\n' "$i" "$mul" "$add" "$i" "$i" "$cadd" "$loopn" "$i" "$call" >> /tmp/zign/orig.c
           done
           { printf '__attribute__((used,noinline)) int zapp_pad(int x){return x*31+17;}\n'; cat /tmp/zign/orig.c; } > /tmp/zign/stripped.c
 
