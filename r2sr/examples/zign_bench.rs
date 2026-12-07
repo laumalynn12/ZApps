@@ -33,6 +33,42 @@ fn main() {
     orig.run_enrichment();
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    {
+        let near: Vec<String> = orig
+            .elf
+            .arm_map
+            .iter()
+            .filter(|e| (0x2d0..0x320).contains(&e.va))
+            .map(|e| format!("{:x}:{:?}p{}", e.va, e.mode, e.priority))
+            .collect();
+        println!(
+            "[debug] orig arm_at_2e8={:?} near={near:?}",
+            orig.elf.arm_mode_at(0x2e8)
+        );
+        if let Some(off) = orig.elf.va_to_offset(0x2e8) {
+            let mut pos = off;
+            let mut cur = 0x2e8u64;
+            for _ in 0..6 {
+                let Some(slice) = orig.mmap.get(pos..) else { break };
+                let dec = r2sr::arch::decode_instruction_ex(
+                    orig.elf.arch,
+                    cur,
+                    slice,
+                    orig.elf.is_le,
+                    false,
+                );
+                println!(
+                    "[debug] orig-arm@{cur:x} {} {} len={} failed={}",
+                    dec.mnemonic, dec.operands, dec.len, dec.decode_failed
+                );
+                if dec.len == 0 {
+                    break;
+                }
+                pos += dec.len as usize;
+                cur += dec.len as u64;
+            }
+        }
+    }
     let t1 = Instant::now();
     let db_items = generate_signatures(
         &orig,
@@ -215,6 +251,20 @@ fn main() {
                         r2sr::analysis::sign::bytes_score(target, exp_item),
                         target.masked_hash() == exp_item.masked_hash()
                     );
+                    let mdiffs: Vec<String> = (0..target
+                        .bytes
+                        .len()
+                        .min(exp_item.bytes.len()))
+                        .filter(|&o| target.mask[o] != exp_item.mask[o])
+                        .take(16)
+                        .map(|o| {
+                            format!(
+                                "{o:#x}:t{:02x}/e{:02x}@{:02x}",
+                                target.mask[o], exp_item.mask[o], target.bytes[o]
+                            )
+                        })
+                        .collect();
+                    println!("[debug] mask_diffs={mdiffs:?} nmask_diff={}", (0..target.bytes.len().min(exp_item.bytes.len())).filter(|&o| target.mask[o] != exp_item.mask[o]).count());
                     let mut shown = 0;
                     for off in 0..target.bytes.len().min(exp_item.bytes.len()) {
                         let m = target.mask[off] & exp_item.mask[off];
