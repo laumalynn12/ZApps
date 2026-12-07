@@ -326,6 +326,39 @@ pub fn build_function_cfg(
         }
     }
 
+    // Stripped ARM32 libs lose $d mapping symbols, so literal-pool words
+    // decode as instructions. Drop instructions at pc-relative load
+    // targets inside this function (never branch targets) so the CFG
+    // matches the unstripped shape; iterate since pool words decoded as
+    // instructions can fabricate further targets.
+    if elf.arch == Arch::Arm {
+        let protected: BTreeSet<u64> = raw_edges
+            .iter()
+            .filter(|(_, _, kind, _)| *kind != CfgEdgeKind::Fallthrough)
+            .map(|(_, to, _, _)| *to)
+            .collect();
+        for _ in 0..4 {
+            let pool: BTreeSet<u64> = insns_by_va
+                .values()
+                .filter_map(|i| i.arm_ldr_pc.map(|(_, va)| va))
+                .filter(|t| {
+                    *t >= func_start
+                        && *t < func_end
+                        && t % 4 == 0
+                        && !protected.contains(t)
+                        && insns_by_va.contains_key(t)
+                })
+                .collect();
+            if pool.is_empty() {
+                break;
+            }
+            let in_pool = |va: u64| pool.range(..=va).next_back().is_some_and(|t| va < t + 4);
+            insns_by_va.retain(|va, _| !in_pool(*va));
+            raw_tails.retain(|va, _| !in_pool(*va));
+            raw_edges.retain(|(from, _, _, _)| !in_pool(*from));
+        }
+    }
+
     // Materialize split, non-overlapping basic blocks sorted by start VA.
     let mut blocks: Vec<BasicBlock> = Vec::new();
     let mut cur_insns: Vec<DecodedInsn> = Vec::new();
@@ -1142,6 +1175,90 @@ mod tests {
             is_named: true,
         }];
         (bytes, elf, funcs)
+    }
+
+    fn make_arm_elf(words: &[u32]) -> (Vec<u8>, ElfBinary, Vec<FunctionEntry>) {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf = ElfBinary {
+            is_64: false,
+            is_le: true,
+            arch: Arch::Arm,
+            e_type: 3,
+            entry_va: 0x1000,
+            stripped: true,
+            segments: vec![],
+            sections: vec![SectionInfo {
+                name: ".text".to_string(),
+                sh_type: 1,
+                flags: 6,
+                addr: 0x1000,
+                offset: 0,
+                size: bytes.len() as u64,
+                entsize: 0,
+                link: 0,
+            }],
+            symbols: vec![],
+            plt_by_va: HashMap::new(),
+            unwind_funcs: vec![],
+            init_funcs: vec![],
+            arm_map: vec![],
+            file_len: bytes.len(),
+            relocs_by_target: RelocTable::default(),
+            owned_sym_names: vec![],
+            lazy: Default::default(),
+        };
+        let funcs = vec![FunctionEntry {
+            va: 0x1000,
+            size: bytes.len() as u64,
+            sym_idx: crate::analysis::functions::SYNTHETIC_SYM,
+            source: FunctionSource::Symbol,
+            is_named: true,
+        }];
+        (bytes, elf, funcs)
+    }
+
+    #[test]
+    fn stripped_arm_literal_pool_is_not_decoded_as_code() {
+        // 0x1000: ldr r0, [pc, #0x10] (->0x1018)   E59F0010
+        // 0x1004: ldr r1, [pc, #0x10] (->0x101c)   E59F1010
+        // 0x1008: add r0, r0, r1                   E0800001
+        // 0x100c: cmp r0, #0                       E3500000
+        // 0x1010: b.eq 0x1024                      0A000003
+        // 0x1014: add r0, r0, #1                   E2800001
+        // 0x1018: pool word 0x10                   00000010
+        // 0x101c: pool word 0x3c                   0000003C
+        // 0x1020: add r2, r2, #2                   E2822002
+        // 0x1024: bx lr                            E12FFF1E
+        let words = [
+            0xE59F_0010u32,
+            0xE59F_1010,
+            0xE080_0001,
+            0xE350_0000,
+            0x0A00_0003,
+            0xE280_0001,
+            0x0000_0010,
+            0x0000_003C,
+            0xE282_2002,
+            0xE12F_FF1E,
+        ];
+        let (bytes, elf, funcs) = make_arm_elf(&words);
+        let cfg = build_function_cfg(&bytes, &elf, &funcs, 0x1000);
+        for block in &cfg.blocks {
+            for insn in &block.insns {
+                assert!(
+                    !(0x1018..0x1020).contains(&insn.va),
+                    "pool word at {:#x} decoded as code",
+                    insn.va
+                );
+            }
+        }
+        assert!(cfg
+            .blocks
+            .iter()
+            .any(|b| b.start_va == 0x1020 && b.insns.len() == 1));
     }
 
     #[test]
