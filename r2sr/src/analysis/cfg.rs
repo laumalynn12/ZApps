@@ -1341,7 +1341,7 @@ mod tests {
         // 0x1004: cmp r1, #3                      E3510003
         // 0x1008: bhi 0x1028                      8A000006
         // 0x100c: add r2, pc, #4 (->0x1018)       E28F2004
-        // 0x1010: ldr r1, [r2, r1, lsl #2]        E7921111
+        // 0x1010: ldr r1, [r2, r1, lsl #2]        E7921101
         // 0x1014: add pc, r2, r1                  E082F001
         // 0x1018..0x1028: table entries 0x10,0x14,0x18,0x1c
         // 0x1028: add r0, r0, #1                  E2800001
@@ -1353,7 +1353,7 @@ mod tests {
             0xE351_0003,
             0x8A00_0006,
             0xE28F_2004,
-            0xE792_1111,
+            0xE792_1101,
             0xE082_F001,
             0x0000_0010,
             0x0000_0014,
@@ -1371,11 +1371,7 @@ mod tests {
             .iter()
             .filter(|e| e.kind == CfgEdgeKind::SwitchCase)
             .count();
-        assert_eq!(
-            cases, 4,
-            "edges: {:?} blocks: {:?}",
-            cfg.edges, cfg.blocks
-        );
+        assert_eq!(cases, 4, "edges: {:?}", cfg.edges);
         for block in &cfg.blocks {
             for insn in &block.insns {
                 assert!(
