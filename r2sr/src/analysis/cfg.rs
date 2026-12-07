@@ -949,9 +949,14 @@ fn try_resolve_switch_table(
                         && m.index.is_some()
                         && m.reg == rm
                         && m.width_bytes == 4
-                        && m.shift == 2
                 })
             })?;
+            // Register-offset load scaled by 4 (`lsl #2`); mem_op.shift is
+            // unset for ARM, so read the scale from the raw encoding.
+            let lw = u32::from_le_bytes(load.raw[..4].try_into().ok()?);
+            if (lw >> 25) & 1 != 1 || (lw >> 7) & 0x1F != 2 || (lw >> 5) & 0b11 != 0 {
+                return None;
+            }
             let load_idx = load.mem_op?.index?;
             let max_idx = window.iter().rev().find_map(|d| match d.cmp_imm {
                 Some((r, v)) if r == load_idx => Some(v),
