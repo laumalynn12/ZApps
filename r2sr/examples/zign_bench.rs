@@ -78,6 +78,23 @@ fn main() {
     let order_aligned = targets.len() == index.len() || targets.len() == index.len() + 1;
     let order_offset = targets.len().saturating_sub(index.len());
 
+    let mut db_sorted: Vec<_> = index.items().iter().collect();
+    db_sorted.sort_by_key(|i| i.addr);
+    let db_first: Vec<String> = db_sorted
+        .iter()
+        .take(10)
+        .map(|i| format!("{}@{:#x}", i.name, i.addr))
+        .collect();
+    let mut stripped_sorted: Vec<_> = stripped_items.iter().collect();
+    stripped_sorted.sort_by_key(|i| i.addr);
+    let stripped_first: Vec<String> = stripped_sorted
+        .iter()
+        .take(10)
+        .map(|i| format!("{}@{:#x}", i.name, i.addr))
+        .collect();
+    println!("[debug] db_first={db_first:?}");
+    println!("[debug] stripped_first={stripped_first:?}");
+
     let t4 = Instant::now();
     let (mut correct, mut wrong, mut missed, mut exact) = (0usize, 0usize, 0usize, 0usize);
     let mut debug_left = 3usize;
