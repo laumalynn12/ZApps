@@ -80,15 +80,8 @@ fn main() {
 
     let t4 = Instant::now();
     let (mut correct, mut wrong, mut missed, mut exact) = (0usize, 0usize, 0usize, 0usize);
+    let mut debug_left = 3usize;
     for (pos, target) in targets.iter().enumerate() {
-        let matches = index.find_matches(target, threshold, 1);
-        let Some(best) = matches.first() else {
-            missed += 1;
-            continue;
-        };
-        if best.score >= 0.999 {
-            exact += 1;
-        }
         let expected = if order_aligned {
             db_by_addr_order
                 .get(pos.wrapping_sub(order_offset))
@@ -96,6 +89,46 @@ fn main() {
         } else {
             by_addr.get(&target.addr)
         };
+        let matches = index.find_matches(target, threshold, 1);
+        let best = matches.first();
+        let is_correct = match (expected, best) {
+            (Some(name), Some(best)) => best.name.as_str() == name.as_str(),
+            (None, Some(best)) => db_names.contains(&best.name),
+            _ => false,
+        };
+        if !is_correct && debug_left > 0 {
+            debug_left -= 1;
+            let any = index.find_matches(target, 0.0, 1);
+            println!(
+                "[debug] target={}@{:#x} expected={:?} best={:?}",
+                target.name,
+                target.addr,
+                expected,
+                any.first()
+            );
+            if let Some(expected_name) = expected {
+                if let Some(exp_item) = index.items().iter().find(|i| &i.name == expected_name) {
+                    let mut shown = 0;
+                    for off in 0..target.bytes.len().min(exp_item.bytes.len()) {
+                        let m = target.mask[off] & exp_item.mask[off];
+                        if target.bytes[off] & m != exp_item.bytes[off] & m && shown < 8 {
+                            println!(
+                                "[debug] diff@{off:#x} target={:02x} cand={:02x} mask={:02x} graph_t={:?} graph_e={:?}",
+                                target.bytes[off], exp_item.bytes[off], m, target.graph, exp_item.graph
+                            );
+                            shown += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(best) = best else {
+            missed += 1;
+            continue;
+        };
+        if best.score >= 0.999 {
+            exact += 1;
+        }
         match expected {
             Some(name) if best.name.as_str() == name.as_str() => correct += 1,
             Some(_) => wrong += 1,
