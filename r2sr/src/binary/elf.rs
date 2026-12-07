@@ -1088,6 +1088,26 @@ impl ElfBinary {
                     });
                 }
             }
+            // Stripped libs have no mapping symbols left; the exidx
+            // target LSB still records each function's mode.
+            let exidx_range = self
+                .section_by_name(".ARM.exidx")
+                .map(|s| (s.addr, s.offset, s.size));
+            if let Some((exidx_addr, exidx_off, exidx_size)) = exidx_range {
+                if let Some(bytes) = slice_range(data, exidx_off, exidx_size) {
+                    for raw_va in exidx_entry_vas(bytes, exidx_addr, is_le) {
+                        self.arm_map.push(ArmMapEntry {
+                            va: raw_va & !1,
+                            mode: if raw_va & 1 != 0 {
+                                ArmMode::Thumb
+                            } else {
+                                ArmMode::Arm
+                            },
+                            priority: 1,
+                        });
+                    }
+                }
+            }
         }
         self.arm_map
             .sort_by(|a, b| a.va.cmp(&b.va).then(b.priority.cmp(&a.priority)));
@@ -2171,15 +2191,10 @@ impl ElfBinary {
         let text_end = self.text_end_va();
         if let Some(exidx) = self.section_by_name(".ARM.exidx") {
             if let Some(bytes) = slice_range(data, exidx.offset, exidx.size) {
-                let mut items = Vec::with_capacity(bytes.len() / 8);
-                let mut off = 0usize;
-                while off + 8 <= bytes.len() {
-                    let w0 = read_u32(bytes, off, self.is_le).unwrap_or(0);
-                    if let Some(va) = decode_prel31(exidx.addr + off as u64, w0) {
-                        items.push(va & !1);
-                    }
-                    off += 8;
-                }
+                let mut items: Vec<u64> = exidx_entry_vas(bytes, exidx.addr, self.is_le)
+                    .into_iter()
+                    .map(|va| va & !1)
+                    .collect();
                 items.sort_unstable();
                 items.dedup();
                 for i in 0..items.len() {
@@ -2765,6 +2780,19 @@ fn decode_prel31(entry_va: u64, word: u32) -> Option<u64> {
     }
     let signed = ((word as i32) << 1) >> 1;
     Some((entry_va as i64).wrapping_add(signed as i64) as u64)
+}
+
+fn exidx_entry_vas(bytes: &[u8], base_va: u64, is_le: bool) -> Vec<u64> {
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        let w0 = read_u32(bytes, off, is_le).unwrap_or(0);
+        if let Some(va) = decode_prel31(base_va + off as u64, w0) {
+            out.push(va);
+        }
+        off += 8;
+    }
+    out
 }
 
 fn parse_cie_fde_encoding(bytes: &[u8], start: usize, end: usize) -> Option<u8> {
@@ -4154,6 +4182,19 @@ mod tests {
         assert_eq!(unwinds[0].size, 0x100);
         assert_eq!(unwinds[1].va, 0x2000);
         assert_eq!(unwinds[1].size, 0x1f000);
+    }
+
+    #[test]
+    fn exidx_entry_vas_keep_thumb_bit() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x1001u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0x1FF8u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            exidx_entry_vas(&bytes, 0x1000, true),
+            vec![0x2001, 0x3000]
+        );
     }
 
     #[test]
