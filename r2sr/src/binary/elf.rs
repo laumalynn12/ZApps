@@ -1088,23 +1088,48 @@ impl ElfBinary {
                     });
                 }
             }
-            // Stripped libs have no mapping symbols left; the exidx
-            // target LSB still records each function's mode.
+            // Stripped libs have no mapping symbols left; probe each
+            // exidx function's prologue to recover its mode.
             let exidx_range = self
                 .section_by_name(".ARM.exidx")
                 .map(|s| (s.addr, s.offset, s.size));
+            let mut seeded_thumb = false;
             if let Some((exidx_addr, exidx_off, exidx_size)) = exidx_range {
                 if let Some(bytes) = slice_range(data, exidx_off, exidx_size) {
                     for raw_va in exidx_entry_vas(bytes, exidx_addr, is_le) {
+                        let va = raw_va & !1;
+                        let thumb = self.va_to_offset(va).and_then(|off| {
+                            data.get(off..off + 4)
+                                .map(|b| crate::arch::is_prologue_bytes(Arch::Arm, is_le, true, b))
+                        });
+                        let mode = if thumb == Some(true) {
+                            seeded_thumb = true;
+                            ArmMode::Thumb
+                        } else {
+                            ArmMode::Arm
+                        };
                         self.arm_map.push(ArmMapEntry {
-                            va: raw_va & !1,
-                            mode: if raw_va & 1 != 0 {
-                                ArmMode::Thumb
-                            } else {
-                                ArmMode::Arm
-                            },
+                            va,
+                            mode,
                             priority: 1,
                         });
+                    }
+                }
+            }
+            if !seeded_thumb {
+                if let Some(text) = self.section_by_name(".text") {
+                    if text.addr != 0 && text.size >= 4 {
+                        if let Ok(off) = usize::try_from(text.offset) {
+                            if let Some(b) = data.get(off..off + 4) {
+                                if crate::arch::is_prologue_bytes(Arch::Arm, is_le, true, b) {
+                                    self.arm_map.push(ArmMapEntry {
+                                        va: text.addr,
+                                        mode: ArmMode::Thumb,
+                                        priority: 1,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
