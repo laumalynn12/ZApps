@@ -129,7 +129,8 @@ fn main() {
         stripped_items.len() as f64 / gen_stripped_s.max(0.001)
     );
     println!(
-        "[stage] index_build_ms={index_ms:.2} match_ms={match_ms:.2} targets={} correct={correct} wrong={wrong} missed={missed} exact={exact} accuracy={accuracy:.1}%"
+        "[stage] index_build_ms={index_ms:.2} match_ms={match_ms:.2} targets={} correct={correct} wrong={wrong} missed={missed} exact={exact} accuracy={accuracy:.1}%",
+        targets.len()
     );
 
     if evaluated == 0 || accuracy < 80.0 {
