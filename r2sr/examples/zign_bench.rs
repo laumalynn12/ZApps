@@ -48,6 +48,27 @@ fn main() {
     let t2 = Instant::now();
     let stripped = AnalysisSession::open(stripped_path).expect("open stripped");
     stripped.run_enrichment();
+    {
+        let funcs = stripped.functions_arc();
+        println!(
+            "[debug] stripped discovery funcs={} first={:?}",
+            funcs.len(),
+            funcs
+                .iter()
+                .take(8)
+                .map(|f| format!("{:x}:{}:named={}", f.va, f.size, f.is_named))
+                .collect::<Vec<_>>()
+        );
+        for f in funcs.iter().take(3) {
+            let cfg = stripped.get_or_build_cfg(f.va);
+            println!(
+                "[debug] cfg {:x} blocks={} edges={}",
+                f.va,
+                cfg.blocks.len(),
+                cfg.edges.len()
+            );
+        }
+    }
     let stripped_items = generate_signatures(
         &stripped,
         &SignOptions {
