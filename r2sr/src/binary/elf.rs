@@ -1098,11 +1098,8 @@ impl ElfBinary {
                 if let Some(bytes) = slice_range(data, exidx_off, exidx_size) {
                     for raw_va in exidx_entry_vas(bytes, exidx_addr, is_le) {
                         let va = raw_va & !1;
-                        let thumb = self.va_to_offset(va).and_then(|off| {
-                            data.get(off..off + 4)
-                                .map(|b| crate::arch::is_prologue_bytes(Arch::Arm, is_le, true, b))
-                        });
-                        let mode = if thumb == Some(true) {
+                        let thumb = looks_like_thumb(data, self, va);
+                        let mode = if thumb {
                             seeded_thumb = true;
                             ArmMode::Thumb
                         } else {
@@ -1117,19 +1114,17 @@ impl ElfBinary {
                 }
             }
             if !seeded_thumb {
-                if let Some(text) = self.section_by_name(".text") {
-                    if text.addr != 0 && text.size >= 4 {
-                        if let Ok(off) = usize::try_from(text.offset) {
-                            if let Some(b) = data.get(off..off + 4) {
-                                if crate::arch::is_prologue_bytes(Arch::Arm, is_le, true, b) {
-                                    self.arm_map.push(ArmMapEntry {
-                                        va: text.addr,
-                                        mode: ArmMode::Thumb,
-                                        priority: 1,
-                                    });
-                                }
-                            }
-                        }
+                let text_addr = self
+                    .section_by_name(".text")
+                    .filter(|s| s.addr != 0 && s.size >= 4)
+                    .map(|s| s.addr);
+                if let Some(text_addr) = text_addr {
+                    if looks_like_thumb(data, self, text_addr) {
+                        self.arm_map.push(ArmMapEntry {
+                            va: text_addr,
+                            mode: ArmMode::Thumb,
+                            priority: 1,
+                        });
                     }
                 }
             }
@@ -2805,6 +2800,28 @@ fn decode_prel31(entry_va: u64, word: u32) -> Option<u64> {
     }
     let signed = ((word as i32) << 1) >> 1;
     Some((entry_va as i64).wrapping_add(signed as i64) as u64)
+}
+
+fn looks_like_thumb(data: &[u8], elf: &ElfBinary, va: u64) -> bool {
+    let Some(mut pos) = elf.va_to_offset(va) else {
+        return false;
+    };
+    let mut cur = va;
+    for _ in 0..8 {
+        let Some(slice) = data.get(pos..) else {
+            return false;
+        };
+        if crate::arch::is_prologue_bytes(Arch::Arm, elf.is_le, true, slice) {
+            return true;
+        }
+        let dec = crate::arch::decode_instruction_ex(Arch::Arm, cur, slice, elf.is_le, true);
+        if dec.decode_failed || dec.len == 0 {
+            return false;
+        }
+        pos += dec.len as usize;
+        cur = cur.saturating_add(dec.len as u64);
+    }
+    false
 }
 
 fn exidx_entry_vas(bytes: &[u8], base_va: u64, is_le: bool) -> Vec<u64> {
