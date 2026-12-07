@@ -50,6 +50,29 @@ fn main() {
     stripped.run_enrichment();
     {
         let funcs = stripped.functions_arc();
+        let interesting: Vec<String> = stripped
+            .elf
+            .sections
+            .iter()
+            .filter(|s| {
+                s.name.contains("exidx")
+                    || s.name.contains("extab")
+                    || s.name.contains("eh_frame")
+                    || s.name == ".text"
+            })
+            .map(|s| format!("{}@{:#x}+{:#x}", s.name, s.addr, s.size))
+            .collect();
+        println!(
+            "[debug] stripped arm_map_len={} arm_map_first={:?} sections={interesting:?}",
+            stripped.elf.arm_map.len(),
+            stripped
+                .elf
+                .arm_map
+                .iter()
+                .take(5)
+                .map(|e| format!("{:x}:{:?}", e.va, e.mode))
+                .collect::<Vec<_>>()
+        );
         println!(
             "[debug] stripped discovery funcs={} first={:?}",
             funcs.len(),
