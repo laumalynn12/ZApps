@@ -204,6 +204,17 @@ fn main() {
             );
             if let Some(expected_name) = expected {
                 if let Some(exp_item) = index.items().iter().find(|i| &i.name == expected_name) {
+                    println!(
+                        "[debug] cmp target_size={} exp_size={} tgraph={:?} egraph={:?} tbb={} ebb={} bscore={:.3} thash_eq={}",
+                        target.size,
+                        exp_item.size,
+                        target.graph,
+                        exp_item.graph,
+                        &target.bbhash[..8],
+                        &exp_item.bbhash[..8],
+                        r2sr::analysis::sign::bytes_score(target, exp_item),
+                        target.masked_hash() == exp_item.masked_hash()
+                    );
                     let mut shown = 0;
                     for off in 0..target.bytes.len().min(exp_item.bytes.len()) {
                         let m = target.mask[off] & exp_item.mask[off];
