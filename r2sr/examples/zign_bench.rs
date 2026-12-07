@@ -184,7 +184,7 @@ fn main() {
         }
     }
     let match_ms = t4.elapsed().as_secs_f64() * 1000.0;
-    let evaluated = correct + wrong;
+    let evaluated = targets.len();
     let accuracy = if evaluated > 0 {
         correct as f64 / evaluated as f64 * 100.0
     } else {
