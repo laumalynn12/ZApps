@@ -29,48 +29,44 @@ object ProotConfig {
 
     fun homeDir(context: Context): File = File(context.filesDir, "home")
 
-    // Shared home: guest /root, failsafe cwd, and the documents root.
+    fun ensureHomeDir(context: Context): File = homeDir(context).apply { mkdirs() }
+
+    // One-time: files made in the old shared guest home go to the active distro.
     @Synchronized
-    fun ensureSharedHome(context: Context, distro: Distro? = null): File {
-        val home = homeDir(context).apply { mkdirs() }
+    fun migrateSharedHomeToActiveDistro(context: Context) {
+        val marker = File(context.filesDir, ".rootfs-home-migrated")
+        if (marker.exists()) return
+        val home = homeDir(context)
+        if (!home.isDirectory) return
+        val active = DistroCatalogue.byId(DistroPrefs.activeDistroId(context))
+        val distro = active?.takeIf { isInstalled(context, it) }
+            ?: DistroCatalogue.all.firstOrNull { isInstalled(context, it) }
+            ?: return
         runCatching {
-            val profile = File(home, ".profile")
-            if (!profile.exists()) {
-                profile.writeText(
-                    "[ -f /etc/profile.d/00-zapp.sh ] && . /etc/profile.d/00-zapp.sh\n" +
-                        "[ -n \"\$BASH_VERSION\" ] && [ -f ~/.bashrc ] && . ~/.bashrc\n"
-                )
-            }
-            val bashrc = File(home, ".bashrc")
-            if (!bashrc.exists()) {
-                bashrc.writeText(
-                    "[ -f /etc/profile.d/00-zapp.sh ] && . /etc/profile.d/00-zapp.sh\n"
-                )
-            }
+            val guestRoot = File(rootfsDir(context, distro), "root").apply { mkdirs() }
+            copyMissing(home, guestRoot)
+            marker.writeText(distro.id)
         }
-        if (distro != null) {
-            val marker = File(context.filesDir, ".home-migrated-${distro.id}")
-            if (!marker.exists()) {
-                runCatching {
-                    val guestRoot = File(rootfsDir(context, distro), "root")
-                    if (guestRoot.isDirectory) copyMissing(guestRoot, home)
-                    marker.writeText(distro.id)
-                }
-            }
-        }
-        return home
     }
 
     private fun copyMissing(sourceDir: File, targetDir: File) {
         for (child in sourceDir.listFiles().orEmpty()) {
-            if (Files.isSymbolicLink(child.toPath())) continue
             val target = File(targetDir, child.name)
+            val targetExists = Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)
             when {
-                child.isDirectory -> {
-                    if (!target.exists()) target.mkdirs()
-                    if (target.isDirectory) copyMissing(child, target)
+                Files.isSymbolicLink(child.toPath()) -> if (!targetExists) runCatching {
+                    Files.createSymbolicLink(
+                        target.toPath(),
+                        Files.readSymbolicLink(child.toPath()),
+                    )
                 }
-                child.isFile && !target.exists() -> runCatching {
+                child.isDirectory -> {
+                    if (!targetExists) target.mkdirs()
+                    if (target.isDirectory && !Files.isSymbolicLink(target.toPath())) {
+                        copyMissing(child, target)
+                    }
+                }
+                child.isFile && !targetExists -> runCatching {
                     child.copyTo(target)
                     target.setExecutable(child.canExecute(), false)
                 }
@@ -159,9 +155,9 @@ object ProotConfig {
         cwd: String = "/root",
         bootCommand: String? = null,
     ): Array<String> {
+        migrateSharedHomeToActiveDistro(context)
         val rootfs = rootfsDir(context, distro).absolutePath
-        val home = ensureSharedHome(context, distro).absolutePath
-        val extraBinds = StorageBinds.map { "--bind=$it" } + "--bind=$home:/root"
+        val extraBinds = StorageBinds.map { "--bind=$it" }
         return arrayOf(
             "proot",
             "-L",
@@ -231,6 +227,7 @@ object ProotConfig {
         binds: List<String> = emptyList(),
         extraPath: List<String> = emptyList(),
     ): List<String> {
+        migrateSharedHomeToActiveDistro(context)
         val rootfs = rootfsDir(context, distro).absolutePath
         val path = (extraPath + GuestPath.split(':')).joinToString(":")
         val args = mutableListOf(
@@ -259,7 +256,6 @@ object ProotConfig {
             "--bind=$rootfs/proc/.sysctl_entry_cap_last_cap:/proc/sys/kernel/cap_last_cap",
         )
         StorageBinds.forEach { args += "--bind=$it" }
-        args += "--bind=${ensureSharedHome(context, distro).absolutePath}:/root"
         binds.forEach { args += "--bind=$it" }
         args += listOf(
             "/usr/bin/env",
@@ -287,6 +283,7 @@ object ProotConfig {
         extraPath: List<String> = emptyList(),
         extraEnv: List<String> = emptyList(),
     ): List<String> {
+        migrateSharedHomeToActiveDistro(context)
         val rootfs = rootfsDir(context, distro).absolutePath
         val path = (extraPath + GuestPath.split(':')).joinToString(":")
         val args = mutableListOf(
@@ -315,7 +312,6 @@ object ProotConfig {
             "--bind=$rootfs/proc/.sysctl_entry_cap_last_cap:/proc/sys/kernel/cap_last_cap",
         )
         StorageBinds.forEach { args += "--bind=$it" }
-        args += "--bind=${ensureSharedHome(context, distro).absolutePath}:/root"
         binds.forEach { args += "--bind=$it" }
         args += listOf(
             "/usr/bin/env",
@@ -384,7 +380,6 @@ object ProotConfig {
                 }
             }
         }
-        ensureSharedHome(context, distro)
     }
 
     fun registerAndroidIds(context: Context, distro: Distro) {

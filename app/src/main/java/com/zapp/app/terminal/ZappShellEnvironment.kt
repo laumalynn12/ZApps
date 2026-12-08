@@ -21,7 +21,7 @@ object ZappShellEnvironment {
         return env.toTypedArray()
     }
 
-    // Default working directory for a new session: shared home.
+    // Default working directory for a new session: home.
     fun defaultCwd(context: Context): String {
         val home = ProotConfig.homeDir(context)
         runCatching { home.mkdirs() }
