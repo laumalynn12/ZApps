@@ -31,6 +31,7 @@ class TerminalFragment : Fragment() {
     private var bound = false
     private var currentHandle: String? = null
     private var extraKeysView: ExtraKeysView? = null
+    private var viewClient: ZappTerminalViewClient? = null
     private var backCallback: OnBackPressedCallback? = null
 
     private val sessionListener = object : TerminalService.SessionEventListener {
@@ -118,11 +119,12 @@ class TerminalFragment : Fragment() {
         // before any session can attach.
         val terminalView = b.terminalView
         terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
-        terminalView.setTerminalViewClient(
-            ZappTerminalViewClient(requireContext(), terminalView) { toggleSoftKeyboard() },
-        )
+        val client = ZappTerminalViewClient(requireContext(), terminalView) { toggleSoftKeyboard() }
+        viewClient = client
+        terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
         setupExtraKeys(b, terminalView)
+        client.extraKeysView = extraKeysView
 
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
@@ -141,7 +143,9 @@ class TerminalFragment : Fragment() {
         val svc = service
         val current = currentHandle?.let { svc?.getSession(it) } ?: svc?.getCurrentSession()
         if (current != null) showSession(current)
-        binding?.terminalView?.requestFocus()
+        val terminalView = binding?.terminalView ?: return
+        terminalView.requestFocus()
+        terminalView.postDelayed({ showSoftKeyboard() }, 200)
     }
 
     override fun onPause() {
@@ -159,6 +163,10 @@ class TerminalFragment : Fragment() {
         } else {
             (activity as? MainActivity)?.setMenuButtonVisible(false)
             backCallback?.isEnabled = true
+            binding?.terminalView?.let { view ->
+                view.requestFocus()
+                view.postDelayed({ showSoftKeyboard() }, 200)
+            }
         }
     }
 
@@ -170,6 +178,7 @@ class TerminalFragment : Fragment() {
         service?.removeListener(sessionListener)
         service = null
         extraKeysView = null
+        viewClient = null
         binding = null
         super.onDestroyView()
     }
@@ -240,16 +249,20 @@ class TerminalFragment : Fragment() {
         val keysView = b.extraKeysView
         extraKeysView = keysView
         keysView.setExtraKeysViewClient(TerminalExtraKeys(terminalView))
-        val info = runCatching {
-            // Style "default".
+        val info = try {
             ExtraKeysInfo(
                 DEFAULT_EXTRA_KEYS,
                 "default",
                 ExtraKeysConstants.CONTROL_CHARS_ALIASES,
             )
-        }.getOrNull()
+        } catch (e: Exception) {
+            android.util.Log.e("TerminalFragment", "Extra keys parse failed", e)
+            return
+        }
         val heightPx = (resources.displayMetrics.density * 96).toInt()
-        if (info != null) keysView.reload(info, heightPx.toFloat())
+        keysView.layoutParams = keysView.layoutParams.apply { height = heightPx }
+        keysView.requestLayout()
+        keysView.reload(info, heightPx.toFloat())
     }
 
     // --- session list ---------------------------------------------------
@@ -270,14 +283,24 @@ class TerminalFragment : Fragment() {
 
     private fun toggleSoftKeyboard() {
         val view = binding?.terminalView ?: return
+        view.requestFocus()
+        val imeVisible = ViewCompat.getRootWindowInsets(view)
+            ?.isVisible(WindowInsetsCompat.Type.ime()) == true
         val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
-        if (imm.isActive(view)) {
+        if (imeVisible) {
             imm.hideSoftInputFromWindow(view.windowToken, 0)
         } else {
-            view.requestFocus()
-            imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            view.post { imm.showSoftInput(view, 0) }
         }
+    }
+
+    private fun showSoftKeyboard() {
+        val view = binding?.terminalView ?: return
+        view.requestFocus()
+        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            ?: return
+        view.post { imm.showSoftInput(view, 0) }
     }
 
     private fun hideSoftKeyboard() {
@@ -292,7 +315,7 @@ class TerminalFragment : Fragment() {
 
         // Default extra-keys layout, two rows.
         const val DEFAULT_EXTRA_KEYS =
-            "[['ESC','/',{key: '-', popup: '|'},'HOME','UP','END','PGUP'], " +
-                "['TAB','CTRL','ALT','LEFT','DOWN','RIGHT','PGDN']]"
+            "[[\"ESC\",\"/\",{\"key\": \"-\", \"popup\": \"|\"},\"HOME\",\"UP\",\"END\",\"PGUP\"], " +
+                "[\"TAB\",\"CTRL\",\"ALT\",\"LEFT\",\"DOWN\",\"RIGHT\",\"PGDN\"]]"
     }
 }
