@@ -1633,6 +1633,8 @@ fn eval_const_expr(
                 UnaryOp::Zxt16 => Some(v & 0xFFFF),
                 UnaryOp::Zxt32 => Some(v & 0xFFFF_FFFF),
                 UnaryOp::Sxt32 => Some(((v as u32 as i32) as i64) as u64),
+                UnaryOp::Clz => Some(v.leading_zeros() as u64),
+                UnaryOp::Clz32 => Some((v as u32).leading_zeros() as u64),
                 _ => None,
             }
         }

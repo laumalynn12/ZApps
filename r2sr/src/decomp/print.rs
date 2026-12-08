@@ -569,8 +569,10 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 UnaryOp::Zxt8 => out.push_str("(uint8_t)"),
                 UnaryOp::Zxt16 => out.push_str("(uint16_t)"),
                 UnaryOp::Zxt32 => out.push_str("(uint32_t)"),
+                UnaryOp::Clz => out.push_str("__builtin_clzll"),
+                UnaryOp::Clz32 => out.push_str("__builtin_clz"),
             }
-            let need_paren = !inner.is_trivial_atom();
+            let need_paren = !inner.is_trivial_atom() || matches!(op, UnaryOp::Clz | UnaryOp::Clz32);
             if need_paren {
                 out.push('(');
             }

@@ -175,6 +175,8 @@ pub enum UnaryOp {
     Zxt8,
     Zxt16,
     Zxt32,
+    Clz,
+    Clz32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

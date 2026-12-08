@@ -1146,6 +1146,29 @@ where
                     }
                 }
             }
+            "clz" if ops.len() >= 2 => {
+                if let (Some((rd, rd_bits)), Some(src)) =
+                    (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
+                {
+                    if rd < 31 {
+                        let uop = if rd_bits == 32 {
+                            UnaryOp::Clz32
+                        } else {
+                            UnaryOp::Clz
+                        };
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: LVal::Reg {
+                                reg: rd,
+                                bits: rd_bits,
+                            },
+                            src: Expr::Unary(uop, Box::new(src)),
+                            ty: ValType::from_bits(rd_bits, false),
+                        });
+                    }
+                    return;
+                }
+            }
             "mvn" | "neg" | "negs" if ops.len() >= 2 => {
                 if let (Some((rd, rd_bits)), Some(src)) =
                     (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
@@ -1200,7 +1223,8 @@ where
                 }
             }
             "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "lsl" | "lsr"
-            | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull" | "smnegl"
+            | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull" | "smnegl" | "bic" | "bics"
+            | "orn" | "eon"
                 if ops.len() >= 3 =>
             {
                 if let (Some((rd, rd_bits)), Some(lhs), Some(rhs)) = (
@@ -1211,9 +1235,9 @@ where
                     let (bin_op, signed, out_bits) = match mn.as_str() {
                         "add" | "adds" => (BinOp::Add, true, rd_bits),
                         "sub" | "subs" => (BinOp::Sub, true, rd_bits),
-                        "and" | "ands" => (BinOp::And, false, rd_bits),
-                        "orr" => (BinOp::Or, false, rd_bits),
-                        "eor" => (BinOp::Xor, false, rd_bits),
+                        "and" | "ands" | "bic" | "bics" => (BinOp::And, false, rd_bits),
+                        "orr" | "orn" => (BinOp::Or, false, rd_bits),
+                        "eor" | "eon" => (BinOp::Xor, false, rd_bits),
                         "lsl" => (BinOp::Shl, false, rd_bits),
                         "lsr" => (
                             if rd_bits == 32 {
@@ -1246,6 +1270,12 @@ where
                     };
                     let expr = if mn == "orr" && matches!(lhs, Expr::Imm(0)) {
                         rhs_with_shift
+                    } else if matches!(mn.as_str(), "bic" | "bics" | "orn" | "eon") {
+                        Expr::Binary(
+                            bin_op,
+                            Box::new(lhs),
+                            Box::new(Expr::Unary(UnaryOp::BitNot, Box::new(rhs_with_shift))),
+                        )
                     } else if mn == "smnegl" {
                         Expr::Unary(
                             UnaryOp::Neg,
@@ -1269,7 +1299,7 @@ where
                             ty: ValType::from_bits(out_bits, signed),
                         });
                     }
-                    if matches!(mn.as_str(), "adds" | "subs" | "ands") {
+                    if matches!(mn.as_str(), "adds" | "subs" | "ands" | "bics") {
                         let target_cmp = if rd < 31 {
                             Expr::Reg {
                                 reg: rd,
@@ -1353,6 +1383,100 @@ where
                             },
                             src: shifted,
                             ty: ValType::from_bits(rd_bits, false),
+                        });
+                        return;
+                    }
+                }
+            }
+            "bfi" | "bfxil" if ops.len() >= 4 => {
+                if let (Some((rd, rd_bits)), Some(rn), Some(lsb), Some(width)) = (
+                    parse_a64_reg_bits(ops[0]),
+                    operand_to_expr(ops[1]),
+                    parse_imm_u64(ops[2]),
+                    parse_imm_u64(ops[3]),
+                ) {
+                    if rd < 31 && width > 0 && width <= 64 && lsb < 64 {
+                        if let Some(old_rd) = operand_to_expr(ops[0]) {
+                            let mask = if width >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << width) - 1
+                            };
+                            let field = mask.wrapping_shl(lsb as u32);
+                            let kept = Expr::Binary(
+                                BinOp::And,
+                                Box::new(old_rd),
+                                Box::new(Expr::Unary(UnaryOp::BitNot, Box::new(Expr::Imm(field)))),
+                            );
+                            let masked = if mask == u64::MAX {
+                                rn
+                            } else {
+                                Expr::Binary(BinOp::And, Box::new(rn), Box::new(Expr::Imm(mask)))
+                            };
+                            let inserted = if lsb > 0 {
+                                Expr::Binary(BinOp::Shl, Box::new(masked), Box::new(Expr::Imm(lsb)))
+                            } else {
+                                masked
+                            };
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: LVal::Reg {
+                                    reg: rd,
+                                    bits: rd_bits,
+                                },
+                                src: Expr::Binary(BinOp::Or, Box::new(kept), Box::new(inserted)),
+                                ty: ValType::from_bits(rd_bits, false),
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+            "sbfiz" if ops.len() >= 4 => {
+                if let (Some((rd, rd_bits)), Some(rn), Some(lsb), Some(width)) = (
+                    parse_a64_reg_bits(ops[0]),
+                    operand_to_expr(ops[1]),
+                    parse_imm_u64(ops[2]),
+                    parse_imm_u64(ops[3]),
+                ) {
+                    if rd < 31 && width > 0 && width <= 64 && lsb < 64 {
+                        let d = rd_bits as u64;
+                        let sexted = match width {
+                            8 => Expr::Unary(UnaryOp::Sxt8, Box::new(rn)),
+                            16 => Expr::Unary(UnaryOp::Sxt16, Box::new(rn)),
+                            32 => Expr::Unary(UnaryOp::Sxt32, Box::new(rn)),
+                            w if w < d => {
+                                let sh = d - w;
+                                let shift_op = if rd_bits == 32 {
+                                    BinOp::AShr32
+                                } else {
+                                    BinOp::AShr64
+                                };
+                                Expr::Binary(
+                                    shift_op,
+                                    Box::new(Expr::Binary(
+                                        BinOp::Shl,
+                                        Box::new(rn),
+                                        Box::new(Expr::Imm(sh)),
+                                    )),
+                                    Box::new(Expr::Imm(sh)),
+                                )
+                            }
+                            _ => rn,
+                        };
+                        let src = if lsb > 0 {
+                            Expr::Binary(BinOp::Shl, Box::new(sexted), Box::new(Expr::Imm(lsb)))
+                        } else {
+                            sexted
+                        };
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: LVal::Reg {
+                                reg: rd,
+                                bits: rd_bits,
+                            },
+                            src,
+                            ty: ValType::from_bits(rd_bits, true),
                         });
                         return;
                     }

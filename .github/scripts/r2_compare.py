@@ -9,6 +9,7 @@ coverage and r2sr asm(...) fallback rate. Report-only: exits nonzero only
 when a tool fails to produce usable output.
 """
 import argparse
+import bisect
 import json
 import re
 import subprocess
@@ -184,11 +185,25 @@ def main():
     mn_ok = sum(1 for va in both if mn_equal(va))
     mn_alias = sum(1 for va in both if r2sr_sampled[va][1] != r2_insns[va][1] and mn_equal(va))
     mn_pct = (mn_ok / len(both) * 100.0) if both else 100.0
+    def ops_equal(va):
+        a = r2sr_sampled[va]
+        b = r2_insns[va]
+        if norm_ops(a[2]) == norm_ops(b[2]):
+            return True
+        # r2 resolves RIP-relative operands to absolute addresses.
+        ma = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-f]+)\]", a[2].lower())
+        mb = re.fullmatch(
+            r"(?:qword|dword|word|byte)?\s*(?:ptr\s*)?\[(0x[0-9a-f]+)\]", b[2].lower().strip()
+        )
+        if ma and mb:
+            disp = int(ma.group(2), 16) * (1 if ma.group(1) == "+" else -1)
+            return va + a[0] + disp == int(mb.group(1), 16)
+        return False
+
     op_ok = sum(
         1
         for va in both
-        if r2sr_sampled[va][1] == r2_insns[va][1]
-        and norm_ops(r2sr_sampled[va][2]) == norm_ops(r2_insns[va][2])
+        if r2sr_sampled[va][1] == r2_insns[va][1] and ops_equal(va)
     )
     op_pct = (op_ok / len(both) * 100.0) if both else 100.0
 
@@ -206,6 +221,40 @@ def main():
         f"only-r2 present in r2sr linear dump (extent diff)={r2_in_linear}, "
         f"only-r2 not decoded by r2sr anywhere={len(only_r2_all) - r2_in_linear}"
     )
+
+    # Function-extent diagnostic: does r2's af extent exceed r2sr's known
+    # function end? Gap-fill means r2sr size is too small; crossing the next
+    # known function start means r2 merged adjacent functions.
+    _rc, list_text = run([args.pseudo_bin, args.so, "--list"])
+    bounds = sorted((f["va"], f["end"]) for f in parse_pseudo_dump(list_text))
+    bound_vas = [b[0] for b in bounds]
+    ext_gap = ext_cross = ext_insns = 0
+    ext_samples = []
+    for f in sampled:
+        ops = r2_per_func.get(f["va"])
+        if not ops:
+            continue
+        r2_end = max(v + ln for v, (ln, _m, _o) in ops.items())
+        if r2_end <= f["end"]:
+            continue
+        extra = sum(1 for v in ops if v >= f["end"])
+        idx = bisect.bisect_right(bound_vas, f["va"])
+        nxt = bounds[idx][0] if idx < len(bounds) else None
+        if nxt is not None and r2_end > nxt:
+            ext_cross += 1
+        else:
+            ext_gap += 1
+            ext_insns += extra
+        if len(ext_samples) < 8:
+            ext_samples.append(
+                f"{f['va']:#x} r2sr_end={f['end']:#x} r2_end={r2_end:#x} next={nxt if nxt is None else hex(nxt)} extra_insns={extra}"
+            )
+    lines.append(
+        f"- extent: r2 extends beyond r2sr end in {ext_gap + ext_cross} functions "
+        f"(gap-fill={ext_gap} insns={ext_insns}, cross-next={ext_cross})"
+    )
+    for s in ext_samples:
+        lines.append(f"  - {s}")
     lines.append("")
 
     only_r2sr = sorted(set(r2sr_sampled) - set(r2_insns))[:10]
@@ -230,7 +279,7 @@ def main():
         lines.append("- none")
 
     def is_annotation(mn, r2_ops):
-        if re.search(r"\b(sym|obj|str|fcn|loc|reloc|method|case)\.", r2_ops):
+        if re.search(r"\b(sym|obj|str|fcn|loc|reloc|method|case|class)\.", r2_ops):
             return True
         if "[var_" in r2_ops:
             return True
@@ -248,7 +297,7 @@ def main():
             continue
         if r2sr_sampled[va][1] != r2_insns[va][1]:
             continue  # alias pair, already counted in the mnemonic line
-        if norm_ops(r2sr_sampled[va][2]) == norm_ops(r2_insns[va][2]):
+        if ops_equal(va):
             continue
         if is_annotation(r2sr_sampled[va][1], r2_insns[va][2]):
             op_annotation += 1

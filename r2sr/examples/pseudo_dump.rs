@@ -5,14 +5,18 @@ use std::env;
 fn main() {
     let args: Vec<String> = env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("Usage: pseudo_dump <so_path> [--limit N | --sample N]");
+        eprintln!("Usage: pseudo_dump <so_path> [--limit N | --sample N | --list]");
         std::process::exit(2);
     };
     let mut limit = usize::MAX;
     let mut sample = 0usize;
+    let mut list_only = false;
     let mut i = 2;
     while i < args.len() {
-        if args[i] == "--limit" {
+        if args[i] == "--list" {
+            list_only = true;
+            i += 1;
+        } else if args[i] == "--limit" {
             if let Some(v) = args.get(i + 1) {
                 limit = v.parse().unwrap_or(usize::MAX);
             }
@@ -60,6 +64,10 @@ fn main() {
         taken += 1;
         let name = f.display_name(&session.mmap, &session.elf, &mut scratch);
         println!("<<<FUNC 0x{:x} 0x{:x} {}", f.va, f.va + f.size, name);
+        if list_only {
+            println!("<<<END");
+            continue;
+        }
         match session.decompile_function(f.va, 0) {
             Ok(code) => print!("{code}"),
             Err(e) => println!("// decompile error: {e}"),
