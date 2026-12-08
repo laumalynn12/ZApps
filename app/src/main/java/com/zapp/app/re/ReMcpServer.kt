@@ -45,6 +45,8 @@ class ReMcpServer(
         fun inspectDataflowText(targetVa: Long): String
         fun decompileFunctionText(targetVa: Long, addrComments: Boolean = false): String
         fun offsetToVaText(fileOffset: Long): String
+        fun queryDwarfFunctionsText(query: String, offset: Int, limit: Int): String
+        fun lookupDwarfLineText(targetVa: Long): String
     }
 
     data class McpServerConfig(
@@ -607,6 +609,17 @@ class ReMcpServer(
                         ?: return toolResult("Invalid or missing 'file_offset'", isError = true)
                     backend.offsetToVaText(off)
                 }
+                "query_dwarf_functions" -> {
+                    val q = args["query"]?.toString().orEmpty()
+                    val off = asInt(args["offset"], 0).coerceAtLeast(0)
+                    val lim = asInt(args["limit"], 100).coerceIn(1, 200)
+                    backend.queryDwarfFunctionsText(q, off, lim)
+                }
+                "lookup_dwarf_line" -> {
+                    val va = parseVaArg(args["va"] ?: args["address"])
+                        ?: return toolResult("Invalid or missing 'va' address", isError = true)
+                    backend.lookupDwarfLineText(va)
+                }
                 else -> return toolResult("Unknown tool: $name", isError = true)
             }
             toolResult(text, isError = false)
@@ -742,6 +755,24 @@ class ReMcpServer(
                 "file_offset" to mapOf("type" to "string", "description" to "File offset in hex (e.g. 0x1000)"),
             ),
             required = listOf("file_offset"),
+        ),
+        toolSchema(
+            name = "query_dwarf_functions",
+            desc = "Search DWARF subprograms (name, address range, declaration file:line). Empty when the binary has no DWARF.",
+            props = mapOf(
+                "query" to mapOf("type" to "string", "description" to "Function name substring or hex VA"),
+                "offset" to mapOf("type" to "integer"),
+                "limit" to mapOf("type" to "integer"),
+            ),
+            required = emptyList(),
+        ),
+        toolSchema(
+            name = "lookup_dwarf_line",
+            desc = "Map a VA to its DWARF source location (file:line:column and containing DWARF function).",
+            props = mapOf(
+                "va" to mapOf("type" to "string", "description" to "Address to map (hex e.g. 0x12340)"),
+            ),
+            required = listOf("va"),
         ),
     )
 
@@ -919,6 +950,12 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
             appendLine("Functions: ${s.functionCount}")
             appendLine("Symbols total: ${s.symbolCount}")
             appendLine("Entry VA: ${s.entryVaHex}")
+            val dwarf = session.getDwarfSummary()
+            if (dwarf != null && dwarf.hasDwarf) {
+                appendLine("DWARF: ${dwarf.cuCount} CUs, ${dwarf.functionCount} functions, ${dwarf.lineRowCount} line rows, ${dwarf.fileCount} files")
+            } else {
+                appendLine("DWARF: none")
+            }
         }
     }
 
@@ -1045,6 +1082,24 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
         val va = session.offsetToVa(fileOffset)
             ?: return "Offset ${ReTsvParser.formatHex(fileOffset)} does not map to any loaded VA"
         return "${ReTsvParser.formatHex(fileOffset)} -> ${ReTsvParser.formatHex(va)}"
+    }
+
+    override fun queryDwarfFunctionsText(query: String, offset: Int, limit: Int): String {
+        val res = session.queryDwarfFunctions(query, offset, limit)
+        return buildString {
+            appendLine("DWARF functions (total=${res.totalCount}, showing=${res.items.size}, offset=$offset):")
+            for (fn in res.items) {
+                val loc = if (fn.location.isNotEmpty()) "\t${fn.location}" else ""
+                appendLine("${fn.vaHex}\t${fn.name}$loc\tend=${fn.endHex}")
+            }
+        }
+    }
+
+    override fun lookupDwarfLineText(targetVa: Long): String {
+        val loc = session.lookupDwarfLine(targetVa)
+            ?: return "No DWARF line info at ${ReTsvParser.formatHex(targetVa)}"
+        val fn = if (loc.functionName.isNotEmpty()) " in ${loc.functionName}" else ""
+        return "${ReTsvParser.formatHex(targetVa)} -> ${loc.file}:${loc.line}:${loc.column}$fn"
     }
 }
 

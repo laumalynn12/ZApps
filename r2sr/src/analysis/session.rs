@@ -12,6 +12,7 @@ use crate::analysis::xrefs::{
 };
 use crate::arch::{decode_instruction_ex, DecodedInsn};
 use crate::binary::demangle::DemangleScratch;
+use crate::binary::dwarf::{DwarfInfo, DwarfSections};
 use crate::binary::elf::{
     demangle_raw_with_scratch, Arch, ArmMode, ElfBinary, SymbolInfo, SymbolKind,
 };
@@ -69,6 +70,8 @@ pub struct AnalysisSession {
     // `lookup_symbol_aliases` read it), and building it in open() costs
     // ~15 ms of CPU against the <100 ms open budget.
     symbol_va_index: OnceLock<Vec<(u64, u32)>>,
+    // Lazily parsed on first DWARF query (absent on stripped binaries, then cheap).
+    dwarf: OnceLock<DwarfInfo>,
     is_enriched: AtomicBool,
     enrich_started: AtomicBool,
     cfg_cache: Mutex<VecDeque<(u64, Arc<FunctionCfg>)>>,
@@ -181,6 +184,7 @@ impl AnalysisSession {
             strings,
             functions: RwLock::new(Arc::new(final_funcs)),
             symbol_va_index: OnceLock::new(),
+            dwarf: OnceLock::new(),
             is_enriched: AtomicBool::new(eager_enrich),
             enrich_started: AtomicBool::new(eager_enrich),
             cfg_cache: Mutex::new(VecDeque::with_capacity(CFG_CACHE_CAP)),
@@ -198,6 +202,87 @@ impl AnalysisSession {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// DWARF info, parsed lazily on first use and cached for the session.
+    pub fn dwarf_info(&self) -> &DwarfInfo {
+        self.dwarf.get_or_init(|| {
+            let secs = DwarfSections::from_elf(&self.mmap, &self.elf);
+            DwarfInfo::parse_sections(&secs, self.elf.is_le)
+        })
+    }
+
+    pub fn dwarf_summary_tsv(&self) -> String {
+        let d = self.dwarf_info();
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            d.has_dwarf as u8,
+            d.cus.len(),
+            d.functions.len(),
+            d.line_row_count(),
+            d.files.len()
+        )
+    }
+
+    pub fn query_dwarf_functions_tsv(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> String {
+        let d = self.dwarf_info();
+        let needle = query.trim().to_ascii_lowercase();
+        let needle_bytes = needle.as_bytes();
+        let check_hex = is_hex_query(needle_bytes);
+        let mut total = 0usize;
+        let mut out = String::new();
+        let mut rows: Vec<String> = Vec::new();
+        for f in &d.functions {
+            let hit = needle_bytes.is_empty()
+                || f.name.to_ascii_lowercase().contains(&needle)
+                || (check_hex && va_contains_hex_lower(f.va, needle_bytes));
+            if !hit {
+                continue;
+            }
+            if total >= offset && rows.len() < limit {
+                let location = if f.file.is_empty() {
+                    String::new()
+                } else if f.line > 0 {
+                    format!("{}:{}", f.file, f.line)
+                } else {
+                    f.file.clone()
+                };
+                rows.push(format!(
+                    "{}\t{}\t0x{:X}\t0x{:X}",
+                    sanitize(&f.name),
+                    sanitize(&location),
+                    f.va,
+                    f.end
+                ));
+            }
+            total += 1;
+        }
+        let _ = writeln!(&mut out, "{total}");
+        for row in rows {
+            out.push_str(&row);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn lookup_dwarf_line_tsv(&self, va: u64) -> String {
+        let d = self.dwarf_info();
+        let Some((file, line, col)) = d.line_for(va) else {
+            return String::new();
+        };
+        let func = d.function_at(va).map(|f| f.name.as_str()).unwrap_or("");
+        format!(
+            "{}\t{}\t{}\t{}\n",
+            sanitize(file),
+            line,
+            col,
+            sanitize(func)
+        )
     }
 
     #[inline]
@@ -874,6 +959,7 @@ impl AnalysisSession {
         let mut adrp_pages: [Option<(u64, usize)>; 32] = [None; 32];
         let mut arm_pic = ArmPicState::new();
         let mut scratch = DemangleScratch::default();
+        let mut prev_dwarf_loc: Option<(String, u32)> = None;
         let mut lines = Vec::with_capacity(count);
         let mut pos = 0usize;
         let max_count = count.clamp(1, 250);
@@ -991,6 +1077,30 @@ impl AnalysisSession {
                         fn_start.display_name(&self.mmap, &self.elf, &mut scratch)
                     );
                 }
+            }
+
+            // DWARF source location, annotated only where it changes.
+            let dwarf_loc = if self.dwarf_info().has_dwarf {
+                self.dwarf_info()
+                    .line_for(cur_va)
+                    .map(|(file, line, col)| (file.to_string(), line, col))
+            } else {
+                None
+            };
+            match &dwarf_loc {
+                Some((file, line, col)) => {
+                    let key = (file.clone(), *line);
+                    if prev_dwarf_loc.as_ref() != Some(&key) {
+                        let loc = format!("{file}:{line}:{col}");
+                        if comment.is_empty() {
+                            comment = loc;
+                        } else {
+                            comment = format!("{comment} ; {loc}");
+                        }
+                        prev_dwarf_loc = Some(key);
+                    }
+                }
+                None => prev_dwarf_loc = None,
             }
 
             lines.push(format!(

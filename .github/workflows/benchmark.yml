@@ -118,6 +118,55 @@ jobs:
           fi
           (cd r2sr && cargo run --release --quiet --example bench_so -- "$BENCH_SO" "${extra[@]}")
 
+      - name: DWARF accuracy check (r2sr vs llvm-dwarfdump)
+        run: |
+          set -euo pipefail
+          (cd r2sr && cargo build --release --example dwarf_check)
+          r2sr_bin="r2sr/target/release/examples/dwarf_check"
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          dwarfdump="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-dwarfdump"
+          if [ ! -x "$dwarfdump" ]; then dwarfdump="$(command -v llvm-dwarfdump || true)"; fi
+          test -n "$dwarfdump" && test -x "$dwarfdump" || { echo "llvm-dwarfdump missing"; exit 1; }
+
+          mkdir -p /tmp/dwarf_fixture
+          cat > /tmp/dwarf_fixture/t.c <<'EOF'
+          #include <stddef.h>
+          static const char *kBanner = "ZAppsDwarfBanner_Long_Enough";
+          __attribute__((noinline)) static int helper_calc(int a, int b) {
+              if (a > b) return a * 3 + 7;
+              return b - a + 1;
+          }
+          __attribute__((visibility("default"))) const char *entry_func(int x) {
+              int v = helper_calc(x, 12);
+              return (v & 1) ? kBanner : "SecondTargetString_XrefCheck";
+          }
+          EOF
+
+          gcc -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_x86_64_d5.so /tmp/dwarf_fixture/t.c
+          gcc -g3 -gdwarf-4 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_x86_64_d4.so /tmp/dwarf_fixture/t.c
+          clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          if [ -x "$clang" ]; then
+            "$clang" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_aarch64_d5.so /tmp/dwarf_fixture/t.c
+          fi
+
+          for so in /tmp/dwarf_fixture/*.so; do
+            [ -f "$so" ] || continue
+            echo "=== DWARF fixture $so ==="
+            python3 .github/scripts/dwarf_compare.py --so "$so" --source /tmp/dwarf_fixture/t.c --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin"
+          done
+
+          if [ -n "${BENCH_SO:-}" ] && [ -f "${BENCH_SO:-}" ]; then
+            echo "=== DWARF bench asset $BENCH_SO ==="
+            readelf_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            if [ ! -x "$readelf_bin" ]; then readelf_bin="$(command -v llvm-readelf || true)"; fi
+            if [ -n "$readelf_bin" ] && [ -x "$readelf_bin" ]; then
+              "$readelf_bin" -S "$BENCH_SO" | grep -i debug || echo "(no debug sections in bench binary)"
+            fi
+            "$r2sr_bin" "$BENCH_SO" > /tmp/dwarf_fixture/bench_out.txt
+            head -5 /tmp/dwarf_fixture/bench_out.txt
+            python3 .github/scripts/dwarf_compare.py --so "$BENCH_SO" --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin" --r2sr-out /tmp/dwarf_fixture/bench_out.txt
+          fi
+
       - name: Cleanup extracted target binary
         if: always()
         run: rm -rf /tmp/bench_target

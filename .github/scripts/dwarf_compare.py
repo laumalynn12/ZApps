@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Accuracy gate: r2sr DWARF output vs llvm-dwarfdump oracle.
+
+Runs the r2sr dwarf_check example on a .so, parses DW_TAG_subprogram
+{name, low_pc/entry_pc} pairs out of `llvm-dwarfdump --debug-info`, and
+fails when any oracle entry is missing from r2sr's set. With --source,
+also verifies that r2sr line lookups at known function addresses return
+the declaration line from the generated source file.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+
+def run(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def parse_r2sr(text):
+    funcs = set()
+    summary_has = None
+    for line in text.splitlines():
+        if line.startswith("SUMMARY\t"):
+            m = re.search(r"has=(\d)", line)
+            summary_has = int(m.group(1)) if m else None
+        elif line.startswith("FUNC\t"):
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                try:
+                    funcs.add((parts[3], int(parts[1], 16)))
+                except ValueError:
+                    pass
+    return summary_has, funcs
+
+
+def parse_dwarfdump(text):
+    oracle = {}
+    cur_tag = None
+    cur_name = None
+    cur_va = None
+
+    def flush():
+        if cur_tag == "DW_TAG_subprogram" and cur_name and cur_va is not None:
+            oracle.setdefault(cur_name, set()).add(cur_va)
+
+    die_re = re.compile(r"^0x[0-9a-fA-F]+:\s+(DW_TAG_\w+)")
+    name_re = re.compile(r'DW_AT_name\s+\("((?:[^"\\]|\\.)*)"\)')
+    pc_re = re.compile(r"DW_AT_(?:low_pc|entry_pc)\s+\((0x[0-9a-fA-F]+)\)")
+    for line in text.splitlines():
+        m = die_re.match(line)
+        if m:
+            flush()
+            cur_tag = m.group(1)
+            cur_name = None
+            cur_va = None
+            continue
+        if cur_tag != "DW_TAG_subprogram":
+            continue
+        m = name_re.search(line)
+        if m:
+            cur_name = m.group(1)
+        m = pc_re.search(line)
+        if m:
+            cur_va = int(m.group(1), 16)
+    flush()
+    return oracle
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--so", required=True)
+    ap.add_argument("--dwarfdump", required=True)
+    ap.add_argument("--r2sr-bin", required=True)
+    ap.add_argument("--r2sr-out")
+    ap.add_argument("--source")
+    ap.add_argument("--funcs", default="entry_func,helper_calc")
+    args = ap.parse_args()
+
+    if args.r2sr_out:
+        with open(args.r2sr_out) as f:
+            r2sr_text = f.read()
+    else:
+        _rc, r2sr_text = run([args.r2sr_bin, args.so])
+    summary_has, r2sr_funcs = parse_r2sr(r2sr_text)
+
+    _rc, dump_text = run([args.dwarfdump, "--debug-info", args.so])
+    oracle = parse_dwarfdump(dump_text)
+    oracle_pairs = {(n, va) for n, vas in oracle.items() for va in vas}
+
+    print(f"so={args.so}")
+    print(f"r2sr: has={summary_has} dwarf_functions={len(r2sr_funcs)}")
+    print(f"llvm-dwarfdump oracle subprograms(name+pc)={len(oracle_pairs)}")
+
+    failed = False
+    if not oracle_pairs:
+        if summary_has != 0:
+            print("FAIL: oracle found no DWARF subprograms but r2sr does not report none")
+            failed = True
+        else:
+            print("note: no DWARF subprograms in oracle (stripped?) - r2sr agrees")
+    else:
+        missing = sorted(oracle_pairs - r2sr_funcs)
+        extra = sorted(r2sr_funcs - oracle_pairs)
+        print(f"oracle subset of r2sr: missing={len(missing)} extra_in_r2sr={len(extra)}")
+        for n, va in missing[:10]:
+            print(f"  MISSING {n} @ {va:#x}")
+        for n, va in extra[:10]:
+            print(f"  extra   {n} @ {va:#x}")
+        if missing:
+            print("FAIL: r2sr is missing DWARF subprograms present in llvm-dwarfdump")
+            failed = True
+
+    if args.source and oracle:
+        with open(args.source) as f:
+            src_lines = f.read().splitlines()
+        src_base = os.path.basename(args.source)
+        for fname in [s.strip() for s in args.funcs.split(",") if s.strip()]:
+            decl_line = None
+            pat = re.compile(r"\b" + re.escape(fname) + r"\s*\(")
+            for i, l in enumerate(src_lines, 1):
+                if pat.search(l):
+                    decl_line = i
+                    break
+            if decl_line is None or fname not in oracle:
+                print(f"FAIL: {fname} not found in source/oracle")
+                failed = True
+                continue
+            va = sorted(oracle[fname])[0]
+            _rc, out = run([args.r2sr_bin, args.so, "--lookup", hex(va)])
+            got = None
+            for line in out.splitlines():
+                if line.startswith("LINE\t"):
+                    got = line.split("\t", 2)[2] if line.count("\t") >= 2 else ""
+            ok = False
+            if got:
+                loc_parts = got.rsplit(":", 2)
+                ok = (
+                    len(loc_parts) == 3
+                    and os.path.basename(loc_parts[0]) == src_base
+                    and loc_parts[1] == str(decl_line)
+                )
+            expect_file = src_base
+            print(f"line-check {fname} @{va:#x}: expect {expect_file}:{decl_line} got {got} -> {'ok' if ok else 'FAIL'}")
+            if not ok:
+                failed = True
+
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

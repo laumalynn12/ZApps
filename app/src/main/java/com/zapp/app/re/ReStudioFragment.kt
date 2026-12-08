@@ -752,6 +752,7 @@ class ReStudioFragment : Fragment() {
             val parseMs = ((System.nanoTime() - parseStartNs) / 1_000_000L).coerceAtLeast(0L)
             val newSession = opened.getOrNull()
             val newSummary = newSession?.getSummary()
+            val newDwarf = newSession?.getDwarfSummary()
             val totalMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(ioMs + parseMs)
 
             mainHandler.post {
@@ -778,7 +779,7 @@ class ReStudioFragment : Fragment() {
                     pseudoController.onSessionChanged()
                     if (isAdded && _binding != null) {
                         stopLoadTimer()
-                        updateLibInfoHeader(sess.displayName, newSummary)
+                        updateLibInfoHeader(sess.displayName, newSummary, newDwarf)
                         refreshActiveTab()
                     }
                 }.onFailure { err ->
@@ -803,16 +804,17 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private fun updateLibInfoHeader(displayName: String, s: LibrarySummary?) {
+    private fun updateLibInfoHeader(displayName: String, s: LibrarySummary?, dwarf: DwarfSummary? = null) {
         binding.tvLibName.text = displayName
         if (s == null) {
             binding.tvLibSubtext.text = ""
             return
         }
         val sizeStr = ReTsvParser.formatCompactSize(s.fileSize)
+        val dwarfSuffix = if (dwarf?.hasDwarf == true) " • DWARF ${dwarf.functionCount} fn/${dwarf.lineRowCount} lines" else ""
         val timingSuffix = if (lastLoadTimingBadge.isNotEmpty()) " • $lastLoadTimingBadge" else ""
         binding.tvLibSubtext.text =
-            "ELF${s.bits} • ${s.arch} • ${s.strippedLabel} • $sizeStr • ${s.functionCount} fn / ${s.stringCount} str$timingSuffix"
+            "ELF${s.bits} • ${s.arch} • ${s.strippedLabel} • $sizeStr • ${s.functionCount} fn / ${s.stringCount} str$dwarfSuffix$timingSuffix"
         binding.panelLibInfo.post {
             _binding?.root?.requestLayout()
             _binding?.tabBar?.invalidate()
@@ -2215,6 +2217,7 @@ class ReStudioFragment : Fragment() {
             val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
             val newSession = opened.getOrNull()
             val newSummary = newSession?.getSummary()
+            val newDwarf = newSession?.getDwarfSummary()
             mainHandler.post {
                 opened.onSuccess { sess ->
                     session = sess
@@ -2240,7 +2243,7 @@ class ReStudioFragment : Fragment() {
                     if (isAdded && _binding != null) {
                         stopLoadTimer()
                         setLoading(false)
-                        updateLibInfoHeader(sess.displayName, newSummary)
+                        updateLibInfoHeader(sess.displayName, newSummary, newDwarf)
                         applyTabChrome()
                         restoreOrRefreshActiveTab()
                     }

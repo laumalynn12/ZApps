@@ -106,6 +106,29 @@ data class DisasmRow(
     val isFollowable: Boolean get() = targetVa != 0L && (kind == 1 || kind == 3 || kind == 4)
 }
 
+data class DwarfSummary(
+    val hasDwarf: Boolean,
+    val cuCount: Int,
+    val functionCount: Int,
+    val lineRowCount: Int,
+    val fileCount: Int,
+)
+
+data class DwarfFunctionItem(
+    val name: String,
+    val location: String,
+    val vaHex: String,
+    val va: Long,
+    val endHex: String,
+)
+
+data class DwarfLine(
+    val file: String,
+    val line: Int,
+    val column: Int,
+    val functionName: String,
+)
+
 object ReTsvParser {
 
     fun parseHexAddress(text: String): Long? {
@@ -200,6 +223,42 @@ object ReTsvParser {
                 fileOffsetHex = cols[3],
             )
         }
+
+    fun parseDwarfSummary(tsv: String): DwarfSummary? {
+        val cols = tsv.trimEnd('\r', '\n').split('\t')
+        if (cols.size < 5) return null
+        return DwarfSummary(
+            hasDwarf = cols[0] == "1",
+            cuCount = cols[1].toIntOrNull() ?: 0,
+            functionCount = cols[2].toIntOrNull() ?: 0,
+            lineRowCount = cols[3].toIntOrNull() ?: 0,
+            fileCount = cols[4].toIntOrNull() ?: 0,
+        )
+    }
+
+    fun parseDwarfFunctions(tsv: String): PagedResult<DwarfFunctionItem> =
+        parsePagedRows(tsv) { cols ->
+            if (cols.size < 4) return@parsePagedRows null
+            val vaHex = cols[2]
+            DwarfFunctionItem(
+                name = cols[0],
+                location = cols[1],
+                vaHex = vaHex,
+                va = parseHexAddress(vaHex) ?: 0L,
+                endHex = cols[3],
+            )
+        }
+
+    fun parseDwarfLine(tsv: String): DwarfLine? {
+        val cols = tsv.trimEnd('\r', '\n').split('\t')
+        if (cols.size < 3 || cols[0].isEmpty()) return null
+        return DwarfLine(
+            file = cols[0],
+            line = cols[1].toIntOrNull() ?: 0,
+            column = cols[2].toIntOrNull() ?: 0,
+            functionName = cols.getOrNull(3).orEmpty(),
+        )
+    }
 
     fun parseXrefs(tsv: String): PagedResult<XrefItem> =
         parsePagedRows(tsv) { cols ->

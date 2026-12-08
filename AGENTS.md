@@ -104,6 +104,13 @@ Focused tests:
   Its `JNI.java` deliberately has **no** `loadLibrary`: `libTools.so` must already be loaded
   (via `NativeTools`/`ReEngineNative` init or `TerminalService.ensureNativeLoaded`) before
   the first terminal session, or PTY calls fail.
+- DWARF support lives in `r2sr/src/binary/dwarf.rs` (v2–v5: CUs, subprograms, line programs,
+  `.debug_ranges`/`.debug_rnglists`); session parses lazily via `dwarf_info()` and exposes
+  `dwarf_summary_tsv`/`query_dwarf_functions_tsv`/`lookup_dwarf_line_tsv`. Disasm rows get a
+  `file:line:col` comment when the DWARF line changes. Compressed `.zdebug_*` sections are not
+  decompressed. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
+  step + `.github/scripts/dwarf_compare.py`) against `llvm-dwarfdump` on CI-generated `-g`
+  fixtures and on the `bench-assets` release binary; synthetic unit tests are in `dwarf.rs`.
 - `ZappDocumentsProvider` must honor the caller's `projection` in
   `queryDocument`/`queryChildDocuments`/`querySearchDocuments`/`queryRoots` and write row
   values in the requested column order. Rigid clients (MT Manager) read columns by requested

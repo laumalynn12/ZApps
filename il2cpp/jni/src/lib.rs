@@ -418,3 +418,34 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeExportCancel(
 ) {
     r2sr::jni::jni_export_cancel(env, cls, handle);
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeGetDwarfSummary(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+) -> jstring {
+    r2sr::jni::jni_get_dwarf_summary(env, cls, handle)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeQueryDwarfFunctions(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    query: JString,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    r2sr::jni::jni_query_dwarf_functions(env, cls, handle, query, offset, limit)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeLookupDwarfLine(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    r2sr::jni::jni_lookup_dwarf_line(env, cls, handle, target_va)
+}

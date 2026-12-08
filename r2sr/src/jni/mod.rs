@@ -400,6 +400,38 @@ pub fn jni_export_cancel(_env: JNIEnv, _cls: JClass, handle: jlong) {
     with_session(handle, (), |s| s.export_cancel());
 }
 
+pub fn jni_get_dwarf_summary(mut env: JNIEnv, _cls: JClass, handle: jlong) -> jstring {
+    let text = with_session(handle, String::new(), |s| s.dwarf_summary_tsv());
+    to_jstring(&mut env, &text)
+}
+
+pub fn jni_query_dwarf_functions(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    query: JString,
+    offset: jint,
+    limit: jint,
+) -> jstring {
+    let q: String = env.get_string(&query).map(Into::into).unwrap_or_default();
+    let text = with_session(handle, "0\n".to_string(), |s| {
+        s.query_dwarf_functions_tsv(&q, offset.max(0) as usize, limit.clamp(1, 200) as usize)
+    });
+    to_jstring(&mut env, &text)
+}
+
+pub fn jni_lookup_dwarf_line(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    target_va: jlong,
+) -> jstring {
+    let text = with_session(handle, String::new(), |s| {
+        s.lookup_dwarf_line_tsv(target_va as u64)
+    });
+    to_jstring(&mut env, &text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

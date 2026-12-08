@@ -62,6 +62,15 @@ object ReEngineNative {
     external fun nativeInspectDataflow(handle: Long, targetVa: Long): String
 
     @JvmStatic
+    external fun nativeGetDwarfSummary(handle: Long): String
+
+    @JvmStatic
+    external fun nativeQueryDwarfFunctions(handle: Long, query: String, offset: Int, limit: Int): String
+
+    @JvmStatic
+    external fun nativeLookupDwarfLine(handle: Long, targetVa: Long): String
+
+    @JvmStatic
     external fun nativeDecompileFunction(handle: Long, targetVa: Long, flags: Int): String
 
     @JvmStatic
@@ -149,6 +158,21 @@ class ReSession private constructor(
     fun inspectDataflow(targetVa: Long): FunctionDataflowInfo? = lock.read {
         if (!isOpen) return null
         ReTsvParser.parseFunctionDataflow(ReEngineNative.nativeInspectDataflow(handle, targetVa))
+    }
+
+    fun getDwarfSummary(): DwarfSummary? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseDwarfSummary(ReEngineNative.nativeGetDwarfSummary(handle))
+    }
+
+    fun queryDwarfFunctions(query: String, offset: Int, limit: Int): PagedResult<DwarfFunctionItem> = lock.read {
+        if (!isOpen) return PagedResult(0, emptyList())
+        ReTsvParser.parseDwarfFunctions(ReEngineNative.nativeQueryDwarfFunctions(handle, query, offset, limit))
+    }
+
+    fun lookupDwarfLine(targetVa: Long): DwarfLine? = lock.read {
+        if (!isOpen) return null
+        ReTsvParser.parseDwarfLine(ReEngineNative.nativeLookupDwarfLine(handle, targetVa))
     }
 
     fun decompileFunction(targetVa: Long, flags: Int = 0): Result<String> = lock.read {
