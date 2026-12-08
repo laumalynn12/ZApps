@@ -105,16 +105,25 @@ class TerminalService : Service() {
 
     fun sessionCount(): Int = sessions.size
 
-    @Synchronized
-    fun createSession(
+    // Prepared off main; the session itself is created on main.
+    class PreparedSession internal constructor(
+        internal val executable: String,
+        internal val workDir: String,
+        internal val args: Array<String>,
+        internal val env: Array<String>,
+        internal val distroLabel: String,
+        internal val distroId: String?,
+        internal val name: String?,
+    )
+
+    fun prepareSession(
         distroId: String? = null,
         name: String? = null,
         cwd: String? = null,
         failsafe: Boolean = false,
-    ): TerminalSessionInfo? {
+    ): PreparedSession? {
         if (sessions.size >= MAX_SESSIONS) return null
         if (!ensureNativeLoaded()) return null
-        ensureForeground()
 
         val workDir = cwd ?: ZappShellEnvironment.defaultCwd(this)
         val spec = if (!failsafe) ZappDistroSessions.prootSpec(this, distroId) else null
@@ -148,17 +157,31 @@ class TerminalService : Service() {
             specDistroId = null
         }
 
-        val sessionName = name ?: defaultSessionName(distroLabel)
+        return PreparedSession(
+            executable, workDir, args, env, distroLabel, specDistroId, name,
+        )
+    }
+
+    // Main thread only: session handler and listeners touch UI.
+    @Synchronized
+    fun createPreparedSession(prepared: PreparedSession?): TerminalSessionInfo? {
+        if (prepared == null || sessions.size >= MAX_SESSIONS) return null
+        ensureForeground()
+
+        val sessionName = prepared.name ?: defaultSessionName(prepared.distroLabel)
         val client = ZappTerminalSessionClient()
-        val terminalSession = TerminalSession(executable, workDir, args, env, TRANSCRIPT_ROWS, client)
+        val terminalSession = TerminalSession(
+            prepared.executable, prepared.workDir, prepared.args, prepared.env,
+            TRANSCRIPT_ROWS, client,
+        )
         terminalSession.mSessionName = sessionName
         val info = TerminalSessionInfo(
             handle = terminalSession.mHandle,
             terminalSession = terminalSession,
             name = sessionName,
-            distroLabel = distroLabel,
-            distroId = specDistroId,
-            cwd = workDir,
+            distroLabel = prepared.distroLabel,
+            distroId = prepared.distroId,
+            cwd = prepared.workDir,
         )
         client.info = info
         sessions += info
@@ -167,6 +190,14 @@ class TerminalService : Service() {
         notifyListChanged()
         return info
     }
+
+    fun createSession(
+        distroId: String? = null,
+        name: String? = null,
+        cwd: String? = null,
+        failsafe: Boolean = false,
+    ): TerminalSessionInfo? =
+        createPreparedSession(prepareSession(distroId, name, cwd, failsafe))
 
     fun killSession(handle: String) {
         val info = getSession(handle) ?: return

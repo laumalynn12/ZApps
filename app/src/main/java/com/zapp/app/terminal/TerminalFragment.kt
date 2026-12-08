@@ -247,9 +247,10 @@ class TerminalFragment : Fragment() {
         }
         if (creatingSession || svc.sessionCount() > 0) return
         creatingSession = true
-        // Session creation does file checks and forks; keep it off main.
+        // File checks off main; session creation itself stays on main.
         lifecycleScope.launch {
-            val created = withContext(Dispatchers.IO) { svc.createSession() }
+            val prepared = withContext(Dispatchers.IO) { svc.prepareSession() }
+            val created = svc.createPreparedSession(prepared)
             creatingSession = false
             if (!isAdded || isHidden) return@launch
             if (created != null) {
@@ -298,7 +299,8 @@ class TerminalFragment : Fragment() {
             return
         }
         lifecycleScope.launch {
-            val created = withContext(Dispatchers.IO) { svc.createSession() }
+            val prepared = withContext(Dispatchers.IO) { svc.prepareSession() }
+            val created = svc.createPreparedSession(prepared)
             if (!isAdded) return@launch
             if (created == null) {
                 Toast.makeText(
