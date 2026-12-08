@@ -38,6 +38,7 @@ class TerminalFragment : Fragment() {
     private var extraKeysView: ExtraKeysView? = null
     private var viewClient: ZappTerminalViewClient? = null
     private var backCallback: OnBackPressedCallback? = null
+    private var creatingSession = false
 
     private val notificationLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -46,9 +47,11 @@ class TerminalFragment : Fragment() {
         override fun onSessionFinished(info: TerminalSessionInfo, remainingCount: Int) {
             if (!isAdded) return
             if (remainingCount == 0) {
-                // Last session ended: service stops itself; go Dashboard.
-                currentHandle = null
-                (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                val wasVisible = !isHidden
+                detachAndUnbind()
+                if (wasVisible) {
+                    (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                }
             } else if (info.handle == currentHandle) {
                 // Our session died but others live: switch, stay in terminal.
                 val next = service?.getCurrentSession() ?: service?.getSessions()?.firstOrNull()
@@ -80,19 +83,7 @@ class TerminalFragment : Fragment() {
             service = svc
             bound = true
             svc.addListener(sessionListener)
-            val existing = svc.getCurrentSession()
-            if (existing != null) {
-                showSession(existing)
-            } else {
-                // First session, created lazily on first Terminal open.
-                val created = svc.createSession()
-                if (created != null) {
-                    showSession(created)
-                } else {
-                    Toast.makeText(requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
-                    (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
-                }
-            }
+            ensureSessionOnEntry(fromConnection = true)
             refreshSessionList()
         }
 
@@ -170,17 +161,12 @@ class TerminalFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        if (isHidden) return
         maybeRequestNotificationPermission()
         (activity as? MainActivity)?.setMenuButtonVisible(false)
         backCallback?.isEnabled = true
-        bindTerminalService()
-        // Re-attach after a hide/show cycle.
-        val svc = service
-        val current = currentHandle?.let { svc?.getSession(it) } ?: svc?.getCurrentSession()
-        if (current != null) showSession(current)
-        val terminalView = binding?.terminalView ?: return
-        terminalView.requestFocus()
-        terminalView.postDelayed({ showSoftKeyboard() }, 200)
+        ensureSessionOnEntry()
+        binding?.terminalView?.requestFocus()
     }
 
     override fun onPause() {
@@ -194,15 +180,14 @@ class TerminalFragment : Fragment() {
         super.onHiddenChanged(hidden)
         if (!isAdded) return
         if (hidden) {
+            backCallback?.isEnabled = false
             (activity as? MainActivity)?.setMenuButtonVisible(true)
         } else {
             maybeRequestNotificationPermission()
             (activity as? MainActivity)?.setMenuButtonVisible(false)
             backCallback?.isEnabled = true
-            binding?.terminalView?.let { view ->
-                view.requestFocus()
-                view.postDelayed({ showSoftKeyboard() }, 200)
-            }
+            ensureSessionOnEntry()
+            binding?.terminalView?.requestFocus()
         }
     }
 
@@ -238,6 +223,46 @@ class TerminalFragment : Fragment() {
         TerminalService.start(ctx)
         val intent = Intent(ctx, TerminalService::class.java)
         bound = ctx.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun ensureSessionOnEntry(fromConnection: Boolean = false) {
+        if (!isAdded || (isHidden && !fromConnection)) return
+        val svc = service
+        if (svc == null) {
+            bindTerminalService()
+            return
+        }
+        val existing = currentHandle?.let { svc.getSession(it) } ?: svc.getCurrentSession()
+        if (existing != null) {
+            showSession(existing)
+            return
+        }
+        if (creatingSession || svc.sessionCount() > 0) return
+        creatingSession = true
+        try {
+            val created = svc.createSession()
+            if (created != null) {
+                showSession(created)
+            } else if (!isHidden) {
+                Toast.makeText(
+                    requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG,
+                ).show()
+                (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+            }
+        } finally {
+            creatingSession = false
+        }
+    }
+
+    private fun detachAndUnbind() {
+        currentHandle = null
+        runCatching { binding?.terminalView?.attachSession(null) }
+        service?.removeListener(sessionListener)
+        if (bound) {
+            runCatching { context?.unbindService(serviceConnection) }
+            bound = false
+        }
+        service = null
     }
 
     fun showSession(info: TerminalSessionInfo) {
@@ -344,14 +369,6 @@ class TerminalFragment : Fragment() {
         } else {
             view.post { imm.showSoftInput(view, 0) }
         }
-    }
-
-    private fun showSoftKeyboard() {
-        val view = binding?.terminalView ?: return
-        view.requestFocus()
-        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            ?: return
-        view.post { imm.showSoftInput(view, 0) }
     }
 
     private fun hideSoftKeyboard() {
