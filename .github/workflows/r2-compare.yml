@@ -40,14 +40,17 @@ jobs:
           set -euo pipefail
           meson setup radare2-src/build radare2-src --buildtype=release
           ninja -C radare2-src/build -j4
+          export LD_LIBRARY_PATH="/tmp/r2install/usr/local/lib/x86_64-linux-gnu"
           DESTDIR=/tmp/r2install meson install -C radare2-src/build
+          libdir="$(dirname "$(find /tmp/r2install -name 'libr_core.so.*' | head -1)")"
+          test -n "$libdir" && test -d "$libdir" || { echo "r2 libdir not found"; exit 1; }
           r2bin="/tmp/r2install/usr/local/bin/r2"
           if [ ! -x "$r2bin" ]; then r2bin="$(find radare2-src/build -name r2 -type f | head -1)"; fi
           if [ ! -x "$r2bin" ]; then r2bin="$(find radare2-src/build -name radare2 -type f | head -1)"; fi
           test -n "$r2bin" && test -x "$r2bin" || { echo "r2 binary not found"; exit 1; }
           echo "R2_BIN=$r2bin" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=/tmp/r2install/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          "$r2bin" -v
+          echo "LD_LIBRARY_PATH=$libdir" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$libdir" "$r2bin" -v
 
       - name: Install Rust host toolchain
         run: |
