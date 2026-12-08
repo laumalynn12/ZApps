@@ -68,20 +68,24 @@ def parse_dwarfdump(text):
     by_offset = {}
     stack = []  # list of (depth, die)
     cur = None
+    cu_start = 0
     die_re = re.compile(r"^(0x[0-9a-fA-F]+):(\s+)(DW_TAG_\w+)")
     name_re = re.compile(r'DW_AT_name\s+\("((?:[^"\\]|\\.)*)"\)')
-    pc_re = re.compile(r"DW_AT_(?:low_pc|entry_pc)\s+\((0x[0-9a-fA-F]+)\)")
-    spec_re = re.compile(r"DW_AT_(specification|abstract_origin)\s+\((0x[0-9a-fA-F]+)\)")
+    pc_re = re.compile(r"DW_AT_(?:low_pc|entry_pc)\s+\(?(0x[0-9a-fA-F]+)\)?")
+    spec_re = re.compile(r"DW_AT_(specification|abstract_origin)\s+\(?(0x[0-9a-fA-F]+)\)?")
     for line in text.splitlines():
         m = die_re.match(line)
         if m:
             depth = m.start(3)
             while stack and stack[-1][0] >= depth:
                 stack.pop()
+            if m.group(3) in ("DW_TAG_compile_unit", "DW_TAG_partial_unit", "DW_TAG_type_unit"):
+                cu_start = int(m.group(1), 16)
             cur = {
                 "offset": int(m.group(1), 16),
                 "tag": m.group(3),
                 "depth": depth,
+                "cu_start": cu_start,
                 "name": None,
                 "pc": None,
                 "specification": None,
@@ -113,11 +117,17 @@ def parse_dwarfdump(text):
             return (None, None)
         seen.add(die["offset"])
         for key in ("specification", "abstract_origin"):
-            tgt = by_offset.get(die.get(key))
-            if tgt is not None:
-                n, src = resolve_name(tgt, seen)
-                if n:
-                    return (n, src)
+            raw = die.get(key)
+            if raw is None:
+                continue
+            # dwarfdump may print DIE references CU-relative; try absolute too.
+            for cand in (raw, die.get("cu_start", 0) + raw):
+                tgt = by_offset.get(cand)
+                if tgt is not None:
+                    n, src = resolve_name(tgt, seen)
+                    if n:
+                        return (n, src)
+                    break
         return (None, None)
 
     def qualified(die):
@@ -196,6 +206,12 @@ def main():
             print(f"  MISSING {n} @ {va:#x}")
         for n, va in extra[:10]:
             print(f"  extra   {n} @ {va:#x}")
+        if extra:
+            shown = 0
+            for line in dump_text.splitlines():
+                if ("specification" in line or "abstract_origin" in line) and shown < 8:
+                    print(f"  oracle-ref: {line.strip()}")
+                    shown += 1
         if missing:
             print("FAIL: r2sr is missing DWARF subprograms present in llvm-dwarfdump")
             failed = True
