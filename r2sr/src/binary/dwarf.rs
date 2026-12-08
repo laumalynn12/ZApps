@@ -1287,7 +1287,7 @@ mod tests {
         lp.extend_from_slice(&[0, 9, 2]);
         lp.extend_from_slice(&0x1000u64.to_le_bytes());
         lp.extend_from_slice(&[3, 6, 1]);
-        lp.extend_from_slice(&[0, 1, 1]);
+        lp.extend_from_slice(&[2, 4, 0, 1, 1]); // advance_pc 4, then end_sequence at 0x1004
         let total_len = (lp.len() + 4) as u32;
         line_body.extend_from_slice(&total_len.to_le_bytes());
         line_body.extend_from_slice(&lp);
