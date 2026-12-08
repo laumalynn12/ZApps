@@ -1043,7 +1043,6 @@ fn parse_line_program(
                 col,
                 end_seq: false,
             });
-            col = 0;
         }
     }
     Ok(table)
