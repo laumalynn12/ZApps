@@ -126,6 +126,9 @@ jobs:
           if [ -x "$clang" ]; then
             "$clang" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_aarch64_O0.so /tmp/dwarf_fixture/t.c
             "$clang" --target=aarch64-linux-android24 -g3 -O2 -fPIC -shared -o /tmp/dwarf_fixture/lib_aarch64_O2.so /tmp/dwarf_fixture/t.c
+            "$clang" --target=armv7a-linux-androideabi24 -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_arm32_O0.so /tmp/dwarf_fixture/t.c
+            "$clang" --target=armv7a-linux-androideabi24 -g3 -O2 -fPIC -shared -o /tmp/dwarf_fixture/lib_arm32_O2.so /tmp/dwarf_fixture/t.c
+            "$clang" --target=armv7a-linux-androideabi24 -marm -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_arm32arm_O0.so /tmp/dwarf_fixture/t.c
           fi
           if [ -x "$clangxx" ]; then
             "$clangxx" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -nostdlib -o /tmp/dwarf_fixture/libspec_aarch64.so /tmp/dwarf_fixture/t2.cpp
