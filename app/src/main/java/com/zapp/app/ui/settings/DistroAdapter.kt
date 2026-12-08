@@ -43,6 +43,7 @@ class DistroAdapter(
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int, payloads: MutableList<Any>) {
         if (payloads.contains(PAYLOAD_PROGRESS)) holder.bindProgress(getItem(position))
+        else if (payloads.contains(PAYLOAD_SIZE)) holder.bindSize(getItem(position))
         else super.onBindViewHolder(holder, position, payloads)
     }
 
@@ -53,6 +54,14 @@ class DistroAdapter(
         updated[index] = updated[index].copy(status = DistroStatus.INSTALLING, phase = phase)
         if (phase == null) submitList(updated) { notifyItemChanged(index) }
         else submitList(updated) { notifyItemChanged(index, PAYLOAD_PROGRESS) }
+    }
+
+    fun updateSize(distroId: String, sizeMb: Double) {
+        val index = currentList.indexOfFirst { it.distro.id == distroId }
+        if (index < 0) return
+        val updated = currentList.toMutableList()
+        updated[index] = updated[index].copy(installedSizeMb = sizeMb)
+        submitList(updated) { notifyItemChanged(index, PAYLOAD_SIZE) }
     }
 
     inner class ViewHolder(private val binding: ItemDistroBinding) :
@@ -124,6 +133,20 @@ class DistroAdapter(
             binding.distroStatus.setTextColor(ContextCompat.getColor(binding.root.context, color))
         }
 
+        fun bindSize(row: DistroRow) {
+            val ctx = binding.root.context
+            binding.distroSize.text = if (row.installedSizeMb != null) {
+                ctx.getString(
+                    R.string.distro_card_sizes,
+                    row.distro.downloadSizeMb, row.installedSizeMb,
+                )
+            } else {
+                ctx.getString(
+                    R.string.distro_card_size_download_only, row.distro.downloadSizeMb,
+                )
+            }
+        }
+
         fun bind(row: DistroRow) {
             val ctx = binding.root.context
             val distro = row.distro
@@ -135,16 +158,7 @@ class DistroAdapter(
                 distro.packageManager.name.lowercase(),
                 distro.shellPath,
             )
-            val sizeText = when {
-                row.installedSizeMb != null -> ctx.getString(
-                    R.string.distro_card_sizes,
-                    distro.downloadSizeMb, row.installedSizeMb,
-                )
-                row.status == DistroStatus.INSTALLED || row.status == DistroStatus.ACTIVE ->
-                    ctx.getString(R.string.distro_card_size_download_only, distro.downloadSizeMb)
-                else -> ctx.getString(R.string.distro_card_size_download_only, distro.downloadSizeMb)
-            }
-            binding.distroSize.text = sizeText
+            bindSize(row)
 
             bindProgress(row)
             styleStatus(row)
@@ -185,6 +199,7 @@ class DistroAdapter(
 
     companion object {
         private const val PAYLOAD_PROGRESS = "progress"
+        private const val PAYLOAD_SIZE = "size"
         private val DIFF = object : DiffUtil.ItemCallback<DistroRow>() {
             override fun areItemsTheSame(old: DistroRow, new: DistroRow): Boolean =
                 old.distro.id == new.distro.id

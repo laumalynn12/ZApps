@@ -41,6 +41,7 @@ class SettingsFragment : Fragment() {
     private val lastPhase = mutableMapOf<String, InstallPhase>()
 
     private var lastNotificationAt = 0L
+    private val sizingDistroIds = mutableSetOf<String>()
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -58,6 +59,7 @@ class SettingsFragment : Fragment() {
         viewBinding.distroList.setHasFixedSize(true)
         viewBinding.distroList.itemAnimator = null
         viewBinding.settingsTitle.setText(R.string.menu_settings)
+        showCachedRows()
         refreshRows()
         return viewBinding.root
     }
@@ -68,30 +70,77 @@ class SettingsFragment : Fragment() {
     }
 
 
+    // Cached rows first so the list shows without waiting on file checks.
+    private fun showCachedRows() {
+        val ctx = context ?: return
+        val activeId = DistroPrefs.activeDistroId(ctx)
+        val cachedInstalled = DistroPrefs.cachedInstalledIds(ctx)
+        rows = DistroCatalogue.all.map { distro ->
+            val installed = distro.id in cachedInstalled
+            DistroRow(
+                distro,
+                statusFor(distro, installed, activeId),
+                if (installed) DistroPrefs.cachedSizeMb(ctx, distro.id) else null,
+                lastPhase[distro.id],
+            )
+        }
+        adapter.submitList(rows)
+        updateActiveNote(activeId)
+    }
+
+    private fun statusFor(distro: Distro, installed: Boolean, activeId: String): DistroStatus =
+        when {
+            !distro.isDownloadable -> DistroStatus.UNAVAILABLE
+            installingDistroId == distro.id -> DistroStatus.INSTALLING
+            distro.id == activeId && installed -> DistroStatus.ACTIVE
+            installed -> DistroStatus.INSTALLED
+            else -> DistroStatus.NOT_INSTALLED
+        }
+
     private fun refreshRows() {
         val ctx = context ?: return
         lifecycleScope.launch(Dispatchers.IO) {
             val activeId = DistroPrefs.activeDistroId(ctx)
+            val installedIds = mutableSetOf<String>()
             val newRows = DistroCatalogue.all.map { distro ->
                 val installed = ProotConfig.isInstalled(ctx, distro)
-                val sizeMb = if (installed && installingDistroId != distro.id) {
-                    installedSizeMb(ProotConfig.rootfsDir(ctx, distro))
-                } else {
-                    null
-                }
-                val status = when {
-                    !distro.isDownloadable -> DistroStatus.UNAVAILABLE
-                    installingDistroId == distro.id -> DistroStatus.INSTALLING
-                    distro.id == activeId && installed -> DistroStatus.ACTIVE
-                    installed -> DistroStatus.INSTALLED
-                    else -> DistroStatus.NOT_INSTALLED
-                }
-                DistroRow(distro, status, sizeMb, lastPhase[distro.id])
+                if (installed) installedIds += distro.id
+                DistroRow(
+                    distro,
+                    statusFor(distro, installed, activeId),
+                    if (installed && installingDistroId != distro.id) {
+                        DistroPrefs.cachedSizeMb(ctx, distro.id)
+                    } else {
+                        null
+                    },
+                    lastPhase[distro.id],
+                )
             }
+            DistroPrefs.setCachedInstalledIds(ctx, installedIds)
             withContext(Dispatchers.Main) {
                 rows = newRows
                 adapter.submitList(newRows)
                 updateActiveNote(activeId)
+            }
+            // Sizes fill in after; a cached size is never re-walked here.
+            for (row in newRows) {
+                if (row.installedSizeMb != null) continue
+                if (row.status != DistroStatus.INSTALLED &&
+                    row.status != DistroStatus.ACTIVE
+                ) continue
+                val distro = row.distro
+                synchronized(sizingDistroIds) {
+                    if (!sizingDistroIds.add(distro.id)) continue
+                }
+                try {
+                    val sizeMb = installedSizeMb(ProotConfig.rootfsDir(ctx, distro))
+                    DistroPrefs.setCachedSizeMb(ctx, distro.id, sizeMb)
+                    withContext(Dispatchers.Main) {
+                        adapter.updateSize(distro.id, sizeMb)
+                    }
+                } finally {
+                    synchronized(sizingDistroIds) { sizingDistroIds.remove(distro.id) }
+                }
             }
         }
     }
@@ -156,6 +205,7 @@ class SettingsFragment : Fragment() {
             withContext(Dispatchers.Main) {
                 when (finalPhase) {
                     is InstallPhase.Done -> {
+                        DistroPrefs.setCachedSizeMb(ctx, distro.id, null)
                         DistroPrefs.setActiveDistroId(ctx, distro.id)
                         Toast.makeText(
                             ctx,
@@ -221,6 +271,7 @@ class SettingsFragment : Fragment() {
         val ctx = context ?: return
         lifecycleScope.launch(Dispatchers.IO) {
             DistroInstaller(ctx.applicationContext, distro).uninstall()
+            DistroPrefs.setCachedSizeMb(ctx, distro.id, null)
             DistroInstallNotifications(ctx.applicationContext).dismiss(distro)
             withContext(Dispatchers.Main) {
                 Toast.makeText(

@@ -20,6 +20,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo
 import com.termux.shared.termux.extrakeys.ExtraKeysView
@@ -148,8 +152,12 @@ class TerminalFragment : Fragment() {
         viewClient = client
         terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
-        setupExtraKeys(b, terminalView)
-        client.extraKeysView = extraKeysView
+        // Extra keys inflate many buttons; keep first frame light.
+        b.root.post {
+            if (binding == null) return@post
+            setupExtraKeys(b, terminalView)
+            client.extraKeysView = extraKeysView
+        }
 
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
@@ -239,18 +247,19 @@ class TerminalFragment : Fragment() {
         }
         if (creatingSession || svc.sessionCount() > 0) return
         creatingSession = true
-        try {
-            val created = svc.createSession()
+        // Session creation does file checks and forks; keep it off main.
+        lifecycleScope.launch {
+            val created = withContext(Dispatchers.IO) { svc.createSession() }
+            creatingSession = false
+            if (!isAdded || isHidden) return@launch
             if (created != null) {
                 showSession(created)
-            } else if (!isHidden) {
+            } else {
                 Toast.makeText(
                     requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG,
                 ).show()
                 (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
             }
-        } finally {
-            creatingSession = false
         }
     }
 
@@ -288,11 +297,16 @@ class TerminalFragment : Fragment() {
             Toast.makeText(requireContext(), R.string.terminal_starting, Toast.LENGTH_SHORT).show()
             return
         }
-        val created = svc.createSession()
-        if (created == null) {
-            Toast.makeText(requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
-        } else {
-            showSession(created)
+        lifecycleScope.launch {
+            val created = withContext(Dispatchers.IO) { svc.createSession() }
+            if (!isAdded) return@launch
+            if (created == null) {
+                Toast.makeText(
+                    requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                showSession(created)
+            }
         }
     }
 

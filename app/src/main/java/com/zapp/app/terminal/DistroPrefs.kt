@@ -7,6 +7,7 @@ object DistroPrefs {
     private const val KEY_ACTIVE_DISTRO_ID = "active_distro_id"
     private const val KEY_FONT_SIZE = "terminal_font_size"
     private const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
+    private const val KEY_INSTALLED_IDS = "installed_distro_ids"
 
     fun activeDistroId(context: Context): String =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -39,5 +40,27 @@ object DistroPrefs {
     fun markNotificationAsked(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_NOTIFICATION_ASKED, true).apply()
+    }
+
+    fun cachedInstalledIds(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_INSTALLED_IDS, emptySet()) ?: emptySet()
+
+    fun setCachedInstalledIds(context: Context, ids: Set<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putStringSet(KEY_INSTALLED_IDS, ids).apply()
+    }
+
+    fun cachedSizeMb(context: Context, distroId: String): Double? {
+        val value = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getFloat("size_mb_$distroId", -1f)
+        return if (value >= 0f) value.toDouble() else null
+    }
+
+    fun setCachedSizeMb(context: Context, distroId: String, sizeMb: Double?) {
+        val edit = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (sizeMb == null) edit.remove("size_mb_$distroId")
+        else edit.putFloat("size_mb_$distroId", sizeMb.toFloat())
+        edit.apply()
     }
 }

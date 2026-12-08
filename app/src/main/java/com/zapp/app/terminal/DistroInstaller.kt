@@ -88,6 +88,7 @@ class DistroInstaller(
             preserveUserData(ProotConfig.rootfsDir(context, distro), staging)
             activateStaging(staging)
             finalizeRootfs(onProgress)
+            ProotConfig.invalidateInstalledCache(distro)
             onProgress(InstallPhase.Done)
         } catch (e: InstallCancelledException) {
             ProotConfig.tarballFile(context, distro).delete()
@@ -101,6 +102,7 @@ class DistroInstaller(
     }
 
     fun uninstall() {
+        ProotConfig.invalidateInstalledCache(distro)
         ProotConfig.rootfsDir(context, distro).deleteRecursivelySafe()
         ProotConfig.stagingDir(context, distro).deleteRecursivelySafe()
         File(

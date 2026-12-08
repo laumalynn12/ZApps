@@ -16,8 +16,8 @@ object ProotConfig {
 
     private const val PrimaryStorage = "/storage/emulated/0"
 
-    private val StorageBinds: List<String>
-        get() = buildList {
+    private val StorageBinds: List<String> by lazy {
+        buildList {
             val primary = File(PrimaryStorage)
             if (primary.isDirectory) {
                 add("$PrimaryStorage:$PrimaryStorage")
@@ -26,6 +26,15 @@ object ProotConfig {
             val external = File("/storage")
             if (external.isDirectory) add("/storage:/storage")
         }
+    }
+
+    @Volatile
+    private var homeMigrated = false
+
+    @Volatile
+    private var tmpDirReady = false
+
+    private val installedCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
 
     fun homeDir(context: Context): File = File(context.filesDir, "home")
 
@@ -34,8 +43,12 @@ object ProotConfig {
     // One-time: files made in the old shared guest home go to the active distro.
     @Synchronized
     fun migrateSharedHomeToActiveDistro(context: Context) {
+        if (homeMigrated) return
         val marker = File(context.filesDir, ".rootfs-home-migrated")
-        if (marker.exists()) return
+        if (marker.exists()) {
+            homeMigrated = true
+            return
+        }
         val home = homeDir(context)
         if (!home.isDirectory) return
         val active = DistroCatalogue.byId(DistroPrefs.activeDistroId(context))
@@ -46,6 +59,7 @@ object ProotConfig {
             val guestRoot = File(rootfsDir(context, distro), "root").apply { mkdirs() }
             copyMissing(home, guestRoot)
             marker.writeText(distro.id)
+            homeMigrated = true
         }
     }
 
@@ -85,9 +99,20 @@ object ProotConfig {
 
     fun isInstalled(context: Context, distro: Distro): Boolean {
         val rootfs = rootfsDir(context, distro)
-        return File(rootfs, InstallMarker).readTextOrNull() == distro.version &&
+        val marker = File(rootfs, InstallMarker)
+        val stamp = marker.lastModified()
+        installedCache[distro.id]?.let { (cachedStamp, cached) ->
+            if (cachedStamp == stamp && stamp != 0L) return cached
+        }
+        val installed = marker.readTextOrNull() == distro.version &&
             File(rootfs, "etc").isDirectory &&
             guestPathExists(rootfs, distro.shellPath)
+        installedCache[distro.id] = stamp to installed
+        return installed
+    }
+
+    fun invalidateInstalledCache(distro: Distro) {
+        installedCache.remove(distro.id)
     }
 
     // Resolve links inside the rootfs, not on the host.
@@ -138,7 +163,12 @@ object ProotConfig {
     fun tarballSha256(distro: Distro): String? =
         if (isArm64()) distro.sha256Arm64 else distro.sha256Arm
 
-    fun tmpDir(context: Context): File = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
+    fun tmpDir(context: Context): File = File(context.cacheDir, "proot-tmp").apply {
+        if (!tmpDirReady) {
+            mkdirs()
+            tmpDirReady = true
+        }
+    }
 
     fun prepareStorageMounts(context: Context, distro: Distro) {
         val rootfs = rootfsDir(context, distro)
