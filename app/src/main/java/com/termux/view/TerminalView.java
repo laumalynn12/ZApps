@@ -390,6 +390,14 @@ public final class TerminalView extends View {
 
             void sendTextToTerminal(CharSequence text) {
                 stopTextSelectionMode();
+                // Multiline commit is a paste, not typed Enters.
+                if (mEmulator != null && text.length() > 1) {
+                    String committed = text.toString();
+                    if (committed.contains("\n") || committed.contains("\r")) {
+                        mEmulator.paste(committed);
+                        return;
+                    }
+                }
                 final int textLengthInChars = text.length();
                 for (int i = 0; i < textLengthInChars; i++) {
                     char firstChar = text.charAt(i);

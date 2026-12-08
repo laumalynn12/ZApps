@@ -375,7 +375,8 @@ class TerminalService : Service() {
         override fun onPasteTextFromClipboard(session: TerminalSession?) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val text = cm.primaryClip?.getItemAt(0)?.text?.toString() ?: return
-            (session ?: getCurrentSession()?.terminalSession)?.write(text)
+            val target = session ?: getCurrentSession()?.terminalSession ?: return
+            target.emulator?.paste(text)
         }
 
         override fun onBell(session: TerminalSession) {
