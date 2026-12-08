@@ -1274,7 +1274,7 @@ mod tests {
         lp.extend_from_slice(&4u16.to_le_bytes()); // version
         let header_len_pos = lp.len();
         lp.extend_from_slice(&0u32.to_le_bytes());
-        lp.extend_from_slice(&[1, 1, (-5i8) as u8, 14, 13]); // min,default,base,range,opcode_base
+        lp.extend_from_slice(&[1, 1, 1, (-5i8) as u8, 14, 13]); // v4: min,max_ops,default,base,range,opcode_base
         lp.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // std lens
         lp.extend_from_slice(b"/tmp/fix\0\0");
         lp.extend_from_slice(b"test.c\0");
