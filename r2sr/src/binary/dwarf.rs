@@ -1001,8 +1001,9 @@ fn parse_line_program(
                 // 7=set_basic_block, 10=set_prologue_end, 11=set_epilogue_begin: no operands.
                 7 | 10 | 11 => {}
                 8 => {
-                    // DW_LNS_const_add_pc: advance by max special-opcode advance, then copy.
-                    let adv = 255u64.saturating_sub(opcode_base).wrapping_mul(min_len);
+                    // DW_LNS_const_add_pc: advance by the maximum special-opcode
+                    // advance ((255 - opcode_base) / line_range) * min_len, then copy.
+                    let adv = (255u64.saturating_sub(opcode_base) / range).wrapping_mul(min_len);
                     addr = addr.wrapping_add(adv);
                     table.rows.push(RawLineRow {
                         addr,
