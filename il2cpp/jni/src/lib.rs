@@ -12,6 +12,9 @@ use jni::{JNIEnv, JavaVM};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// PTY subprocess JNI exports.
+mod termux_pty;
+
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 struct KotlinBridge {

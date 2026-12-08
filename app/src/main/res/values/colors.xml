@@ -26,4 +26,6 @@
     <color name="selection">#8A3DC1</color>
     <color name="cursor_row">#1A2450</color>
     <color name="home_bg">#050A1E</color>
+    <color name="extra_keys_active_text">#EF5350</color>
+    <color name="extra_keys_active_bg">#616161</color>
 </resources>

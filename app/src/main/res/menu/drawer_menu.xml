@@ -6,6 +6,10 @@
             android:icon="@drawable/ic_dashboard"
             android:title="@string/menu_dashboard" />
         <item
+            android:id="@+id/nav_terminal"
+            android:icon="@drawable/ic_terminal"
+            android:title="@string/menu_terminal" />
+        <item
             android:id="@+id/nav_hex"
             android:icon="@drawable/ic_hex_file"
             android:title="@string/menu_hex" />

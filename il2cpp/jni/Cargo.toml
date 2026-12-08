@@ -14,3 +14,4 @@ path = "src/lib.rs"
 il2cppdumper_core = { path = "../core" }
 r2sr = { path = "../../r2sr" }
 jni = "0.21"
+libc = "0.2"

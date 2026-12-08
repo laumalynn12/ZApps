@@ -1,0 +1,347 @@
+package com.zapp.app.terminal
+
+import android.content.Context
+import android.os.Process
+import java.io.File
+
+object ProotConfig {
+
+    const val FakeKernelVersion = "6.2.1-PRoot-Distro"
+    const val InstallMarker = ".installed"
+
+    private const val GuestPath =
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+    private const val PrimaryStorage = "/storage/emulated/0"
+
+    private val StorageBinds: List<String>
+        get() = buildList {
+            val primary = File(PrimaryStorage)
+            if (primary.isDirectory) {
+                add("$PrimaryStorage:$PrimaryStorage")
+                add("$PrimaryStorage:/sdcard")
+            }
+            val external = File("/storage")
+            if (external.isDirectory) add("/storage:/storage")
+        }
+
+    fun rootfsDir(context: Context, distro: Distro): File =
+        File(File(context.filesDir, "distros"), distro.rootfsDirName)
+
+    fun stagingDir(context: Context, distro: Distro): File =
+        File(File(context.filesDir, "distros"), "${distro.rootfsDirName}.new")
+
+    fun tarballFile(context: Context, distro: Distro): File =
+        File(context.cacheDir, "${distro.id}-rootfs.tar.gz")
+
+    fun isInstalled(context: Context, distro: Distro): Boolean {
+        val rootfs = rootfsDir(context, distro)
+        return File(rootfs, InstallMarker).readTextOrNull() == distro.version &&
+            File(rootfs, "etc").isDirectory &&
+            File(rootfs, distro.shellPath.removePrefix("/")).exists()
+    }
+
+    private fun File.readTextOrNull(): String? = runCatching { readText().trim() }.getOrNull()
+
+    fun prootBinary(context: Context): String =
+        File(context.applicationInfo.nativeLibraryDir, "libproot.so").absolutePath
+
+    fun loaderBinary(context: Context): String =
+        File(context.applicationInfo.nativeLibraryDir, "libloader.so").absolutePath
+
+    fun isAvailable(context: Context): Boolean = File(prootBinary(context)).exists()
+
+    fun isArm64(): Boolean =
+        android.os.Build.SUPPORTED_ABIS.firstOrNull()?.startsWith("arm64") == true
+
+    fun tarballUrl(distro: Distro): String? =
+        if (isArm64()) distro.urlArm64 else distro.urlArm
+
+    fun tarballSha256(distro: Distro): String? =
+        if (isArm64()) distro.sha256Arm64 else distro.sha256Arm
+
+    fun tmpDir(context: Context): File = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
+
+    fun prepareStorageMounts(context: Context, distro: Distro) {
+        val rootfs = rootfsDir(context, distro)
+        runCatching {
+            File(rootfs, "storage/emulated/0").mkdirs()
+            File(rootfs, "sdcard").mkdirs()
+        }
+    }
+
+    fun prootArgs(
+        context: Context,
+        distro: Distro,
+        cwd: String = "/root",
+        bootCommand: String? = null,
+    ): Array<String> {
+        val rootfs = rootfsDir(context, distro).absolutePath
+        val extraBinds = StorageBinds.map { "--bind=$it" }
+        return arrayOf(
+            "proot",
+            "-L",
+            "--kernel-release=$FakeKernelVersion",
+            "--link2symlink",
+            "--sysvipc",
+            "--kill-on-exit",
+            "--rootfs=$rootfs",
+            "--change-id=0:0",
+            "--cwd=$cwd",
+            "--bind=/dev",
+            "--bind=/dev/urandom:/dev/random",
+            "--bind=/proc",
+            "--bind=/proc/self/fd:/dev/fd",
+            "--bind=/proc/self/fd/0:/dev/stdin",
+            "--bind=/proc/self/fd/1:/dev/stdout",
+            "--bind=/proc/self/fd/2:/dev/stderr",
+            "--bind=/sys",
+            "--bind=$rootfs/proc/.loadavg:/proc/loadavg",
+            "--bind=$rootfs/proc/.stat:/proc/stat",
+            "--bind=$rootfs/proc/.uptime:/proc/uptime",
+            "--bind=$rootfs/proc/.version:/proc/version",
+            "--bind=$rootfs/proc/.vmstat:/proc/vmstat",
+            "--bind=$rootfs/proc/.sysctl_entry_cap_last_cap:/proc/sys/kernel/cap_last_cap",
+            *extraBinds.toTypedArray(),
+            "/usr/bin/env",
+            "-i",
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
+            "LANG=C.UTF-8",
+            "PATH=$GuestPath",
+            "TERM=xterm-256color",
+            "TMPDIR=/tmp",
+            *bootShell(distro, bootCommand),
+        )
+    }
+
+    private fun bootShell(distro: Distro, bootCommand: String?): Array<String> {
+        val shell = distro.shellPath
+        return if (bootCommand == null) {
+            arrayOf(shell, "-l")
+        } else {
+            arrayOf(shell, "-lc", "$bootCommand; exec $shell -l")
+        }
+    }
+
+    fun prootEnv(context: Context): Array<String> = arrayOf(
+        "TERM=xterm-256color",
+        "HOME=${context.filesDir.absolutePath}",
+        "PROOT_LOADER=${loaderBinary(context)}",
+        "PROOT_TMP_DIR=${tmpDir(context).absolutePath}",
+    )
+
+    fun prootEnvMap(context: Context): Map<String, String> = mapOf(
+        "TERM" to "xterm-256color",
+        "HOME" to context.filesDir.absolutePath,
+        "PROOT_LOADER" to loaderBinary(context),
+        "PROOT_TMP_DIR" to tmpDir(context).absolutePath,
+    )
+
+    fun commandArgs(
+        context: Context,
+        distro: Distro,
+        script: String,
+        guestCwd: String,
+        binds: List<String> = emptyList(),
+        extraPath: List<String> = emptyList(),
+    ): List<String> {
+        val rootfs = rootfsDir(context, distro).absolutePath
+        val path = (extraPath + GuestPath.split(':')).joinToString(":")
+        val args = mutableListOf(
+            prootBinary(context),
+            "-L",
+            "--kernel-release=$FakeKernelVersion",
+            "--link2symlink",
+            "--sysvipc",
+            "--kill-on-exit",
+            "--rootfs=$rootfs",
+            "--change-id=0:0",
+            "--cwd=$guestCwd",
+            "--bind=/dev",
+            "--bind=/dev/urandom:/dev/random",
+            "--bind=/proc",
+            "--bind=/proc/self/fd:/dev/fd",
+            "--bind=/proc/self/fd/0:/dev/stdin",
+            "--bind=/proc/self/fd/1:/dev/stdout",
+            "--bind=/proc/self/fd/2:/dev/stderr",
+            "--bind=/sys",
+            "--bind=$rootfs/proc/.loadavg:/proc/loadavg",
+            "--bind=$rootfs/proc/.stat:/proc/stat",
+            "--bind=$rootfs/proc/.uptime:/proc/uptime",
+            "--bind=$rootfs/proc/.version:/proc/version",
+            "--bind=$rootfs/proc/.vmstat:/proc/vmstat",
+            "--bind=$rootfs/proc/.sysctl_entry_cap_last_cap:/proc/sys/kernel/cap_last_cap",
+        )
+        StorageBinds.forEach { args += "--bind=$it" }
+        binds.forEach { args += "--bind=$it" }
+        args += listOf(
+            "/usr/bin/env",
+            "-i",
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
+            "LANG=C.UTF-8",
+            "PATH=$path",
+            "TERM=dumb",
+            "TMPDIR=/tmp",
+            distro.shellPath,
+            "-c",
+            script,
+        )
+        return args
+    }
+
+    fun rawArgs(
+        context: Context,
+        distro: Distro,
+        command: List<String>,
+        guestCwd: String,
+        binds: List<String> = emptyList(),
+        extraPath: List<String> = emptyList(),
+        extraEnv: List<String> = emptyList(),
+    ): List<String> {
+        val rootfs = rootfsDir(context, distro).absolutePath
+        val path = (extraPath + GuestPath.split(':')).joinToString(":")
+        val args = mutableListOf(
+            prootBinary(context),
+            "-L",
+            "--kernel-release=$FakeKernelVersion",
+            "--link2symlink",
+            "--sysvipc",
+            "--kill-on-exit",
+            "--rootfs=$rootfs",
+            "--change-id=0:0",
+            "--cwd=$guestCwd",
+            "--bind=/dev",
+            "--bind=/dev/urandom:/dev/random",
+            "--bind=/proc",
+            "--bind=/proc/self/fd:/dev/fd",
+            "--bind=/proc/self/fd/0:/dev/stdin",
+            "--bind=/proc/self/fd/1:/dev/stdout",
+            "--bind=/proc/self/fd/2:/dev/stderr",
+            "--bind=/sys",
+            "--bind=$rootfs/proc/.loadavg:/proc/loadavg",
+            "--bind=$rootfs/proc/.stat:/proc/stat",
+            "--bind=$rootfs/proc/.uptime:/proc/uptime",
+            "--bind=$rootfs/proc/.version:/proc/version",
+            "--bind=$rootfs/proc/.vmstat:/proc/vmstat",
+            "--bind=$rootfs/proc/.sysctl_entry_cap_last_cap:/proc/sys/kernel/cap_last_cap",
+        )
+        StorageBinds.forEach { args += "--bind=$it" }
+        binds.forEach { args += "--bind=$it" }
+        args += listOf(
+            "/usr/bin/env",
+            "-i",
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
+            "LANG=C.UTF-8",
+            "PATH=$path",
+            "TERM=dumb",
+            "TMPDIR=/tmp",
+        )
+        args += extraEnv
+        args += command
+        return args
+    }
+
+    fun writeShellProfile(context: Context, distro: Distro) {
+        val rootfs = rootfsDir(context, distro)
+        if (!File(rootfs, "etc").isDirectory) return
+        val isBash = distro.shellPath.endsWith("bash")
+        runCatching {
+            File(rootfs, "etc/profile.d").mkdirs()
+            val profileScript = buildString {
+                appendLine("export PATH=$GuestPath:\$PATH")
+                appendLine("export LANG=C.UTF-8")
+                appendLine("export TMPDIR=/tmp")
+                if (distro.packageManager == PackageManager.APT) {
+                    appendLine("export DEBIAN_FRONTEND=noninteractive")
+                }
+                appendLine(
+                    "export PS1='\\[\\033[01;32m\\]\\u@${distro.rootfsDirName}\\[\\033[00m\\]:\\[\\033[01;36m\\]\\w\\[\\033[00m\\]\$ '"
+                )
+                appendLine("alias ll='ls -alF'")
+            }
+            File(rootfs, "etc/profile.d/00-zapp.sh").writeText(profileScript)
+
+            if (isBash) {
+                val etcBashrc = File(rootfs, "etc/bash.bashrc")
+                if (etcBashrc.exists()) {
+                    val current = etcBashrc.readText()
+                    if (!current.contains("00-zapp")) {
+                        etcBashrc.appendText(
+                            "\n[ -f /etc/profile.d/00-zapp.sh ] && . /etc/profile.d/00-zapp.sh # 00-zapp\n"
+                        )
+                    }
+                }
+                val bashrc = File(rootfs, "root/.bashrc")
+                bashrc.parentFile?.mkdirs()
+                if (!bashrc.exists()) {
+                    bashrc.writeText(profileScript)
+                } else {
+                    val content = bashrc.readText()
+                    if (!content.contains("00-zapp.sh") && !content.contains("@${distro.rootfsDirName}")) {
+                        bashrc.appendText("\n[ -f /etc/profile.d/00-zapp.sh ] && . /etc/profile.d/00-zapp.sh\n")
+                    }
+                }
+                val profile = File(rootfs, "root/.profile")
+                if (!profile.exists()) {
+                    profile.writeText(
+                        "[ -n \"\$BASH_VERSION\" ] && [ -f ~/.bashrc ] && . ~/.bashrc\n"
+                    )
+                }
+            }
+        }
+    }
+
+    fun registerAndroidIds(context: Context, distro: Distro) {
+        val rootfs = rootfsDir(context, distro)
+        val uid = Process.myUid()
+        val userName = "aid_app_$uid"
+        val passwd = File(rootfs, "etc/passwd")
+        val shadow = File(rootfs, "etc/shadow")
+        val group = File(rootfs, "etc/group")
+        val gshadow = File(rootfs, "etc/gshadow")
+        runCatching {
+            if (passwd.exists() && !passwd.readText().contains(userName)) {
+                passwd.appendText("$userName:x:$uid:$uid:ZApp:/:/usr/sbin/nologin\n")
+            }
+            if (shadow.exists() && !shadow.readText().contains(userName)) {
+                shadow.appendText("$userName:*:18446:0:99999:7:::\n")
+            }
+        }
+        val existing = runCatching { group.readText() }.getOrDefault("")
+        val lines = StringBuilder()
+        val shadowLines = StringBuilder()
+        for (gid in supplementaryGids()) {
+            val name = "aid_$gid"
+            if (existing.contains(":$gid:") || existing.contains("$name:")) continue
+            lines.append("$name:x:$gid:root,$userName\n")
+            shadowLines.append("$name:*::root,$userName\n")
+        }
+        runCatching {
+            if (group.exists() && lines.isNotEmpty()) group.appendText(lines.toString())
+            if (gshadow.exists() && shadowLines.isNotEmpty()) gshadow.appendText(shadowLines.toString())
+        }
+    }
+
+    private fun supplementaryGids(): List<Int> {
+        val gids = linkedSetOf(Process.myUid())
+        runCatching {
+            File("/proc/self/status").forEachLine { line ->
+                when {
+                    line.startsWith("Groups:") -> line.removePrefix("Groups:")
+                    line.startsWith("Gid:") -> line.removePrefix("Gid:")
+                    else -> null
+                }?.trim()
+                    ?.split(Regex("\\s+"))
+                    ?.mapNotNull { it.toIntOrNull() }
+                    ?.forEach { gids.add(it) }
+            }
+        }
+        return gids.toList()
+    }
+}

@@ -1,0 +1,293 @@
+package com.zapp.app.terminal
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Bundle
+import android.os.IBinder
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.fragment.app.Fragment
+import com.termux.shared.termux.extrakeys.ExtraKeysConstants
+import com.termux.shared.termux.extrakeys.ExtraKeysInfo
+import com.termux.shared.termux.extrakeys.ExtraKeysView
+import com.termux.shared.termux.terminal.io.TerminalExtraKeys
+import com.termux.view.TerminalView
+import com.zapp.app.MainActivity
+import com.zapp.app.R
+import com.zapp.app.databinding.FragmentTerminalBinding
+
+class TerminalFragment : Fragment() {
+
+    private var binding: FragmentTerminalBinding? = null
+    private var service: TerminalService? = null
+    private var bound = false
+    private var currentHandle: String? = null
+    private var extraKeysView: ExtraKeysView? = null
+    private var backCallback: OnBackPressedCallback? = null
+
+    private val sessionListener = object : TerminalService.SessionEventListener {
+        override fun onSessionFinished(info: TerminalSessionInfo, remainingCount: Int) {
+            if (!isAdded) return
+            if (remainingCount == 0) {
+                // Last session ended: service stops itself; go Dashboard.
+                currentHandle = null
+                (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+            } else if (info.handle == currentHandle) {
+                // Our session died but others live: switch, stay in terminal.
+                val next = service?.getCurrentSession() ?: service?.getSessions()?.firstOrNull()
+                if (next != null) showSession(next) else {
+                    (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                }
+            }
+            refreshSessionList()
+        }
+
+        override fun onSessionListChanged(sessions: List<TerminalSessionInfo>) {
+            if (isAdded) refreshSessionList()
+        }
+
+        override fun onSessionTitleChanged(info: TerminalSessionInfo) {
+            if (isAdded && info.handle == currentHandle) updateTopBar(info)
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val svc = (binder as? TerminalService.LocalBinder)?.service() ?: return
+            service = svc
+            bound = true
+            svc.addListener(sessionListener)
+            val existing = svc.getCurrentSession()
+            if (existing != null) {
+                showSession(existing)
+            } else {
+                // First session, created lazily on first Terminal open.
+                val created = svc.createSession()
+                if (created != null) {
+                    showSession(created)
+                } else {
+                    Toast.makeText(requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
+                    (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                }
+            }
+            refreshSessionList()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service?.removeListener(sessionListener)
+            service = null
+            bound = false
+        }
+    }
+
+    override fun onCreateView(
+        inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?,
+    ): View {
+        val viewBinding = FragmentTerminalBinding.inflate(inflater, container, false)
+        binding = viewBinding
+        return viewBinding.root
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        val b = binding ?: return
+
+        ViewCompat.setOnApplyWindowInsetsListener(b.terminalTopBar) { v, insets ->
+            val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            v.setPadding(v.paddingLeft, top, v.paddingRight, v.paddingBottom)
+            insets
+        }
+
+        b.btnTerminalMenu.setOnClickListener {
+            (activity as? MainActivity)?.openDrawer()
+        }
+        b.btnNewSession.setOnClickListener { newSession() }
+        b.btnSessionList.setOnClickListener { showSessionList() }
+        b.btnKeyboard.setOnClickListener { toggleSoftKeyboard() }
+        b.sessionTitle.setOnClickListener { showSessionList() }
+
+        // TerminalView wiring: client first, then extra keys.
+        val terminalView = b.terminalView
+        terminalView.setTerminalViewClient(
+            ZappTerminalViewClient(requireContext(), terminalView) { toggleSoftKeyboard() },
+        )
+        terminalView.isFocusableInTouchMode = true
+        setupExtraKeys(b, terminalView)
+
+        backCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                // Back goes to Dashboard; sessions stay alive.
+                (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+            }
+        }.also { requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (activity as? MainActivity)?.setMenuButtonVisible(false)
+        backCallback?.isEnabled = true
+        bindTerminalService()
+        // Re-attach after a hide/show cycle.
+        val svc = service
+        val current = currentHandle?.let { svc?.getSession(it) } ?: svc?.getCurrentSession()
+        if (current != null) showSession(current)
+        binding?.terminalView?.requestFocus()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        backCallback?.isEnabled = false
+        hideSoftKeyboard()
+        runCatching { binding?.terminalView?.attachSession(null) }
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (!isAdded) return
+        if (hidden) {
+            (activity as? MainActivity)?.setMenuButtonVisible(true)
+        } else {
+            (activity as? MainActivity)?.setMenuButtonVisible(false)
+            backCallback?.isEnabled = true
+        }
+    }
+
+    override fun onDestroyView() {
+        if (bound) {
+            runCatching { requireContext().unbindService(serviceConnection) }
+            bound = false
+        }
+        service?.removeListener(sessionListener)
+        service = null
+        extraKeysView = null
+        binding = null
+        super.onDestroyView()
+    }
+
+    // --- sessions -------------------------------------------------------
+
+    private fun bindTerminalService() {
+        if (bound) return
+        val ctx = requireContext()
+        TerminalService.start(ctx)
+        val intent = Intent(ctx, TerminalService::class.java)
+        bound = ctx.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    fun showSession(info: TerminalSessionInfo) {
+        currentHandle = info.handle
+        service?.setCurrentHandle(info.handle)
+        val terminalView = binding?.terminalView ?: return
+        terminalView.attachSession(info.terminalSession)
+        terminalView.post { terminalView.updateSize() }
+        terminalView.requestFocus()
+        updateTopBar(info)
+    }
+
+    private fun newSession() {
+        val svc = service ?: run {
+            bindTerminalService()
+            Toast.makeText(requireContext(), R.string.terminal_starting, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val created = svc.createSession()
+        if (created == null) {
+            Toast.makeText(requireContext(), R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
+        } else {
+            showSession(created)
+        }
+    }
+
+    fun switchToSession(handle: String) {
+        service?.getSession(handle)?.let { showSession(it) }
+    }
+
+    fun killSession(handle: String) {
+        service?.killSession(handle)
+    }
+
+    fun renameSession(handle: String, newName: String) {
+        service?.renameSession(handle, newName)
+        refreshSessionList()
+    }
+
+    private fun updateTopBar(info: TerminalSessionInfo) {
+        binding?.sessionTitle?.text = info.displayName
+    }
+
+    private fun refreshSessionList() {
+        val count = service?.sessionCount() ?: 0
+        binding?.sessionCount?.text =
+            if (count > 0) getString(R.string.terminal_session_count, count) else ""
+    }
+
+    // --- extra keys -----------------------------------------------------
+
+    private fun setupExtraKeys(b: FragmentTerminalBinding, terminalView: TerminalView) {
+        val keysView = b.extraKeysView
+        extraKeysView = keysView
+        keysView.setExtraKeysViewClient(TerminalExtraKeys(terminalView))
+        val info = runCatching {
+            // Style "default".
+            ExtraKeysInfo(
+                DEFAULT_EXTRA_KEYS,
+                "default",
+                ExtraKeysConstants.CONTROL_CHARS_ALIASES,
+            )
+        }.getOrNull()
+        val heightPx = (resources.displayMetrics.density * 96).toInt()
+        if (info != null) keysView.reload(info, heightPx.toFloat())
+    }
+
+    // --- session list ---------------------------------------------------
+
+    private fun showSessionList() {
+        val svc = service ?: return
+        TerminalSessionListSheet.newInstance(
+            sessions = svc.getSessions(),
+            currentHandle = currentHandle,
+        ).apply {
+            onSelect = { handle -> switchToSession(handle) }
+            onKill = { handle -> killSession(handle) }
+            onRename = { handle, name -> renameSession(handle, name) }
+        }.show(parentFragmentManager, TAG_SESSION_SHEET)
+    }
+
+    // --- keyboard / IME -------------------------------------------------
+
+    private fun toggleSoftKeyboard() {
+        val view = binding?.terminalView ?: return
+        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            ?: return
+        if (imm.isActive(view)) {
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
+        } else {
+            view.requestFocus()
+            imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideSoftKeyboard() {
+        val view = binding?.terminalView ?: return
+        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            ?: return
+        imm.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    companion object {
+        private const val TAG_SESSION_SHEET = "terminal_sessions"
+
+        // Default extra-keys layout, two rows.
+        const val DEFAULT_EXTRA_KEYS =
+            "[['ESC','/',{key: '-', popup: '|'},'HOME','UP','END','PGUP'], " +
+                "['TAB','CTRL','ALT','LEFT','DOWN','RIGHT','PGDN']]"
+    }
+}

@@ -27,6 +27,8 @@ import com.zapp.app.ui.dumper.Il2CppDumperFragment
 import com.zapp.app.ui.hex.HexViewerFragment
 import com.zapp.app.ui.inject.InjectLibFragment
 import com.zapp.app.ui.settings.SettingsFragment
+import com.zapp.app.terminal.TerminalFragment
+import com.zapp.app.terminal.TerminalService
 
 // Hosts the navigation drawer; no action bar, a floating button opens the drawer.
 class MainActivity : AppCompatActivity() {
@@ -63,6 +65,13 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
+        // Live terminal session count on the Terminal drawer item.
+        TerminalService.addSessionCountListener { count ->
+            val label = getString(R.string.menu_terminal)
+            binding.navView.menu.findItem(R.id.nav_terminal).title =
+                if (count > 0) "$label ($count)" else label
+        }
+
         // Back closes the drawer first, moves task to background if MCP is running, else default back.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -76,6 +85,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+
+        if (savedInstanceState == null &&
+            intent.getBooleanExtra(TerminalService.EXTRA_OPEN_TERMINAL, false)
+        ) {
+            openSection(R.id.nav_terminal)
+            return
+        }
 
         if (savedInstanceState == null && handleExternalOpen(intent)) {
             return
@@ -104,6 +120,7 @@ class MainActivity : AppCompatActivity() {
                 is HexViewerFragment -> R.id.nav_hex
                 is ReStudioFragment -> R.id.nav_re_studio
                 is SettingsFragment -> R.id.nav_settings
+                is TerminalFragment -> R.id.nav_terminal
                 else -> R.id.nav_dashboard
             }
             val activeTag = "sec_$currentSectionId"
@@ -126,6 +143,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(TerminalService.EXTRA_OPEN_TERMINAL, false)) {
+            openSection(R.id.nav_terminal)
+        }
         handleExternalOpen(intent)
     }
 
@@ -182,11 +202,18 @@ class MainActivity : AppCompatActivity() {
         button.isClickable = visible
     }
 
+    // Opens the navigation drawer; used by TerminalFragment's own top bar.
+    fun openDrawer() {
+        binding.drawerLayout.openDrawer(GravityCompat.START)
+    }
+
     // Shows/hides cached drawer fragments so switching sections never destroys RE Studio / active sessions.
     fun openSection(menuId: Int) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         currentFocus?.windowToken?.let { imm?.hideSoftInputFromWindow(it, 0) }
-        setMenuButtonVisible(true)
+        // Terminal hides the floating button (it has its own top bar);
+        // every other section shows it.
+        setMenuButtonVisible(menuId != R.id.nav_terminal)
         val tag = "sec_$menuId"
         val existing = supportFragmentManager.findFragmentByTag(tag)
         if (menuId == currentSectionId && existing != null && !existing.isHidden) {
@@ -210,6 +237,7 @@ class MainActivity : AppCompatActivity() {
                 R.id.nav_antisplit -> AntiSplitFragment()
                 R.id.nav_inject -> InjectLibFragment()
                 R.id.nav_settings -> SettingsFragment()
+                R.id.nav_terminal -> TerminalFragment()
                 else -> DashboardFragment()
             }
             tx.add(R.id.fragment_container, fragment, tag)
