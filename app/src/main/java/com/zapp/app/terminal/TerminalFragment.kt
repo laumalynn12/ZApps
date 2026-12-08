@@ -2,7 +2,6 @@ package com.zapp.app.terminal
 
 import android.Manifest
 import android.app.AlertDialog
-import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -51,6 +50,7 @@ class TerminalFragment : Fragment() {
     private var backCallback: OnBackPressedCallback? = null
     private var creatingSession = false
     private var sessionAdapter: TerminalDrawerSessionAdapter? = null
+    private var aiToolAdapter: AiToolAdapter? = null
 
     private val notificationLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -72,6 +72,7 @@ class TerminalFragment : Fragment() {
                 }
             }
             refreshSessionList()
+            refreshAiTools()
         }
 
         override fun onSessionListChanged(sessions: List<TerminalSessionInfo>) {
@@ -168,7 +169,6 @@ class TerminalFragment : Fragment() {
             onFontSizeChanged = { DistroPrefs.setFontSize(requireContext(), it) },
         ) { toggleSoftKeyboard() }
         viewClient = client
-        updateFontSizeLabel()
         terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
         // Extra keys inflate many buttons; keep first frame light.
@@ -232,6 +232,7 @@ class TerminalFragment : Fragment() {
         service?.removeListener(sessionListener)
         service = null
         sessionAdapter = null
+        aiToolAdapter = null
         extraKeysView = null
         viewClient = null
         binding = null
@@ -430,29 +431,12 @@ class TerminalFragment : Fragment() {
             closeRightDrawer()
             newSession()
         }
-        b.toolNewSession.setOnClickListener {
-            closeRightDrawer()
-            newSession()
-        }
-        b.toolKillAll.setOnClickListener {
-            closeRightDrawer()
-            service?.killAllSessions()
-        }
-        b.toolKeyboard.setOnClickListener {
-            closeRightDrawer()
-            toggleSoftKeyboard()
-        }
-        b.toolFontSmaller.setOnClickListener { changeFontSize(-2) }
-        b.toolFontBigger.setOnClickListener { changeFontSize(2) }
-        b.toolPaste.setOnClickListener { pasteFromClipboard() }
-        b.toolClear.setOnClickListener {
-            binding?.terminalView?.inputCodePoint(
-                TerminalView.KEY_EVENT_SOURCE_VIRTUAL_KEYBOARD, 'l'.code, true, false,
-            )
-            closeRightDrawer()
-        }
+        val toolsAdapter = AiToolAdapter { tool -> onAiToolTap(tool) }
+        aiToolAdapter = toolsAdapter
+        b.panelTools.layoutManager = LinearLayoutManager(requireContext())
+        b.panelTools.itemAnimator = null
+        b.panelTools.adapter = toolsAdapter
         selectDrawerTab(tools = false)
-        updateFontSizeLabel()
         refreshSessionList()
     }
 
@@ -478,7 +462,7 @@ class TerminalFragment : Fragment() {
                 if (tools) R.color.text_primary else R.color.text_secondary,
             )
         )
-        if (tools) updateFontSizeLabel() else refreshSessionList()
+        if (tools) refreshAiTools() else refreshSessionList()
     }
 
     private fun openRightDrawer(tools: Boolean) {
@@ -491,29 +475,57 @@ class TerminalFragment : Fragment() {
         binding?.terminalDrawerLayout?.closeDrawer(GravityCompat.END)
     }
 
-    private fun changeFontSize(step: Int) {
-        viewClient?.changeFontSize(step)
-        updateFontSizeLabel()
-    }
-
-    private fun updateFontSizeLabel() {
-        val b = binding ?: return
-        val size = viewClient?.currentFontSize ?: return
-        b.toolFontSize.text = getString(R.string.terminal_tool_font_size, size)
-    }
-
-    private fun pasteFromClipboard() {
+    private fun refreshAiTools() {
+        val adapter = aiToolAdapter ?: return
         val ctx = context ?: return
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }
-            ?.getItemAt(0)?.coerceToText(ctx)?.toString()
-        if (text.isNullOrEmpty()) {
-            Toast.makeText(ctx, R.string.terminal_clipboard_empty, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val installed = withContext(Dispatchers.IO) {
+                val distro = ZappDistroSessions.resolveDistro(ctx, null)
+                if (distro == null) {
+                    emptyMap()
+                } else {
+                    AiTools.all.associate { it.id to AiTools.isInstalled(ctx, distro, it) }
+                }
+            }
+            if (isAdded) adapter.submit(installed)
+        }
+    }
+
+    private fun onAiToolTap(tool: AiTool) {
+        val ctx = context ?: return
+        val svc = service ?: run {
+            bindTerminalService()
+            Toast.makeText(ctx, R.string.terminal_starting, Toast.LENGTH_SHORT).show()
             return
         }
-        binding?.terminalView?.mEmulator?.paste(text)
-        closeRightDrawer()
-        binding?.terminalView?.requestFocus()
+        lifecycleScope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                val distro = ZappDistroSessions.resolveDistro(ctx, null)
+                    ?: return@withContext null
+                val command = if (AiTools.isInstalled(ctx, distro, tool)) {
+                    AiTools.launchCommand(distro, tool)
+                } else {
+                    AiTools.installCommand(distro, tool)
+                }
+                svc.prepareSession(
+                    name = tool.name,
+                    bootCommand = command,
+                    requireDistro = true,
+                )
+            }
+            if (!isAdded) return@launch
+            if (prepared == null) {
+                Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val created = svc.createPreparedSession(prepared)
+            if (created == null) {
+                Toast.makeText(ctx, R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
+            } else {
+                closeRightDrawer()
+                showSession(created)
+            }
+        }
     }
 
     private fun showRenameDialog(handle: String, currentName: String) {

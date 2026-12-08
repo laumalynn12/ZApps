@@ -121,12 +121,19 @@ class TerminalService : Service() {
         name: String? = null,
         cwd: String? = null,
         failsafe: Boolean = false,
+        bootCommand: String? = null,
+        requireDistro: Boolean = false,
     ): PreparedSession? {
         if (sessions.size >= MAX_SESSIONS) return null
         if (!ensureNativeLoaded()) return null
 
         val workDir = cwd ?: ZappShellEnvironment.defaultCwd(this)
-        val spec = if (!failsafe) ZappDistroSessions.prootSpec(this, distroId) else null
+        val spec = if (!failsafe) {
+            ZappDistroSessions.prootSpec(this, distroId, bootCommand)
+        } else {
+            null
+        }
+        if (requireDistro && spec == null) return null
 
         val executable: String
         val args: Array<String>
@@ -196,8 +203,11 @@ class TerminalService : Service() {
         name: String? = null,
         cwd: String? = null,
         failsafe: Boolean = false,
-    ): TerminalSessionInfo? =
-        createPreparedSession(prepareSession(distroId, name, cwd, failsafe))
+        bootCommand: String? = null,
+        requireDistro: Boolean = false,
+    ): TerminalSessionInfo? = createPreparedSession(
+        prepareSession(distroId, name, cwd, failsafe, bootCommand, requireDistro)
+    )
 
     fun killSession(handle: String) {
         val info = getSession(handle) ?: return

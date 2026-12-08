@@ -18,14 +18,9 @@
     <string name="terminal_sessions">Sessions</string>
     <string name="terminal_tab_tools">Tools</string>
     <string name="terminal_tool_new_session">Sesi baru</string>
-    <string name="terminal_tool_kill_all">Matikan semua sesi</string>
-    <string name="terminal_tool_keyboard">Keyboard</string>
-    <string name="terminal_tool_font_smaller">Font −</string>
-    <string name="terminal_tool_font_bigger">Font +</string>
-    <string name="terminal_tool_font_size">%1$d</string>
-    <string name="terminal_tool_paste">Tempel dari clipboard</string>
-    <string name="terminal_tool_clear">Bersihkan layar</string>
-    <string name="terminal_clipboard_empty">Clipboard kosong</string>
+    <string name="terminal_tool_install">Install</string>
+    <string name="terminal_tool_installed">Terinstall</string>
+    <string name="terminal_tool_no_distro">Install distro dulu di Settings.</string>
     <string name="terminal_no_sessions">Tidak ada sesi berjalan.</string>
     <!-- %1$d = live session count -->
     <string name="terminal_session_count">%1$d sesi</string>

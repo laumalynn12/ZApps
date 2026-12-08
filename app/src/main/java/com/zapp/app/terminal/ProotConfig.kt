@@ -12,7 +12,7 @@ object ProotConfig {
     const val InstallMarker = ".installed"
 
     private const val GuestPath =
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "/root/.local/bin:/root/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
     private const val PrimaryStorage = "/storage/emulated/0"
 

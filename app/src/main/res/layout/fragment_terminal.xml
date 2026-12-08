@@ -184,83 +184,13 @@
                 android:visibility="gone" />
         </LinearLayout>
 
-        <ScrollView
+        <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/panel_tools"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="16dp"
             android:layout_weight="1"
-            android:visibility="gone">
+            android:visibility="gone" />
 
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <Button
-                    android:id="@+id/tool_new_session"
-                    style="@style/TerminalToolButton"
-                    android:text="@string/terminal_tool_new_session" />
-
-                <Button
-                    android:id="@+id/tool_kill_all"
-                    style="@style/TerminalToolButton"
-                    android:text="@string/terminal_tool_kill_all" />
-
-                <Button
-                    android:id="@+id/tool_keyboard"
-                    style="@style/TerminalToolButton"
-                    android:text="@string/terminal_tool_keyboard" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <Button
-                        android:id="@+id/tool_font_smaller"
-                        android:layout_width="0dp"
-                        android:layout_height="52dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_session_row"
-                        android:text="@string/terminal_tool_font_smaller"
-                        android:textAllCaps="false"
-                        android:textColor="@color/text_primary"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:id="@+id/tool_font_size"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="13sp" />
-
-                    <Button
-                        android:id="@+id/tool_font_bigger"
-                        android:layout_width="0dp"
-                        android:layout_height="52dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_session_row"
-                        android:text="@string/terminal_tool_font_bigger"
-                        android:textAllCaps="false"
-                        android:textColor="@color/text_primary"
-                        android:textSize="14sp" />
-                </LinearLayout>
-
-                <Button
-                    android:id="@+id/tool_paste"
-                    style="@style/TerminalToolButton"
-                    android:text="@string/terminal_tool_paste" />
-
-                <Button
-                    android:id="@+id/tool_clear"
-                    style="@style/TerminalToolButton"
-                    android:text="@string/terminal_tool_clear" />
-            </LinearLayout>
-        </ScrollView>
     </LinearLayout>
 </androidx.drawerlayout.widget.DrawerLayout>

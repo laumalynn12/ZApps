@@ -29,12 +29,17 @@ object ZappDistroSessions {
         return fallback
     }
 
-    fun prootSpec(context: Context, distroId: String?): ProotSessionSpec? {
+    fun prootSpec(
+        context: Context,
+        distroId: String?,
+        bootCommand: String? = null,
+    ): ProotSessionSpec? {
         val distro = resolveDistro(context, distroId) ?: return null
         return ProotSessionSpec(
             executable = ProotConfig.prootBinary(context),
             // Element [0] is the "proot" placeholder; drop it.
-            args = ProotConfig.prootArgs(context, distro).drop(1).toTypedArray(),
+            args = ProotConfig.prootArgs(context, distro, bootCommand = bootCommand)
+                .drop(1).toTypedArray(),
             hostEnv = ProotConfig.prootEnv(context),
             distroId = distro.id,
             label = "${distro.name} ${distro.version}",
