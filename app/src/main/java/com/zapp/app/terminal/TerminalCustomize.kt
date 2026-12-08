@@ -255,7 +255,8 @@ object TerminalCustomize {
                 "curl ca-certificates bash tar",
                 "bash curl ca-certificates tar",
                 "curl ca-certificates bash tar",
-            ) + " && curl -sS https://starship.rs/install.sh | sh -s -- -y -b \"\$HOME/.local/bin\""
+            ) + " && mkdir -p \"\$HOME/.local/bin\" && " +
+                "curl -sS https://starship.rs/install.sh | sh -s -- -y -b \"\$HOME/.local/bin\""
         }
         return "echo 'Memasang Starship...'; $install; " +
             "if test -x \"\$HOME/.local/bin/starship\" || command -v starship >/dev/null 2>&1; " +
