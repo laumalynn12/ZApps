@@ -10,6 +10,12 @@ class DistroInstallNotifications(private val context: Context) {
 
     fun showProgress(distro: Distro, phase: InstallPhase) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (phase is InstallPhase.Done || phase is InstallPhase.Failed ||
+            phase is InstallPhase.Cancelled
+        ) {
+            nm.cancel(NOTIFICATION_ID_BASE + distro.id.hashCode())
+            return
+        }
         ensureChannel(nm)
         val notification = when (phase) {
             is InstallPhase.Downloading -> NotificationCompat.Builder(context, CHANNEL_ID)
@@ -49,34 +55,10 @@ class DistroInstallNotifications(private val context: Context) {
                 .setOngoing(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build()
-            InstallPhase.Done -> NotificationCompat.Builder(context, CHANNEL_ID)
-                .setContentTitle(context.getString(R.string.distro_notif_done, distro.name))
-                .setContentText(context.getString(R.string.distro_notif_done_detail))
-                .setSmallIcon(R.drawable.ic_settings)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .build()
-            is InstallPhase.Failed -> NotificationCompat.Builder(context, CHANNEL_ID)
-                .setContentTitle(context.getString(R.string.distro_notif_failed, distro.name))
-                .setContentText(phase.message)
-                .setSmallIcon(R.drawable.ic_settings)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .build()
-            InstallPhase.Cancelled -> NotificationCompat.Builder(context, CHANNEL_ID)
-                .setContentTitle(context.getString(R.string.distro_notif_cancelled, distro.name))
-                .setContentText(context.getString(R.string.distro_notif_cancelled_detail))
-                .setSmallIcon(R.drawable.ic_settings)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .build()
+            InstallPhase.Done, is InstallPhase.Failed, InstallPhase.Cancelled,
             InstallPhase.Idle -> return
         }
         nm.notify(NOTIFICATION_ID_BASE + distro.id.hashCode(), notification)
-        if (phase is InstallPhase.Done || phase is InstallPhase.Failed ||
-            phase is InstallPhase.Cancelled
-        ) {
-        }
     }
 
     fun dismiss(distro: Distro) {
