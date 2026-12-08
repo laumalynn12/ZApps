@@ -129,13 +129,13 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/tab_tema"
+                android:id="@+id/tab_theme"
                 android:layout_width="0dp"
                 android:layout_height="44dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_re_tab_inactive"
                 android:gravity="center"
-                android:text="@string/terminal_tab_tema"
+                android:text="@string/terminal_tab_theme"
                 android:textColor="@color/text_secondary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -206,7 +206,7 @@
             android:visibility="gone" />
 
         <ScrollView
-            android:id="@+id/panel_tema"
+            android:id="@+id/panel_theme"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="16dp"
@@ -214,7 +214,7 @@
             android:visibility="gone">
 
             <LinearLayout
-                android:id="@+id/tema_content"
+                android:id="@+id/theme_content"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical" />

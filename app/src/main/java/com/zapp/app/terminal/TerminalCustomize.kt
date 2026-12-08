@@ -88,7 +88,7 @@ object TerminalCustomize {
     )
 
     fun presetName(id: String): String =
-        if (id == "default") "Default (tanpa preset)"
+        if (id == "default") "Default (no preset)"
         else id.split('-').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }
 
     data class State(
@@ -97,14 +97,12 @@ object TerminalCustomize {
         val starshipSetup: Boolean,
         val zshEnabled: Boolean,
         val zshInstalled: Boolean,
-        val fastfetchEnabled: Boolean,
-        val fastfetchInstalled: Boolean,
     )
 
     fun state(context: Context, distro: Distro?): State {
-        if (distro == null) return State(null, "default", false, false, false, false, false)
+        if (distro == null) return State(null, "default", false, false, false)
         val rootfs = ProotConfig.rootfsDir(context, distro)
-        cleanLegacyBle(rootfs)
+        cleanLegacy(rootfs)
         val enabled = enabledBlocks(rootfs)
         val toml = File(rootfs, "root/.config/starship.toml")
         var preset = DistroPrefs.starshipPreset(context, distro.id)
@@ -115,10 +113,6 @@ object TerminalCustomize {
             starshipSetup = starshipInstalled(rootfs) && "starship" in enabled,
             zshEnabled = "zsh" in enabled,
             zshInstalled = zshInstalled(rootfs),
-            fastfetchEnabled = "fastfetch" in enabled,
-            fastfetchInstalled = listOf(
-                "/root/.local/bin/fastfetch", "/usr/bin/fastfetch", "/usr/local/bin/fastfetch",
-            ).any { ProotConfig.guestPathExists(rootfs, it) },
         )
     }
 
@@ -143,24 +137,24 @@ object TerminalCustomize {
             "/root/.local/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh",
         )
 
-    // Shell to exec after a setup script succeeds.
     private fun reloadShell(rootfs: File): String =
         if ("zsh" in enabledBlocks(rootfs) && zshExists(rootfs)) "zsh" else "bash"
 
-    private fun cleanLegacyBle(rootfs: File) {
-        val bashrc = File(rootfs, "root/.bashrc")
-        val zshrc = File(rootfs, "root/.zshrc")
-        val hasBle = listOf(bashrc, zshrc).any {
-            it.exists() && runCatching { it.readText() }.getOrDefault("").contains("zapp-blesh")
+    // Drop removed features' rc markers.
+    private fun cleanLegacy(rootfs: File) {
+        val rcFiles = listOf(File(rootfs, "root/.bashrc"), File(rootfs, "root/.zshrc"))
+        val hasLegacy = rcFiles.any { file ->
+            file.exists() && runCatching { file.readText() }.getOrDefault("").let {
+                it.contains("zapp-blesh") || it.contains("zapp-fastfetch")
+            }
         }
         val bleDir = File(rootfs, "root/.local/share/blesh")
-        if (!hasBle && !bleDir.exists()) return
-        if (hasBle) rewriteRcFiles(rootfs, enabledBlocks(rootfs))
+        if (!hasLegacy && !bleDir.exists()) return
+        if (hasLegacy) rewriteRcFiles(rootfs, enabledBlocks(rootfs))
         if (bleDir.exists()) runCatching { bleDir.deleteRecursively() }
     }
 
-    // Writes preset + bashrc markers host-side. Returns typed command if setup
-    // still needs installing/reloading, null if applied silently.
+    // Typed command if setup is needed, null if applied silently.
     fun applyPreset(context: Context, distro: Distro, presetId: String): String? {
         val rootfs = ProotConfig.rootfsDir(context, distro)
         val wasSetup = state(context, distro).starshipSetup
@@ -172,24 +166,18 @@ object TerminalCustomize {
         return starshipCommand(context, distro, rootfs)
     }
 
-    // Returns typed command when the current session must install or reload
-    // its shell, null for a plain toggle.
+    // Typed command if install/reload is needed, else null.
     fun setToggle(context: Context, distro: Distro, id: String, on: Boolean): String? {
         val rootfs = ProotConfig.rootfsDir(context, distro)
         ensureSkeleton(rootfs)
-        cleanLegacyBle(rootfs)
+        cleanLegacy(rootfs)
         setBlock(rootfs, id, on)
-        if (id == "zsh") {
-            if (!on) {
-                val shell = if (bashExists(rootfs)) "bash" else distro.shellPath
-                return "clear; exec $shell -l"
-            }
-            if (zshInstalled(rootfs)) return "clear; exec zsh -l"
-            return zshCommand(context, distro, rootfs)
+        if (!on) {
+            val shell = if (bashExists(rootfs)) "bash" else distro.shellPath
+            return "clear; exec $shell -l"
         }
-        if (!on) return null
-        if (state(context, distro).fastfetchInstalled) return null
-        return fastfetchCommand(context, distro, rootfs)
+        if (zshInstalled(rootfs)) return "clear; exec zsh -l"
+        return zshCommand(context, distro, rootfs)
     }
 
     private fun writePreset(context: Context, rootfs: File, presetId: String) {
@@ -221,22 +209,12 @@ object TerminalCustomize {
     }
 
     private val bashBlocks: List<Pair<String, List<String>>> = listOf(
-        "fastfetch" to listOf(
-            "if [[ \$- == *i* && -z \"\${ZAPP_FASTFETCH_SHOWN:-}\" ]] && " +
-                "command -v fastfetch >/dev/null 2>&1; then " +
-                "export ZAPP_FASTFETCH_SHOWN=1; fastfetch; fi",
-        ),
         "starship" to listOf(
             "command -v starship >/dev/null 2>&1 && eval \"\$(starship init bash)\"",
         ),
     )
 
     private val zshBlocks: List<Pair<String, List<String>>> = listOf(
-        "fastfetch" to listOf(
-            "if [[ -o interactive && -z \"\${ZAPP_FASTFETCH_SHOWN:-}\" ]] && " +
-                "command -v fastfetch >/dev/null 2>&1; then " +
-                "export ZAPP_FASTFETCH_SHOWN=1; fastfetch; fi",
-        ),
         "starship" to listOf(
             "command -v starship >/dev/null 2>&1 && eval \"\$(starship init zsh)\"",
         ),
@@ -339,29 +317,6 @@ object TerminalCustomize {
                 "test -f \"$plugins/zsh-autosuggestions/zsh-autosuggestions.zsh\" && " +
                 "test -f \"$plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh\"",
             "zsh",
-        )
-    }
-
-    private fun fastfetchCommand(context: Context, distro: Distro, rootfs: File): String {
-        val fallback = "mkdir -p \"\$HOME/.local/bin\" /tmp/zapp-fastfetch && " +
-            "curl -fsSL \"https://github.com/fastfetch-cli/fastfetch/releases/latest/download/" +
-            "fastfetch-linux-\$(uname -m).tar.gz\" | tar -xzf - -C /tmp/zapp-fastfetch && " +
-            "cp \"\$(find /tmp/zapp-fastfetch -name fastfetch -type f | head -n 1)\" " +
-            "\"\$HOME/.local/bin/fastfetch\" && chmod +x \"\$HOME/.local/bin/fastfetch\""
-        val body = when (distro.packageManager) {
-            PackageManager.APT ->
-                deps(distro, "bash curl ca-certificates tar", "", "") +
-                    " && (apt-get install -y fastfetch || ($fallback))"
-            PackageManager.APK ->
-                deps(distro, "", "bash curl ca-certificates tar fastfetch", "")
-            PackageManager.XBPS ->
-                deps(distro, "", "", "bash curl ca-certificates tar") +
-                    " && (xbps-install -Sy fastfetch || ($fallback))"
-        }
-        return ZappInstallScript.typedCommand(
-            context, distro, "Fastfetch", body,
-            "command -v fastfetch >/dev/null 2>&1 || test -x \"\$HOME/.local/bin/fastfetch\"",
-            reloadShell(rootfs),
         )
     }
 }

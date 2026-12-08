@@ -5,8 +5,7 @@ import java.io.File
 
 object ZappInstallScript {
 
-    // Writes the real install script into the rootfs and returns a short
-    // typed line, so the long command never shows on screen.
+    // Script goes to rootfs; only a short line is typed.
     fun typedCommand(
         context: Context,
         distro: Distro,
@@ -21,14 +20,14 @@ object ZappInstallScript {
         val script = buildString {
             appendLine("export PATH=\"\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH\"")
             appendLine("clear")
-            appendLine("echo 'Memasang $title...'")
+            appendLine("echo 'Installing $title...'")
             appendLine(body)
             appendLine("if $check; then")
             appendLine("  clear")
             appendLine("  rm -f \"\$0\"")
             appendLine("  exit 0")
             appendLine("else")
-            appendLine("  echo 'Pemasangan $title gagal, lihat pesan di atas.'")
+            appendLine("  echo 'Installing $title failed, see the output above.'")
             appendLine("  rm -f \"\$0\"")
             appendLine("  exit 1")
             appendLine("fi")

@@ -1,20 +1,48 @@
 # ZApp
 
-Production-ready Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
+Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
+
+## Features
+
+- Dashboard, IL2CPP dumper, anti-split merger, library injector, hex editor,
+  RE Studio (ELF browser/disassembler).
+- Terminal: proot Linux distros on a non-root phone, Termux terminal
+  view/emulator, PTY ported to Rust inside `libTools.so` (no separate
+  `libtermux.so`).
+  - Distros: Ubuntu 24.04.4, Alpine 3.21/3.20, Debian 13.8, Kali
+    2026.3-minimal, Void 20250202. Installer in Settings with download
+    progress, SHA-256 check, extract progress; switching keeps the old
+    rootfs, explicit delete removes it.
+  - Lazy foreground service, max 8 sessions, session notification
+    (Open/New/Kill all), extra keys above the keyboard, pinch zoom,
+    bracketed paste, JetBrainsMono Nerd Font.
+  - Right drawer (`≡` key): Sessions (switch/rename/kill), Tools
+    (OpenCode, Claude Code, Google Antigravity, Hermes Agent, Codex —
+    install in the current session, open installed tools in a new
+    session), Theme (terminal color palettes, Starship prompt presets,
+    zsh autosuggestion + syntax highlighting toggle).
+  - Install commands run hidden behind an "Installing …" line and clear
+    the screen on success.
+  - Files app / MT Manager access via one SAF root `ZApp/` with a folder
+    per installed distro holding its rootfs.
 
 ## Structure
 
 - `MainActivity` — toolbar, hamburger drawer, fragment host.
-- `ui/home`, `ui/explore`, `ui/profile`, `ui/settings` — one fragment per drawer section.
-- `res/layout` — DrawerLayout + NavigationView, one shared section layout.
-- `res/drawable` — Material vector icons only. No emoji icons.
-- `res/values` — strings, colors (brand palette), theme.
+- `ui/*` — one fragment per drawer section; `ui/settings` also hosts the
+  distro installer.
+- `terminal/` — terminal fragment/service, distro catalogue/installer,
+  AI tools, theme customization, DocumentsProvider.
+- `res/layout`, `res/drawable`, `res/values` — layouts, Material vector
+  icons, strings/colors/theme.
 
 ## Rules
 
 - Kotlin only.
-- Comments: English, minimal, to the point.
+- Comments: English, minimal, to the point, no references.
+- UI text: English only.
 - Icons: real vector icons, never emoji.
+- Update this README with every new feature.
 
 ## Build
 
@@ -26,14 +54,17 @@ Production-ready Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon p
 Release signing: create `keystore.properties` in the project root with
 `storeFile`, `storePassword`, `keyAlias`, `keyPassword`.
 
+CI: GitHub Actions `build.yml`, manual dispatch only.
+
 ## Native engine (Il2Cpp)
 
-The Il2Cpp dumper engine is a Rust workspace that lives inside this
-project at `l2cpp/`:
+The Il2Cpp dumper engine is a Rust workspace inside this project at
+`il2cpp/`:
 
 - `core/` — the dumper library (`il2cppdumper_core`).
 - `jni/` — JNI bridge crate; builds `libTools.so`, loaded from Kotlin via
-  `System.loadLibrary("Tools")` (`com.zapp.app.il2cpp.NativeTools`).
+  `System.loadLibrary("Tools")` (`com.zapp.app.il2cpp.NativeTools`). The
+  terminal PTY also lives here (`termux_pty.rs`).
 - `cli/` — standalone command-line frontend for the same core.
 
 Rebuild `libTools.so` (needs Rust + Android NDK r28c):

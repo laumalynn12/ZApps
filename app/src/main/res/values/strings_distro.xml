@@ -1,57 +1,57 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distro_section_title">Distro terminal</string>
-    <string name="distro_active_note">Distro aktif: %1$s %2$s. Sesi baru memakai distro ini.</string>
-    <string name="distro_active_note_none">Belum ada distro aktif.</string>
+    <string name="distro_section_title">Terminal distros</string>
+    <string name="distro_active_note">Active distro: %1$s %2$s. New sessions use this distro.</string>
+    <string name="distro_active_note_none">No active distro yet.</string>
 
     <string name="distro_card_title">%1$s %2$s</string>
-    <string name="distro_card_meta">Paket: %1$s · Shell: %2$s</string>
-    <string name="distro_card_sizes">Download: %1$.1f MB · Terinstall: %2$.1f MB</string>
+    <string name="distro_card_meta">Packages: %1$s · Shell: %2$s</string>
+    <string name="distro_card_sizes">Download: %1$.1f MB · Installed: %2$.1f MB</string>
     <string name="distro_card_size_download_only">Download: %.1f MB</string>
-    <string name="distro_hint_alpine_sh">Shell /bin/sh (BusyBox ash). Untuk bash: jalankan `apk add bash` di dalam terminal.</string>
+    <string name="distro_hint_alpine_sh">Shell /bin/sh (BusyBox ash). For bash, run `apk add bash` in the terminal.</string>
 
-    <string name="distro_status_active">Aktif</string>
-    <string name="distro_status_installed">Terinstall</string>
-    <string name="distro_status_not_installed">Belum install</string>
+    <string name="distro_status_active">Active</string>
+    <string name="distro_status_installed">Installed</string>
+    <string name="distro_status_not_installed">Not installed</string>
     <string name="distro_status_downloading">Downloading…</string>
     <string name="distro_status_extracting">Extracting…</string>
-    <string name="distro_status_verifying">Verifikasi checksum…</string>
-    <string name="distro_status_finalizing">Finalisasi…</string>
-    <string name="distro_status_installing">Menginstall…</string>
-    <string name="distro_status_unavailable">Segera hadir</string>
+    <string name="distro_status_verifying">Verifying checksum…</string>
+    <string name="distro_status_finalizing">Finalizing…</string>
+    <string name="distro_status_installing">Installing…</string>
+    <string name="distro_status_unavailable">Coming soon</string>
 
     <string name="distro_progress_download">%1$d%% · %2$.1f / %3$.1f MB</string>
-    <string name="distro_progress_extract">%1$s · %2$d file</string>
-    <string name="distro_progress_verifying">Memeriksa SHA-256…</string>
-    <string name="distro_progress_finalizing">Menyiapkan rootfs…</string>
+    <string name="distro_progress_extract">%1$s · %2$d files</string>
+    <string name="distro_progress_verifying">Checking SHA-256…</string>
+    <string name="distro_progress_finalizing">Preparing rootfs…</string>
 
     <string name="distro_btn_install">Install</string>
-    <string name="distro_btn_use">Pakai</string>
-    <string name="distro_btn_delete">Hapus</string>
-    <string name="distro_btn_cancel">Batal</string>
+    <string name="distro_btn_use">Use</string>
+    <string name="distro_btn_delete">Delete</string>
+    <string name="distro_btn_cancel">Cancel</string>
 
-    <string name="distro_install_busy">Satu install sedang berjalan. Tunggu sampai selesai.</string>
-    <string name="distro_libproot_missing">libproot tidak ditemukan. Terminal belum bisa dipakai di perangkat ini.</string>
-    <string name="distro_set_active_toast">Distro aktif: %1$s %2$s</string>
-    <string name="distro_delete_active_first">Pilih distro lain sebagai aktif dulu sebelum menghapus distro ini.</string>
-    <string name="distro_delete_sessions_running">Masih ada sesi terminal berjalan di %1$s. Tutup sesinya dulu.</string>
-    <string name="distro_delete_title">Hapus %1$s?</string>
-    <string name="distro_delete_message">Rootfs, data pengguna di dalamnya (/root, /home), dan tarball yang sudah didownload akan dihapus. Tindakan ini tidak bisa dibatalkan.</string>
-    <string name="distro_delete_confirm">Hapus</string>
-    <string name="distro_deleted_toast">%1$s dihapus.</string>
+    <string name="distro_install_busy">An install is already running. Wait for it to finish.</string>
+    <string name="distro_libproot_missing">libproot not found. The terminal cannot run on this device yet.</string>
+    <string name="distro_set_active_toast">Active distro: %1$s %2$s</string>
+    <string name="distro_delete_active_first">Set another distro active before deleting this one.</string>
+    <string name="distro_delete_sessions_running">Terminal sessions are still running in %1$s. Close them first.</string>
+    <string name="distro_delete_title">Delete %1$s?</string>
+    <string name="distro_delete_message">The rootfs, user data inside it (/root, /home), and the downloaded tarball will be deleted. This cannot be undone.</string>
+    <string name="distro_delete_confirm">Delete</string>
+    <string name="distro_deleted_toast">%1$s deleted.</string>
 
-    <string name="distro_notif_channel_name">Install distro</string>
-    <string name="distro_notif_channel_desc">Progress download dan install distro terminal</string>
+    <string name="distro_notif_channel_name">Distro install</string>
+    <string name="distro_notif_channel_desc">Terminal distro download and install progress</string>
     <string name="distro_notif_downloading">Download %1$s…</string>
     <string name="distro_notif_download_detail">%1$d%% · %2$.1f / %3$.1f MB</string>
-    <string name="distro_notif_verifying">Verifikasi %1$s…</string>
-    <string name="distro_notif_verifying_detail">Memeriksa SHA-256 tarball</string>
+    <string name="distro_notif_verifying">Verifying %1$s…</string>
+    <string name="distro_notif_verifying_detail">Checking tarball SHA-256</string>
     <string name="distro_notif_extracting">Extract %1$s…</string>
-    <string name="distro_notif_finalizing">Finalisasi %1$s…</string>
-    <string name="distro_notif_finalizing_detail">Menyiapkan rootfs</string>
-    <string name="distro_notif_done">%1$s terinstall</string>
-    <string name="distro_notif_done_detail">Siap dipakai sebagai distro terminal</string>
-    <string name="distro_notif_failed">Install %1$s gagal</string>
-    <string name="distro_notif_cancelled">Install %1$s dibatalkan</string>
-    <string name="distro_notif_cancelled_detail">Download dan file sementara sudah dibersihkan</string>
+    <string name="distro_notif_finalizing">Finalizing %1$s…</string>
+    <string name="distro_notif_finalizing_detail">Preparing rootfs</string>
+    <string name="distro_notif_done">%1$s installed</string>
+    <string name="distro_notif_done_detail">Ready to use as a terminal distro</string>
+    <string name="distro_notif_failed">Installing %1$s failed</string>
+    <string name="distro_notif_cancelled">Installing %1$s cancelled</string>
+    <string name="distro_notif_cancelled_detail">Download and temporary files cleaned up</string>
 </resources>
