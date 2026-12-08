@@ -1125,7 +1125,45 @@ where
                     return;
                 }
             }
+            "mrs" if ops.len() >= 2 => {
+                // System-register read (`mrs x8, tpidr_el0`): the value
+                // flows on, so lift it as a raw named source instead of
+                // an opaque asm statement with no register write.
+                if let Some((rd, rd_bits)) = parse_a64_reg_bits(ops[0]) {
+                    if rd < 31 {
+                        let sysreg = ops[1].trim().trim_start_matches('#').to_string();
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: LVal::Reg {
+                                reg: rd,
+                                bits: rd_bits,
+                            },
+                            src: Expr::Raw(sysreg),
+                            ty: ValType::from_bits(rd_bits, false),
+                        });
+                        return;
+                    }
+                }
+            }
             "mov" if ops.len() >= 2 => {
+                // SIMD register copy (`mov v0.16b, v8.16b`). Lane forms
+                // (`mov v0.d[1], x21`) stay asm: they only partially
+                // write the destination register.
+                if !ops[0].contains('[') {
+                    if let (Some(fd), Some(rn)) = (
+                        parse_a64_simd_reg(ops[0]),
+                        parse_a64_simd_reg(ops[1]),
+                    ) {
+                        let fp_ty = ValType::from_fp_width(16);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: fp_read_expr(fp_versions, rn, 128),
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
+                }
                 if let (Some((rd, rd_bits)), Some(src)) =
                     (parse_a64_reg_bits(ops[0]), operand_to_expr(ops[1]))
                 {
@@ -2270,6 +2308,18 @@ fn operand_to_expr(tok: &str) -> Option<Expr> {
         return Some(Expr::Imm(imm));
     }
     None
+}
+
+/// SIMD register number for `v0` / `v0.16b` / `v8.8h` spellings.
+fn parse_a64_simd_reg(tok: &str) -> Option<u8> {
+    let t = tok.trim().to_ascii_lowercase();
+    let rest = t.strip_prefix('v')?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let n: u8 = digits.parse().ok()?;
+    (n <= 31).then_some(n)
 }
 
 /// Current value of FP register `reg` in this block: the lift-minted
