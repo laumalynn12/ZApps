@@ -152,7 +152,7 @@ def main():
 
     _rc, dis_text = run([args.disasm_bin, args.so])
     r2sr_insns = parse_disasm_dump(dis_text)
-    _rc, pseudo_text = run([args.pseudo_bin, args.so, "--limit", str(args.max_functions)])
+    _rc, pseudo_text = run([args.pseudo_bin, args.so, "--sample", str(args.max_functions)])
     funcs = parse_pseudo_dump(pseudo_text)
     sampled = funcs[: args.max_functions]
     if not sampled:
@@ -188,6 +188,15 @@ def main():
     lines.append(f"- boundary agreement: {boundary:.2f}%")
     lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}%")
     lines.append(f"- operand agreement (normalized, common addrs): {op_pct:.2f}%")
+    only_r2sr_all = set(r2sr_sampled) - set(r2_insns)
+    only_r2_all = set(r2_insns) - set(r2sr_sampled)
+    nop_pad = sum(1 for va in only_r2sr_all if r2sr_sampled[va][1] == "nop")
+    r2_in_linear = sum(1 for va in only_r2_all if va in r2sr_insns)
+    lines.append(
+        f"- boundary breakdown: only-r2sr padding NOPs={nop_pad}, "
+        f"only-r2 present in r2sr linear dump (extent diff)={r2_in_linear}, "
+        f"only-r2 not decoded by r2sr anywhere={len(only_r2_all) - r2_in_linear}"
+    )
     lines.append("")
 
     only_r2sr = sorted(set(r2sr_sampled) - set(r2_insns))[:10]
@@ -211,13 +220,23 @@ def main():
     if not mn_bad:
         lines.append("- none")
 
-    op_bad = [
-        va
-        for va in sorted(both)
-        if r2sr_sampled[va][1] == r2_insns[va][1]
-        and norm_ops(r2sr_sampled[va][2]) != norm_ops(r2_insns[va][2])
-    ][:15]
-    lines.append("### Operand mismatches (sample)")
+    def is_annotation(r2_ops):
+        return bool(re.search(r"\b(sym|obj|str|fcn|loc|reloc)\.", r2_ops)) or "[var_" in r2_ops
+
+    op_annotation = 0
+    op_real_all = []
+    for va in sorted(both):
+        if r2sr_sampled[va][1] != r2_insns[va][1]:
+            continue
+        if norm_ops(r2sr_sampled[va][2]) == norm_ops(r2_insns[va][2]):
+            continue
+        if is_annotation(r2_insns[va][2]):
+            op_annotation += 1
+        else:
+            op_real_all.append(va)
+    op_bad = op_real_all[:15]
+    lines.append(f"- operand mismatches: annotation-only={op_annotation} real={len(op_real_all)}")
+    lines.append("### Operand mismatches — real only (sample)")
     for va in op_bad:
         lines.append(
             f"- {va:#x} {r2sr_sampled[va][1]}: r2sr={r2sr_sampled[va][2]} | r2={r2_insns[va][2]}"

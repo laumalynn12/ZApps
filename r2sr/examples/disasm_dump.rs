@@ -15,10 +15,24 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Some((text_va, start_off, len)) = session.elf.text_range() {
-        let end_off = start_off.saturating_add(len).min(session.mmap.len());
+    // Walk every executable section (.text, .init, .plt, ...) not just .text:
+    // PLT stubs and init code live in their own sections.
+    for sec in &session.elf.sections {
+        if sec.flags & 0x4 == 0 || sec.size == 0 {
+            continue;
+        }
+        let start_off = sec.offset as usize;
+        if start_off >= session.mmap.len() {
+            continue;
+        }
+        let end_off = start_off
+            .saturating_add(sec.size as usize)
+            .min(session.mmap.len());
+        if end_off <= start_off {
+            continue;
+        }
         for (reg_va, s_off, e_off, is_thumb) in
-            session.elf.code_regions(text_va, start_off, end_off)
+            session.elf.code_regions(sec.addr, start_off, end_off)
         {
             let mut pos = s_off;
             while pos < e_off {
