@@ -30,10 +30,7 @@ class ZappDocumentsProvider : DocumentsProvider() {
         val target: File?,
     )
 
-    override fun onCreate(): Boolean {
-        context?.let { ProotConfig.ensureHomeDir(it) }
-        return true
-    }
+    override fun onCreate(): Boolean = true
 
     override fun queryRoots(projection: Array<String>?): Cursor {
         val cursor = MatrixCursor(DEFAULT_ROOT_PROJECTION)
@@ -204,21 +201,10 @@ class ZappDocumentsProvider : DocumentsProvider() {
     }
 
     private fun roots(): List<DocRoot> {
-        val ctx = context ?: throw IllegalStateException("No context")
-        ProotConfig.migrateSharedHomeToActiveDistro(ctx)
-        val roots = mutableListOf(homeRoot())
-        for (distro in DistroCatalogue.all) {
-            if (ProotConfig.isInstalled(ctx, distro)) roots += distroRoot(distro)
-        }
-        return roots
-    }
-
-    private fun homeRoot(): DocRoot {
-        val ctx = context ?: throw IllegalStateException("No context")
-        return DocRoot(
-            HOME_ROOT_ID, "ZApp Home", "Terminal home",
-            ProotConfig.ensureHomeDir(ctx),
-        )
+        val ctx = context ?: return emptyList()
+        return DistroCatalogue.all
+            .filter { ProotConfig.isInstalled(ctx, it) }
+            .map { distroRoot(it) }
     }
 
     private fun distroRoot(distro: Distro): DocRoot {
@@ -233,8 +219,6 @@ class ZappDocumentsProvider : DocumentsProvider() {
 
     private fun rootForId(rootId: String): DocRoot? {
         val ctx = context ?: return null
-        ProotConfig.migrateSharedHomeToActiveDistro(ctx)
-        if (rootId == HOME_ROOT_ID) return homeRoot()
         if (!rootId.startsWith(DISTRO_ROOT_PREFIX)) return null
         val distro = DistroCatalogue.byId(rootId.removePrefix(DISTRO_ROOT_PREFIX))
             ?: return null
@@ -403,7 +387,6 @@ class ZappDocumentsProvider : DocumentsProvider() {
 
     companion object {
         const val AUTHORITY = "com.zapp.app.documents"
-        private const val HOME_ROOT_ID = "home"
         private const val DISTRO_ROOT_PREFIX = "distro:"
         private const val MAX_SEARCH_RESULTS = 100
         private const val MAX_LINKS = 40
