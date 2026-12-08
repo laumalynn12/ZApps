@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -225,13 +226,17 @@ class DistroInstaller(
         var lastParent: String? = null
         val buffer = ByteArray(64 * 1024)
         val counting = CountingInputStream(FileInputStream(tarball))
-        TarArchiveInputStream(
-            GzipCompressorInputStream(BufferedInputStream(counting, 256 * 1024))
-        ).use { tar ->
+        val buffered = BufferedInputStream(counting, 256 * 1024)
+        val decompressed = if (tarball.name.endsWith(".tar.xz")) {
+            XZCompressorInputStream(buffered)
+        } else {
+            GzipCompressorInputStream(buffered)
+        }
+        TarArchiveInputStream(decompressed).use { tar ->
             while (true) {
                 if (cancelled.get()) throw InstallCancelledException()
                 val entry = tar.nextEntry ?: break
-                val name = normalizeEntryName(entry.name) ?: continue
+                val name = stripComponents(normalizeEntryName(entry.name) ?: continue) ?: continue
                 if (name == "dev" || name.startsWith("dev/")) continue
                 if (name == "proc" || name.startsWith("proc/")) continue
                 if (name == "sys" || name.startsWith("sys/")) continue
@@ -243,7 +248,9 @@ class DistroInstaller(
                         pendingLinks += Triple(target, entry.linkName, true)
                     }
                     entry.isLink -> {
-                        val linkName = normalizeEntryName(entry.linkName) ?: continue
+                        val linkName = stripComponents(
+                            normalizeEntryName(entry.linkName) ?: continue
+                        ) ?: continue
                         pendingLinks += Triple(target, linkName, false)
                     }
                     else -> {
@@ -316,6 +323,13 @@ class DistroInstaller(
         if (cleaned.isBlank() || cleaned == ".") return null
         if (cleaned.split('/').any { it == ".." }) return null
         return cleaned
+    }
+
+    private fun stripComponents(name: String): String? {
+        if (distro.stripComponents <= 0) return name
+        val parts = name.split('/')
+        if (parts.size <= distro.stripComponents) return null
+        return parts.drop(distro.stripComponents).joinToString("/")
     }
 
     private fun applyPermissions(target: File, entry: TarArchiveEntry) {

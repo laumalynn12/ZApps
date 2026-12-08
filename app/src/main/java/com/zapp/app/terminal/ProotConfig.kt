@@ -94,8 +94,10 @@ object ProotConfig {
     fun stagingDir(context: Context, distro: Distro): File =
         File(File(context.filesDir, "distros"), "${distro.rootfsDirName}.new")
 
-    fun tarballFile(context: Context, distro: Distro): File =
-        File(context.cacheDir, "${distro.id}-rootfs.tar.gz")
+    fun tarballFile(context: Context, distro: Distro): File {
+        val ext = if (tarballUrl(distro)?.endsWith(".tar.xz") == true) "tar.xz" else "tar.gz"
+        return File(context.cacheDir, "${distro.id}-rootfs.$ext")
+    }
 
     fun isInstalled(context: Context, distro: Distro): Boolean {
         val rootfs = rootfsDir(context, distro)

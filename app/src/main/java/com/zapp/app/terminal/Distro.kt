@@ -1,6 +1,6 @@
 package com.zapp.app.terminal
 
-enum class PackageManager { APT, APK }
+enum class PackageManager { APT, APK, XBPS }
 
 data class Distro(
     val id: String,
@@ -14,6 +14,7 @@ data class Distro(
     val shellPath: String,
     val packageManager: PackageManager,
     val rootfsDirName: String,
+    val stripComponents: Int = 0,
 ) {
     val isDownloadable: Boolean get() = urlArm64 != null || urlArm != null
 }
@@ -62,22 +63,50 @@ object DistroCatalogue {
         rootfsDirName = "alpine-3.20",
     )
 
-    // Debian: no rootfs tarball yet, not installable.
-    val DEBIAN_TODO = Distro(
+    val DEBIAN = Distro(
         id = "debian",
         name = "Debian",
         version = "trixie-13",
-        urlArm64 = null,
-        urlArm = null,
-        sha256Arm64 = null,
-        sha256Arm = null,
-        downloadSizeMb = 0.0,
+        urlArm64 = "https://images.linuxcontainers.org/images/debian/trixie/arm64/default/20261208_05%3A24/rootfs.tar.xz",
+        urlArm = "https://images.linuxcontainers.org/images/debian/trixie/armhf/default/20261208_05%3A24/rootfs.tar.xz",
+        sha256Arm64 = "b32ef91811f65adae77b9341ccef9ccc3d43e7665e321c6e221c8b48800ca18c",
+        sha256Arm = "ed49ae5e01a6611447e6d2506ae9781a43ce72c5f45d61fa96ac871518642b7c",
+        downloadSizeMb = 90.4,
         shellPath = "/usr/bin/bash",
         packageManager = PackageManager.APT,
         rootfsDirName = "debian",
     )
 
-    val all: List<Distro> = listOf(UBUNTU_24_04, ALPINE_3_21, ALPINE_3_20, DEBIAN_TODO)
+    val KALI = Distro(
+        id = "kali",
+        name = "Kali Linux",
+        version = "2026.3-minimal",
+        urlArm64 = "https://kali.download/nethunter-images/kali-2026.3/rootfs/kali-nethunter-rootfs-minimal-arm64.tar.xz",
+        urlArm = "https://kali.download/nethunter-images/kali-2026.3/rootfs/kali-nethunter-rootfs-minimal-armhf.tar.xz",
+        sha256Arm64 = "96aeced81a857a987715a14417af05c2934e3e19052d6151c398a1c215448b60",
+        sha256Arm = "a361dca67700a6a54bbd25a2e219903eddf0cfbfdce5008ed8b2aab63ded7a31",
+        downloadSizeMb = 125.8,
+        shellPath = "/usr/bin/bash",
+        packageManager = PackageManager.APT,
+        rootfsDirName = "kali",
+        stripComponents = 1,
+    )
+
+    val VOID = Distro(
+        id = "void",
+        name = "Void Linux",
+        version = "20250202",
+        urlArm64 = "https://repo-default.voidlinux.org/live/current/void-aarch64-ROOTFS-20250202.tar.xz",
+        urlArm = "https://repo-default.voidlinux.org/live/current/void-armv7l-ROOTFS-20250202.tar.xz",
+        sha256Arm64 = "01a30f17ae06d4d5b322cd579ca971bc479e02cc284ec1e5a4255bea6bac3ce6",
+        sha256Arm = "1b8911b43c0dc35ad56c158e06a277ccf0cabe94dcdde4d5a05771a48a621edc",
+        downloadSizeMb = 45.8,
+        shellPath = "/usr/bin/bash",
+        packageManager = PackageManager.XBPS,
+        rootfsDirName = "void",
+    )
+
+    val all: List<Distro> = listOf(UBUNTU_24_04, DEBIAN, ALPINE_3_21, ALPINE_3_20, KALI, VOID)
 
     fun byId(id: String): Distro? = all.firstOrNull { it.id == id }
 
