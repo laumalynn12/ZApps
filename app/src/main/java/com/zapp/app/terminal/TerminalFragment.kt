@@ -743,9 +743,12 @@ class TerminalFragment : Fragment() {
             showText = false
             isChecked = enabled
             isEnabled = state.distro != null
+            isClickable = false
+            isFocusable = false
             setOnCheckedChangeListener { _, checked -> onTemaToggle(id, name, checked) }
         }
         row.addView(toggle)
+        row.setOnClickListener { toggle.isChecked = !toggle.isChecked }
         return row
     }
 
