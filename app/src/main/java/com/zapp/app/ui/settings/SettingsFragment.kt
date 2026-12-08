@@ -159,8 +159,18 @@ class SettingsFragment : Fragment() {
             val finalPhase = lastPhase[distro.id]
             lastPhase.remove(distro.id)
             withContext(Dispatchers.Main) {
-                if (finalPhase is InstallPhase.Failed) {
-                    Toast.makeText(ctx, finalPhase.message, Toast.LENGTH_LONG).show()
+                when (finalPhase) {
+                    is InstallPhase.Done -> {
+                        DistroPrefs.setActiveDistroId(ctx, distro.id)
+                        Toast.makeText(
+                            ctx,
+                            ctx.getString(R.string.distro_set_active_toast, distro.name, distro.version),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    is InstallPhase.Failed ->
+                        Toast.makeText(ctx, finalPhase.message, Toast.LENGTH_LONG).show()
+                    else -> Unit
                 }
                 refreshRows()
             }

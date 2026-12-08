@@ -58,6 +58,12 @@ class TerminalFragment : Fragment() {
         override fun onSessionTitleChanged(info: TerminalSessionInfo) {
             if (isAdded && info.handle == currentHandle) updateTopBar(info)
         }
+
+        override fun onTextChanged(info: TerminalSessionInfo) {
+            if (isAdded && info.handle == currentHandle) {
+                binding?.terminalView?.onScreenUpdated()
+            }
+        }
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -201,7 +207,10 @@ class TerminalFragment : Fragment() {
             terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
         }
         terminalView.attachSession(info.terminalSession)
-        terminalView.post { terminalView.updateSize() }
+        terminalView.post {
+            terminalView.updateSize()
+            terminalView.onScreenUpdated()
+        }
         terminalView.requestFocus()
         updateTopBar(info)
     }

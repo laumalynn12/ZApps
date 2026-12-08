@@ -32,6 +32,7 @@ class TerminalService : Service() {
         fun onSessionFinished(info: TerminalSessionInfo, remainingCount: Int)
         fun onSessionListChanged(sessions: List<TerminalSessionInfo>)
         fun onSessionTitleChanged(info: TerminalSessionInfo)
+        fun onTextChanged(info: TerminalSessionInfo)
     }
 
     inner class LocalBinder : Binder() {
@@ -130,6 +131,15 @@ class TerminalService : Service() {
             distroLabel = spec.label
             specDistroId = spec.distroId
         } else {
+            if (!failsafe) {
+                Log.w(
+                    LOG_TAG,
+                    "Failsafe session: requested=$distroId " +
+                        "active=${DistroPrefs.activeDistroId(this)} " +
+                        "installed=${ZappDistroSessions.installedDistros(this).map { it.id }} " +
+                        "prootAvailable=${ProotConfig.isAvailable(this)}",
+                )
+            }
             // Failsafe: plain host shell, no proot, no distro.
             executable = "/system/bin/sh"
             args = arrayOf("sh")
@@ -198,6 +208,8 @@ class TerminalService : Service() {
     }
 
     internal fun handleTextChanged(session: TerminalSession) {
+        val info = sessions.firstOrNull { it.terminalSession === session } ?: return
+        listeners.forEach { it.onTextChanged(info) }
     }
 
     private fun defaultSessionName(distroLabel: String): String {

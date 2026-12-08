@@ -17,11 +17,16 @@ object ZappDistroSessions {
         DistroCatalogue.all.filter { ProotConfig.isInstalled(context, it) }
 
     fun resolveDistro(context: Context, distroId: String?): Distro? {
-        val id = distroId ?: DistroPrefs.activeDistroId(context)
-        val distro = DistroCatalogue.byId(id) ?: return null
-        if (!ProotConfig.isInstalled(context, distro)) return null
         if (!ProotConfig.isAvailable(context)) return null
-        return distro
+        if (distroId != null) {
+            val distro = DistroCatalogue.byId(distroId) ?: return null
+            return distro.takeIf { ProotConfig.isInstalled(context, it) }
+        }
+        val active = DistroCatalogue.byId(DistroPrefs.activeDistroId(context))
+        if (active != null && ProotConfig.isInstalled(context, active)) return active
+        val fallback = installedDistros(context).firstOrNull() ?: return null
+        DistroPrefs.setActiveDistroId(context, fallback.id)
+        return fallback
     }
 
     fun prootSpec(context: Context, distroId: String?): ProotSessionSpec? {
