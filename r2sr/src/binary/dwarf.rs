@@ -1278,9 +1278,7 @@ mod tests {
         lp.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // std lens
         lp.extend_from_slice(b"/tmp/fix\0\0");
         lp.extend_from_slice(b"test.c\0");
-        lp.extend_from_slice(&[1, 0, 0, 0]); // dir=1? (v4 dirs are 0-based after implicit comp_dir: use 0)
-        lp.truncate(lp.len() - 1); // drop last 0, use dir index 0 below via rebuild simpler:
-        lp.extend_from_slice(&[0, 0]);
+        lp.extend_from_slice(&[0, 0, 0, 0]); // dir_idx=0, mtime=0, size=0, empty-name terminator
         let header_length = (lp.len() - header_len_pos - 4) as u32;
         lp[header_len_pos..header_len_pos + 4].copy_from_slice(&header_length.to_le_bytes());
         // program: set_address 0x1000, advance_line +6, copy, end_sequence
@@ -1291,10 +1289,7 @@ mod tests {
         let total_len = (lp.len() + 4) as u32;
         line_body.extend_from_slice(&total_len.to_le_bytes());
         line_body.extend_from_slice(&lp);
-        // NOTE: file entry uses dir index sequence [1,0,0] then extra [0,0] above gives
-        // name, di=1, mtime=0, size=0, then an extra 0 byte consumed as next name start
-        // (empty name terminator). Dir index 1 is out of range -> comp_dir fallback,
-        // which still resolves to /tmp/fix via the CU comp_dir. Acceptable for this test.
+        // File entry above uses directory index 0 (= /tmp/fix).
 
         // .debug_info: one CU, CU DIE + one subprogram DIE + null
         let mut body: Vec<u8> = Vec::new();
