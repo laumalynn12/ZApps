@@ -114,8 +114,10 @@ class TerminalFragment : Fragment() {
         b.btnKeyboard.setOnClickListener { toggleSoftKeyboard() }
         b.sessionTitle.setOnClickListener { showSessionList() }
 
-        // TerminalView wiring: client first, then extra keys.
+        // TerminalView wiring: text size first, so the renderer exists
+        // before any session can attach.
         val terminalView = b.terminalView
+        terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
         terminalView.setTerminalViewClient(
             ZappTerminalViewClient(requireContext(), terminalView) { toggleSoftKeyboard() },
         )
@@ -186,6 +188,9 @@ class TerminalFragment : Fragment() {
         currentHandle = info.handle
         service?.setCurrentHandle(info.handle)
         val terminalView = binding?.terminalView ?: return
+        if (terminalView.mRenderer == null) {
+            terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
+        }
         terminalView.attachSession(info.terminalSession)
         terminalView.post { terminalView.updateSize() }
         terminalView.requestFocus()

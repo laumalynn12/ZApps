@@ -259,6 +259,16 @@ public final class TerminalView extends View {
         mScroller = new Scroller(context);
         AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         mAccessibilityEnabled = am.isEnabled();
+        mRenderer = new TerminalRenderer(getDefaultTextSize(context), Typeface.MONOSPACE);
+    }
+
+    public static int getDefaultTextSize(Context context) {
+        int size = Math.round(12 * context.getResources().getDisplayMetrics().density);
+        return size % 2 == 1 ? size - 1 : size;
+    }
+
+    private void ensureRenderer() {
+        if (mRenderer == null) mRenderer = new TerminalRenderer(getDefaultTextSize(getContext()), Typeface.MONOSPACE);
     }
 
 
@@ -518,7 +528,7 @@ public final class TerminalView extends View {
     }
 
     public void setTypeface(Typeface newTypeface) {
-        mRenderer = new TerminalRenderer(mRenderer.mTextSize, newTypeface);
+        mRenderer = new TerminalRenderer(mRenderer == null ? getDefaultTextSize(getContext()) : mRenderer.mTextSize, newTypeface);
         updateSize();
         invalidate();
     }
@@ -545,6 +555,7 @@ public final class TerminalView extends View {
      * @return Array with the column and row.
      */
     public int[] getColumnAndRow(MotionEvent event, boolean relativeToScroll) {
+        ensureRenderer();
         int column = (int) (event.getX() / mRenderer.mFontWidth);
         int row = (int) ((event.getY() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
         if (relativeToScroll) {
@@ -983,6 +994,7 @@ public final class TerminalView extends View {
 
     /** Check if the terminal size in rows and columns should be updated. */
     public void updateSize() {
+        ensureRenderer();
         int viewWidth = getWidth();
         int viewHeight = getHeight();
         if (viewWidth == 0 || viewHeight == 0 || mTermSession == null) return;
@@ -1023,6 +1035,7 @@ public final class TerminalView extends View {
         if (mEmulator == null) {
             canvas.drawColor(0XFF000000);
         } else {
+            ensureRenderer();
             // render the terminal view and highlight any selected text
             int[] sel = mDefaultSelectors;
             if (mTextSelectionCursorController != null) {
@@ -1045,14 +1058,17 @@ public final class TerminalView extends View {
     }
 
     public int getCursorX(float x) {
+        ensureRenderer();
         return (int) (x / mRenderer.mFontWidth);
     }
 
     public int getCursorY(float y) {
+        ensureRenderer();
         return (int) (((y - 40) / mRenderer.mFontLineSpacing) + mTopRow);
     }
 
     public int getPointX(int cx) {
+        ensureRenderer();
         if (cx > mEmulator.mColumns) {
             cx = mEmulator.mColumns;
         }
@@ -1060,6 +1076,7 @@ public final class TerminalView extends View {
     }
 
     public int getPointY(int cy) {
+        ensureRenderer();
         return Math.round((cy - mTopRow) * mRenderer.mFontLineSpacing);
     }
 
