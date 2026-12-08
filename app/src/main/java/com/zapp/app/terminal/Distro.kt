@@ -29,7 +29,7 @@ object DistroCatalogue {
         urlArm = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.4-base-armhf.tar.gz",
         sha256Arm64 = "04207713ece899c3740823d33690441ad3a7f0ded1101aca744e2b0f37ac7ff2",
         sha256Arm = "991520b47f6586f38a78505cf016e300b6191bb8ff86a0723481ec23a37ab7f4",
-        downloadSizeMb = 28.0, // cdimage listing 2026-02-10: arm64 28M, armhf 26M
+        downloadSizeMb = 28.5,
         shellPath = "/usr/bin/bash",
         packageManager = PackageManager.APT,
         rootfsDirName = "ubuntu",
@@ -43,7 +43,7 @@ object DistroCatalogue {
         urlArm = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/armhf/alpine-minirootfs-3.21.10-armhf.tar.gz",
         sha256Arm64 = "fc957a820e80660eec7c1dde2b619385f153f1c04d0eb537449eb6b6c24ba107",
         sha256Arm = "7949024afb358b02c48ca093153662c15bc53ddc15d2de838abc6f684ced3b8d",
-        downloadSizeMb = 3.7, // aarch64 tarball is 3,831,092 bytes; armhf ~same
+        downloadSizeMb = 3.7,
         shellPath = "/bin/sh", // BusyBox ash. No bash by default; `apk add bash` inside.
         packageManager = PackageManager.APK,
         rootfsDirName = "alpine-3.21",
@@ -57,7 +57,7 @@ object DistroCatalogue {
         urlArm = "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/armhf/alpine-minirootfs-3.20.10-armhf.tar.gz",
         sha256Arm64 = "61ac877fdbcee6914731bc22a4ed5668ea3470f201f97a7078931c48b71bbeec",
         sha256Arm = "b9738f4265682f5bed90d8b2569a6de3f0fbc290542851888eff4800d8d09a11",
-        downloadSizeMb = 4.0, // cdimage-style listing shows ~4M for aarch64
+        downloadSizeMb = 3.8,
         shellPath = "/bin/sh",
         packageManager = PackageManager.APK,
         rootfsDirName = "alpine-3.20",
@@ -71,7 +71,7 @@ object DistroCatalogue {
         urlArm = "https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/b0f3f8d58e227287884ef1a367c216e764de9de9/trixie/oci/blobs/rootfs.tar.gz",
         sha256Arm64 = "6bf9dd8e528e8b59aba65241842ec43567ab9ff163d6d444bb4701ece0f11093",
         sha256Arm = "dfa0232b027632cfcd6c75af294b9fb093493d5e9bedb208e40bbda0d946291d",
-        downloadSizeMb = 49.8,
+        downloadSizeMb = 47.5,
         shellPath = "/usr/bin/bash",
         packageManager = PackageManager.APT,
         rootfsDirName = "debian",
@@ -85,7 +85,7 @@ object DistroCatalogue {
         urlArm = "https://kali.download/nethunter-images/kali-2026.3/rootfs/kali-nethunter-rootfs-minimal-armhf.tar.xz",
         sha256Arm64 = "96aeced81a857a987715a14417af05c2934e3e19052d6151c398a1c215448b60",
         sha256Arm = "a361dca67700a6a54bbd25a2e219903eddf0cfbfdce5008ed8b2aab63ded7a31",
-        downloadSizeMb = 125.8,
+        downloadSizeMb = 120.0,
         shellPath = "/usr/bin/bash",
         packageManager = PackageManager.APT,
         rootfsDirName = "kali",
@@ -100,7 +100,7 @@ object DistroCatalogue {
         urlArm = "https://repo-default.voidlinux.org/live/current/void-armv7l-ROOTFS-20250202.tar.xz",
         sha256Arm64 = "01a30f17ae06d4d5b322cd579ca971bc479e02cc284ec1e5a4255bea6bac3ce6",
         sha256Arm = "1b8911b43c0dc35ad56c158e06a277ccf0cabe94dcdde4d5a05771a48a621edc",
-        downloadSizeMb = 45.8,
+        downloadSizeMb = 43.7,
         shellPath = "/usr/bin/bash",
         packageManager = PackageManager.XBPS,
         rootfsDirName = "void",
