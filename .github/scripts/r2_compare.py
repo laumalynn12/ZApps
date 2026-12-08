@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""End-to-end accuracy comparison: r2sr vs radare2 (r2).
+
+Disassembly: for a sample of functions (first N by VA from r2sr), compare
+per-instruction streams — instruction-boundary agreement, mnemonic
+agreement, and normalized operand agreement — and print classified
+mismatches. Pseudo-code: compare r2sr decompiler output vs radare2 `pdc`
+coverage and r2sr asm(...) fallback rate. Report-only: exits nonzero only
+when a tool fails to produce usable output.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+
+
+def run(cmd, timeout=1200):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    return p.returncode, p.stdout
+
+
+def norm_ops(s):
+    s = s.lower()
+    s = s.replace(" ptr", "")
+    s = s.replace("#", "")
+    s = re.sub(r"0x0+([0-9a-f])", r"0x\1", s)
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def parse_disasm_dump(text):
+    insns = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        try:
+            va = int(parts[0], 16)
+            ln = int(parts[1])
+        except ValueError:
+            continue
+        insns[va] = (ln, parts[2].strip().lower(), parts[3].strip())
+    return insns
+
+
+def parse_pseudo_dump(text):
+    funcs = []
+    cur = None
+    for line in text.splitlines():
+        if line.startswith("<<<FUNC "):
+            m = re.match(r"<<<FUNC (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+) (.*)", line)
+            if m:
+                cur = {
+                    "va": int(m.group(1), 16),
+                    "end": int(m.group(2), 16),
+                    "name": m.group(3).strip(),
+                    "text": [],
+                }
+                funcs.append(cur)
+            continue
+        if line.startswith("<<<END"):
+            cur = None
+            continue
+        if cur is not None:
+            cur["text"].append(line)
+    for f in funcs:
+        f["text"] = "\n".join(f["text"])
+    return funcs
+
+
+def parse_pdfj_stream(text):
+    """Parse concatenated JSON objects from repeated pdfj invocations."""
+    decoder = json.JSONDecoder()
+    out = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx] not in '{[':
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            idx += 1
+            continue
+        idx = end
+        if isinstance(obj, dict) and isinstance(obj.get("ops"), list):
+            out.append(obj)
+    return out
+
+
+def r2_function_disasm(r2_bin, so, vas):
+    parts = ["e asm.syntax=intel"]
+    for va in vas:
+        parts.append(f"af @ {va:#x}")
+        parts.append(f"pdfj @ {va:#x}")
+    script = "; ".join(parts)
+    _rc, out = run([r2_bin, "-q", "-c", script, "--", so])
+    per_func = {}
+    for obj in parse_pdfj_stream(out):
+        base = obj.get("addr")
+        if base is None:
+            continue
+        ops = {}
+        for op in obj.get("ops", []):
+            va = op.get("addr", op.get("offset"))
+            dis = op.get("disasm", "")
+            if va is None or not dis:
+                continue
+            # Strip trailing comment annotations r2 may append.
+            dis = dis.split(" ;")[0].strip()
+            sp = dis.find(" ")
+            if sp < 0:
+                mn, operands = dis.lower(), ""
+            else:
+                mn, operands = dis[:sp].lower(), dis[sp + 1:].strip()
+            ops[int(va)] = (int(op.get("size", 0)), mn, operands)
+        per_func[int(base)] = ops
+    return per_func
+
+
+def r2_pseudo(r2_bin, so, vas):
+    parts = []
+    for va in vas:
+        parts.append(f"af @ {va:#x}")
+        parts.append(f"pdc @ {va:#x}")
+        parts.append("echo __FUNC_END__")
+    script = "; ".join(parts)
+    _rc, out = run([r2_bin, "-q", "-c", script, "--", so])
+    chunks = out.split("__FUNC_END__")
+    result = {}
+    for va, chunk in zip(vas, chunks):
+        result[va] = chunk.strip("\n")
+    return result
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--so", required=True)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--r2-bin", required=True)
+    ap.add_argument("--disasm-bin", required=True)
+    ap.add_argument("--pseudo-bin", required=True)
+    ap.add_argument("--max-functions", type=int, default=150)
+    ap.add_argument("--out")
+    args = ap.parse_args()
+
+    label = args.label or args.so
+    lines = [f"## {label}", ""]
+
+    _rc, dis_text = run([args.disasm_bin, args.so])
+    r2sr_insns = parse_disasm_dump(dis_text)
+    _rc, pseudo_text = run([args.pseudo_bin, args.so, "--limit", str(args.max_functions)])
+    funcs = parse_pseudo_dump(pseudo_text)
+    sampled = funcs[: args.max_functions]
+    if not sampled:
+        print(f"FATAL: no functions from pseudo_dump for {args.so}")
+        sys.exit(1)
+    vas = [f["va"] for f in sampled]
+
+    r2_per_func = r2_function_disasm(args.r2_bin, args.so, vas)
+    r2_insns = {}
+    for ops in r2_per_func.values():
+        r2_insns.update(ops)
+
+    # Restrict r2sr linear stream to sampled ranges for boundary scoring.
+    def in_sampled(va):
+        return any(f["va"] <= va < f["end"] for f in sampled)
+
+    r2sr_sampled = {va: v for va, v in r2sr_insns.items() if in_sampled(va)}
+    both = set(r2sr_sampled) & set(r2_insns)
+    union = set(r2sr_sampled) | set(r2_insns)
+    boundary = (len(both) / len(union) * 100.0) if union else 100.0
+    mn_ok = sum(1 for va in both if r2sr_sampled[va][1] == r2_insns[va][1])
+    mn_pct = (mn_ok / len(both) * 100.0) if both else 100.0
+    op_ok = sum(
+        1
+        for va in both
+        if r2sr_sampled[va][1] == r2_insns[va][1]
+        and norm_ops(r2sr_sampled[va][2]) == norm_ops(r2_insns[va][2])
+    )
+    op_pct = (op_ok / len(both) * 100.0) if both else 100.0
+
+    lines.append(f"- sampled functions: {len(sampled)}")
+    lines.append(f"- instructions: r2sr={len(r2sr_sampled)} radare2={len(r2_insns)} common={len(both)}")
+    lines.append(f"- boundary agreement: {boundary:.2f}%")
+    lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}%")
+    lines.append(f"- operand agreement (normalized, common addrs): {op_pct:.2f}%")
+    lines.append("")
+
+    only_r2sr = sorted(set(r2sr_sampled) - set(r2_insns))[:10]
+    only_r2 = sorted(set(r2_insns) - set(r2sr_sampled))[:10]
+    lines.append("### Boundary mismatches (sample)")
+    for va in only_r2sr:
+        ln, mn, ops = r2sr_sampled[va]
+        lines.append(f"- only-r2sr {va:#x} len={ln} {mn} {ops}")
+    for va in only_r2:
+        ln, mn, ops = r2_insns[va]
+        lines.append(f"- only-r2   {va:#x} len={ln} {mn} {ops}")
+    if not only_r2sr and not only_r2:
+        lines.append("- none")
+
+    mn_bad = [va for va in sorted(both) if r2sr_sampled[va][1] != r2_insns[va][1]][:10]
+    lines.append("### Mnemonic mismatches (sample)")
+    for va in mn_bad:
+        lines.append(
+            f"- {va:#x}: r2sr={r2sr_sampled[va][1]} {r2sr_sampled[va][2]} | r2={r2_insns[va][1]} {r2_insns[va][2]}"
+        )
+    if not mn_bad:
+        lines.append("- none")
+
+    op_bad = [
+        va
+        for va in sorted(both)
+        if r2sr_sampled[va][1] == r2_insns[va][1]
+        and norm_ops(r2sr_sampled[va][2]) != norm_ops(r2_insns[va][2])
+    ][:15]
+    lines.append("### Operand mismatches (sample)")
+    for va in op_bad:
+        lines.append(
+            f"- {va:#x} {r2sr_sampled[va][1]}: r2sr={r2sr_sampled[va][2]} | r2={r2_insns[va][2]}"
+        )
+    if not op_bad:
+        lines.append("- none")
+    lines.append("")
+
+    # Pseudo-code metrics.
+    r2sr_asm = sum(1 for f in sampled if 'asm("' in f["text"])
+    r2sr_nonempty = sum(1 for f in sampled if f["text"].strip())
+    r2_pseudo_map = r2_pseudo(args.r2_bin, args.so, vas)
+    r2_nonempty = sum(1 for t in r2_pseudo_map.values() if t.strip())
+    lines.append("### Pseudo-code")
+    lines.append(f"- r2sr decompiled: {r2sr_nonempty}/{len(sampled)} functions")
+    lines.append(f"- r2sr asm(...) fallback: {r2sr_asm}/{len(sampled)} ({(r2sr_asm / max(1, len(sampled)) * 100):.1f}%)")
+    lines.append(f"- radare2 pdc output: {r2_nonempty}/{len(sampled)} functions")
+    for f in sampled[:2]:
+        lines.append(f"#### {f['name']} @ {f['va']:#x} — r2sr")
+        lines.append("```c")
+        lines.append("\n".join(f["text"].splitlines()[:30]))
+        lines.append("```")
+        lines.append(f"#### {f['name']} @ {f['va']:#x} — radare2 pdc")
+        lines.append("```c")
+        lines.append("\n".join(r2_pseudo_map.get(f["va"], "").splitlines()[:30]))
+        lines.append("```")
+    lines.append("")
+
+    report = "\n".join(lines)
+    print(report)
+    if args.out:
+        with open(args.out, "a") as fh:
+            fh.write(report + "\n")
+
+
+if __name__ == "__main__":
+    main()
