@@ -56,23 +56,38 @@ class HexDocument(
         return page[index].toInt() and 0xFF
     }
 
-    private fun byteAtBlocking(offset: Long): Int {
-        if (offset < 0 || offset >= size) return 0
-        val edited = edits[offset]
-        if (edited != null) return edited.toInt() and 0xFF
-        val pageIndex = offset / pageSize
-        val page = pageBlocking(pageIndex) ?: return 0
-        val index = (offset - pageIndex * pageSize).toInt()
-        if (index >= page.size) return 0
-        return page[index].toInt() and 0xFF
-    }
-
+    // Page-chunked copy: one cache lookup + arraycopy per page, edits overlaid.
+    // Out-of-range bytes stay zero, matching byteAt for negative/EOF offsets.
     fun readRange(offset: Long, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
         val result = ByteArray(length)
         var i = 0
         while (i < length) {
-            result[i] = byteAtBlocking(offset + i).toByte()
-            i++
+            val pos = offset + i
+            if (pos < 0) {
+                i++
+                continue
+            }
+            if (pos >= size) break
+            val pageIndex = pos / pageSize
+            val inPage = (pos - pageIndex * pageSize).toInt()
+            val chunk = minOf(length - i, pageSize - inPage)
+            val page = pageBlocking(pageIndex)
+            if (page == null) {
+                i += chunk
+                continue
+            }
+            val n = minOf(chunk, page.size - inPage)
+            if (n <= 0) {
+                i += chunk
+                continue
+            }
+            System.arraycopy(page, inPage, result, i, n)
+            for (j in 0 until n) {
+                edits[pos + j]?.let { result[i + j] = it }
+            }
+            i += n
+            if (n < chunk) i += chunk - n
         }
         return result
     }
@@ -144,17 +159,22 @@ class HexDocument(
         while (i < data.size) {
             val pos = offset + i
             val pageIndex = pos / pageSize
+            val inPage = (pos - pageIndex * pageSize).toInt()
             val page = pageBlocking(pageIndex)
-            val original = if (page == null) 0 else {
-                val index = (pos - pageIndex * pageSize).toInt()
-                if (index < page.size) page[index].toInt() and 0xFF else 0
+            val n = minOf(data.size - i, pageSize - inPage)
+            for (j in 0 until n) {
+                val original = if (page != null && inPage + j < page.size) {
+                    page[inPage + j].toInt() and 0xFF
+                } else {
+                    0
+                }
+                if ((data[i + j].toInt() and 0xFF) == original) {
+                    edits.remove(pos + j)
+                } else {
+                    edits[pos + j] = data[i + j]
+                }
             }
-            if ((data[i].toInt() and 0xFF) == original) {
-                edits.remove(pos)
-            } else {
-                edits[pos] = data[i]
-            }
-            i++
+            i += n
         }
     }
 
@@ -197,8 +217,14 @@ class HexDocument(
 
     fun find(pattern: ByteArray, from: Long): Long {
         if (pattern.isEmpty() || size == 0L) return -1
+        // Horspool skip table, built once per search.
+        val last = pattern.size - 1
+        val skip = IntArray(256) { pattern.size }
+        for (k in 0 until last) {
+            skip[pattern[k].toInt() and 0xFF] = last - k
+        }
         val chunkSize = 65536
-        var base = from
+        var base = from.coerceAtLeast(0)
         var tail = ByteArray(0)
         while (base < size) {
             val length = minOf(chunkSize.toLong(), size - base).toInt()
@@ -208,17 +234,10 @@ class HexDocument(
             var i = 0
             val limit = data.size - pattern.size
             while (i <= limit) {
-                var match = true
-                var k = 0
-                while (k < pattern.size) {
-                    if (data[i + k] != pattern[k]) {
-                        match = false
-                        break
-                    }
-                    k++
-                }
-                if (match) return dataBase + i
-                i++
+                var k = last
+                while (k >= 0 && data[i + k] == pattern[k]) k--
+                if (k < 0) return dataBase + i
+                i += maxOf(1, skip[data[i + last].toInt() and 0xFF])
             }
             val keep = minOf(pattern.size - 1, data.size)
             tail = data.copyOfRange(data.size - keep, data.size)
