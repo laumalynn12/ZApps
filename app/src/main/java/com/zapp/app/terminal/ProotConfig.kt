@@ -230,7 +230,12 @@ object ProotConfig {
 
     fun shellPath(context: Context, distro: Distro): String {
         val rootfs = rootfsDir(context, distro)
+        val zshrc = File(rootfs, "root/.zshrc")
+        val zshEnabled = zshrc.exists() &&
+            runCatching { zshrc.readText() }.getOrDefault("").contains("# >>> zapp-zsh >>>")
         return when {
+            zshEnabled && guestPathExists(rootfs, "/usr/bin/zsh") -> "/usr/bin/zsh"
+            zshEnabled && guestPathExists(rootfs, "/bin/zsh") -> "/bin/zsh"
             guestPathExists(rootfs, "/usr/bin/bash") -> "/usr/bin/bash"
             guestPathExists(rootfs, "/bin/bash") -> "/bin/bash"
             else -> distro.shellPath
@@ -375,7 +380,8 @@ object ProotConfig {
     fun writeShellProfile(context: Context, distro: Distro) {
         val rootfs = rootfsDir(context, distro)
         if (!File(rootfs, "etc").isDirectory) return
-        val isBash = shellPath(context, distro).endsWith("bash")
+        val isBash = guestPathExists(rootfs, "/usr/bin/bash") ||
+            guestPathExists(rootfs, "/bin/bash")
         runCatching {
             File(rootfs, "etc/profile.d").mkdirs()
             val profileScript = buildString {

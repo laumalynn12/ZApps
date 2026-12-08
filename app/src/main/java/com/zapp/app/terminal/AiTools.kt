@@ -75,13 +75,15 @@ object AiTools {
         return "$PATH_EXPORT; ${env}${tool.command}"
     }
 
-    fun installCommand(distro: Distro, tool: AiTool): String {
+    fun installCommand(context: Context, distro: Distro, tool: AiTool): String {
         val deps = dependencies(distro, tool)
         val check = tool.binPaths.joinToString(" || ") { "test -x $it" }
-        return "$PATH_EXPORT; echo 'Memasang ${tool.name}...'; " +
-            "$deps && curl -fsSL ${tool.installUrl} | ${tool.installEnv}${tool.installShell}; " +
-            "if $check; then clear; " +
-            "else echo 'Pemasangan ${tool.name} gagal, lihat pesan di atas.'; fi"
+        return ZappInstallScript.typedCommand(
+            context, distro, tool.name,
+            "$deps && curl -fsSL ${tool.installUrl} | ${tool.installEnv}${tool.installShell}",
+            check,
+            reloadShell = null,
+        )
     }
 
     private fun dependencies(distro: Distro, tool: AiTool): String {

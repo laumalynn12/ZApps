@@ -35,8 +35,8 @@
     <string name="terminal_tema_prompt">Prompt (Starship)</string>
     <string name="terminal_tema_prompt_note">Tap preset buat pasang Starship di sesi ini. Setelah terpasang, ganti preset langsung kepakai di prompt berikutnya.</string>
     <string name="terminal_tema_lainnya">Lainnya</string>
-    <string name="terminal_tema_blesh">ble.sh</string>
-    <string name="terminal_tema_blesh_desc">Syntax highlighting + autosuggestion di bash. Kepakai di sesi baru / setelah reload.</string>
+    <string name="terminal_tema_zsh">Autosuggestion (zsh)</string>
+    <string name="terminal_tema_zsh_desc">Autosuggestion + syntax highlighting ringan via zsh. Sesi langsung pindah ke zsh.</string>
     <string name="terminal_tema_fastfetch">Fastfetch</string>
     <string name="terminal_tema_fastfetch_desc">Banner info sistem saat sesi baru dibuka.</string>
     <string name="terminal_tema_no_distro">Prompt dan toggle butuh distro. Install distro dulu di Settings.</string>

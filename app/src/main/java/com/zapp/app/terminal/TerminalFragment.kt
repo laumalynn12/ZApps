@@ -535,7 +535,7 @@ class TerminalFragment : Fragment() {
                 val distro = ZappDistroSessions.resolveDistro(ctx, current.distroId)
                     ?: return@withContext null
                 if (!AiTools.isInstalled(ctx, distro, tool)) {
-                    return@withContext AiTools.installCommand(distro, tool) to null
+                    return@withContext AiTools.installCommand(ctx, distro, tool) to null
                 }
                 val session = svc.prepareSession(
                     distroId = distro.id,
@@ -704,10 +704,10 @@ class TerminalFragment : Fragment() {
         )
         content.addView(
             temaToggleRow(
-                state, "blesh",
-                getString(R.string.terminal_tema_blesh),
-                getString(R.string.terminal_tema_blesh_desc),
-                state.bleEnabled,
+                state, "zsh",
+                getString(R.string.terminal_tema_zsh),
+                getString(R.string.terminal_tema_zsh_desc),
+                state.zshEnabled,
             )
         )
         content.addView(
