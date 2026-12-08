@@ -173,7 +173,16 @@ def main():
     both = set(r2sr_sampled) & set(r2_insns)
     union = set(r2sr_sampled) | set(r2_insns)
     boundary = (len(both) / len(union) * 100.0) if union else 100.0
-    mn_ok = sum(1 for va in both if r2sr_sampled[va][1] == r2_insns[va][1])
+    def mn_equal(va):
+        a = r2sr_sampled[va][1]
+        b = r2_insns[va][1]
+        if a == b:
+            return True
+        # Capstone alias mov reg,#imm vs r2 raw orr reg,wzr,#imm: same encoding.
+        return a == "mov" and b == "orr" and ("wzr" in r2_insns[va][2] or "xzr" in r2_insns[va][2])
+
+    mn_ok = sum(1 for va in both if mn_equal(va))
+    mn_alias = sum(1 for va in both if r2sr_sampled[va][1] != r2_insns[va][1] and mn_equal(va))
     mn_pct = (mn_ok / len(both) * 100.0) if both else 100.0
     op_ok = sum(
         1
@@ -186,7 +195,7 @@ def main():
     lines.append(f"- sampled functions: {len(sampled)}")
     lines.append(f"- instructions: r2sr={len(r2sr_sampled)} radare2={len(r2_insns)} common={len(both)}")
     lines.append(f"- boundary agreement: {boundary:.2f}%")
-    lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}%")
+    lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}% (incl. {mn_alias} alias-only mov/orr)")
     lines.append(f"- operand agreement (normalized, common addrs): {op_pct:.2f}%")
     only_r2sr_all = set(r2sr_sampled) - set(r2_insns)
     only_r2_all = set(r2_insns) - set(r2sr_sampled)
@@ -211,7 +220,7 @@ def main():
     if not only_r2sr and not only_r2:
         lines.append("- none")
 
-    mn_bad = [va for va in sorted(both) if r2sr_sampled[va][1] != r2_insns[va][1]][:10]
+    mn_bad = [va for va in sorted(both) if not mn_equal(va)][:10]
     lines.append("### Mnemonic mismatches (sample)")
     for va in mn_bad:
         lines.append(
@@ -220,17 +229,28 @@ def main():
     if not mn_bad:
         lines.append("- none")
 
-    def is_annotation(r2_ops):
-        return bool(re.search(r"\b(sym|obj|str|fcn|loc|reloc)\.", r2_ops)) or "[var_" in r2_ops
+    def is_annotation(mn, r2_ops):
+        if re.search(r"\b(sym|obj|str|fcn|loc|reloc|method|case)\.", r2_ops):
+            return True
+        if "[var_" in r2_ops:
+            return True
+        # Bare identifier branch/call targets are r2 symbol annotations.
+        if (mn in ("b", "bl", "blr", "br", "call", "jmp", "cbz", "cbnz") or mn.startswith("b.")) and re.fullmatch(
+            r"[a-z_][a-z0-9_.]*", r2_ops.strip()
+        ):
+            return True
+        return False
 
     op_annotation = 0
     op_real_all = []
     for va in sorted(both):
-        if r2sr_sampled[va][1] != r2_insns[va][1]:
+        if not mn_equal(va):
             continue
+        if r2sr_sampled[va][1] != r2_insns[va][1]:
+            continue  # alias pair, already counted in the mnemonic line
         if norm_ops(r2sr_sampled[va][2]) == norm_ops(r2_insns[va][2]):
             continue
-        if is_annotation(r2_insns[va][2]):
+        if is_annotation(r2sr_sampled[va][1], r2_insns[va][2]):
             op_annotation += 1
         else:
             op_real_all.append(va)
@@ -253,6 +273,13 @@ def main():
     lines.append("### Pseudo-code")
     lines.append(f"- r2sr decompiled: {r2sr_nonempty}/{len(sampled)} functions")
     lines.append(f"- r2sr asm(...) fallback: {r2sr_asm}/{len(sampled)} ({(r2sr_asm / max(1, len(sampled)) * 100):.1f}%)")
+    asm_mn = {}
+    for f in sampled:
+        for m in re.finditer(r'asm\("([a-z0-9_.]+)', f["text"]):
+            asm_mn[m.group(1)] = asm_mn.get(m.group(1), 0) + 1
+    if asm_mn:
+        top = sorted(asm_mn.items(), key=lambda kv: -kv[1])[:12]
+        lines.append(f"- r2sr asm fallback by mnemonic: {dict(top)}")
     lines.append(f"- radare2 pdc output: {r2_nonempty}/{len(sampled)} functions")
     for f in sampled[:2]:
         lines.append(f"#### {f['name']} @ {f['va']:#x} — r2sr")
