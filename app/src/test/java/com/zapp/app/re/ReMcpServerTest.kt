@@ -31,6 +31,9 @@ class ReMcpServerTest {
         override fun decompileFunctionText(targetVa: Long, addrComments: Boolean) =
             "// 0x${targetVa.toString(16)} fake\nvoid sub_${targetVa.toString(16)}(void) {\n  return;\n}\n"
         override fun offsetToVaText(fileOffset: Long) = "0x${fileOffset.toString(16)} -> 0x2000"
+        override fun queryDwarfFunctionsText(query: String, offset: Int, limit: Int) =
+            "DWARF functions q=$query off=$offset lim=$limit"
+        override fun lookupDwarfLineText(targetVa: Long) = "DwarfLine 0x${targetVa.toString(16)}"
     }
 
     @Test
