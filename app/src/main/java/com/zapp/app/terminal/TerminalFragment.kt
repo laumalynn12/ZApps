@@ -737,6 +737,10 @@ class TerminalFragment : Fragment() {
         texts.addView(temaText(desc, 12f, R.color.text_secondary))
         row.addView(texts)
         val toggle = MaterialSwitch(requireContext()).apply {
+            text = ""
+            textOn = ""
+            textOff = ""
+            showText = false
             isChecked = enabled
             isEnabled = state.distro != null
             setOnCheckedChangeListener { _, checked -> onTemaToggle(id, name, checked) }
