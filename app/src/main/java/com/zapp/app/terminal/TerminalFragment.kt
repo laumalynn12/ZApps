@@ -1,6 +1,8 @@
 package com.zapp.app.terminal
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,7 +14,10 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
+import android.view.ContextMenu
 import android.view.LayoutInflater
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
@@ -187,6 +192,7 @@ class TerminalFragment : Fragment() {
         viewClient = client
         terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
+        registerForContextMenu(terminalView)
         // Extra keys inflate many buttons; keep first frame light.
         b.root.post {
             if (binding == null) return@post
@@ -237,6 +243,42 @@ class TerminalFragment : Fragment() {
             backCallback?.isEnabled = true
             ensureSessionOnEntry()
             binding?.terminalView?.requestFocus()
+        }
+    }
+
+    override fun onCreateContextMenu(
+        menu: ContextMenu,
+        v: View,
+        menuInfo: ContextMenu.ContextMenuInfo?,
+    ) {
+        super.onCreateContextMenu(menu, v, menuInfo)
+        menu.add(Menu.NONE, MENU_COPY_ALL, Menu.NONE, R.string.terminal_action_copy_all)
+        menu.add(
+            Menu.NONE, MENU_SHARE_TRANSCRIPT, Menu.NONE,
+            R.string.terminal_action_share_transcript,
+        )
+    }
+
+    override fun onContextItemSelected(item: MenuItem): Boolean {
+        val transcript = binding?.terminalView?.mEmulator?.screen?.transcriptText.orEmpty()
+        return when (item.itemId) {
+            MENU_COPY_ALL -> {
+                val clipboard = requireContext()
+                    .getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("terminal", transcript))
+                Toast.makeText(requireContext(), R.string.terminal_copied, Toast.LENGTH_SHORT)
+                    .show()
+                true
+            }
+            MENU_SHARE_TRANSCRIPT -> {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, transcript)
+                }
+                startActivity(Intent.createChooser(intent, null))
+                true
+            }
+            else -> super.onContextItemSelected(item)
         }
     }
 
@@ -894,6 +936,8 @@ class TerminalFragment : Fragment() {
         private const val TAB_SESSIONS = 0
         private const val TAB_TOOLS = 1
         private const val TAB_THEME = 2
+        private const val MENU_COPY_ALL = 1
+        private const val MENU_SHARE_TRANSCRIPT = 2
 
         // Default extra-keys layout, two rows.
         const val DEFAULT_EXTRA_KEYS =
