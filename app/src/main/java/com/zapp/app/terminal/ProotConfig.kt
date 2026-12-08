@@ -3,6 +3,8 @@ package com.zapp.app.terminal
 import android.content.Context
 import android.os.Process
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 object ProotConfig {
 
@@ -38,7 +40,36 @@ object ProotConfig {
         val rootfs = rootfsDir(context, distro)
         return File(rootfs, InstallMarker).readTextOrNull() == distro.version &&
             File(rootfs, "etc").isDirectory &&
-            File(rootfs, distro.shellPath.removePrefix("/")).exists()
+            guestPathExists(rootfs, distro.shellPath)
+    }
+
+    // Resolve links inside the rootfs, not on the host.
+    fun guestPathExists(rootfs: File, guestPath: String): Boolean {
+        var parts = ArrayDeque(guestPath.split('/').filter { it.isNotEmpty() && it != "." })
+        var current = rootfs
+        var links = 0
+        while (parts.isNotEmpty()) {
+            val part = parts.removeFirst()
+            if (part == "..") {
+                if (current == rootfs) return false
+                current = current.parentFile ?: return false
+                continue
+            }
+            val next = File(current, part)
+            if (!Files.exists(next.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+            if (Files.isSymbolicLink(next.toPath())) {
+                if (++links > 16) return false
+                val target = runCatching { Files.readSymbolicLink(next.toPath()) }
+                    .getOrNull() ?: return false
+                val targetParts = target.toString().split('/')
+                    .filter { it.isNotEmpty() && it != "." }
+                if (target.isAbsolute) current = rootfs else current = next.parentFile ?: rootfs
+                parts = ArrayDeque(targetParts + parts)
+            } else {
+                current = next
+            }
+        }
+        return Files.exists(current.toPath(), LinkOption.NOFOLLOW_LINKS)
     }
 
     private fun File.readTextOrNull(): String? = runCatching { readText().trim() }.getOrNull()
@@ -265,7 +296,10 @@ object ProotConfig {
                 )
                 appendLine("alias ll='ls -alF'")
             }
-            File(rootfs, "etc/profile.d/00-zapp.sh").writeText(profileScript)
+            File(rootfs, "etc/profile.d/00-zapp.sh").apply {
+                if (Files.isSymbolicLink(toPath())) delete()
+                writeText(profileScript)
+            }
 
             if (isBash) {
                 val etcBashrc = File(rootfs, "etc/bash.bashrc")

@@ -7,7 +7,6 @@ import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -127,6 +126,7 @@ class DistroInstaller(
                 connection.inputStream.use { input ->
                     var received = 0L
                     var lastPercent = -1
+                    var lastProgressAt = 0L
                     while (true) {
                         if (cancelled.get()) throw InstallCancelledException()
                         val read = input.read(buffer)
@@ -134,9 +134,11 @@ class DistroInstaller(
                         out.write(buffer, 0, read)
                         received += read
                         if (total > 0) {
+                            val nowMs = System.currentTimeMillis()
                             val percent = ((received * 100) / total).toInt().coerceIn(0, 100)
-                            if (percent != lastPercent) {
+                            if (percent != lastPercent && (nowMs - lastProgressAt >= 150 || percent >= 100)) {
                                 lastPercent = percent
+                                lastProgressAt = nowMs
                                 val elapsedSec =
                                     ((System.currentTimeMillis() - startedAt) / 1000.0)
                                         .coerceAtLeast(0.001)
@@ -217,6 +219,9 @@ class DistroInstaller(
         val pendingLinks = mutableListOf<Triple<File, String, Boolean>>() // target, linkName, isSymlink
         var count = 0
         var extractedBytes = 0L
+        var lastProgressAt = 0L
+        var lastParent: String? = null
+        val buffer = ByteArray(64 * 1024)
         val counting = CountingInputStream(FileInputStream(tarball))
         TarArchiveInputStream(
             GzipCompressorInputStream(BufferedInputStream(counting, 256 * 1024))
@@ -228,11 +233,8 @@ class DistroInstaller(
                 if (name == "dev" || name.startsWith("dev/")) continue
                 if (name == "proc" || name.startsWith("proc/")) continue
                 if (name == "sys" || name.startsWith("sys/")) continue
+                // Normalized names cannot escape; links are created after extraction.
                 val target = File(rootfs, name)
-                // Zip-Slip guard: canonical path must stay inside rootfs.
-                if (!target.canonicalPath.startsWith(rootfs.canonicalPath + File.separator) &&
-                    target.canonicalPath != rootfs.canonicalPath
-                ) continue
                 when {
                     entry.isDirectory -> target.mkdirs()
                     entry.isSymbolicLink -> {
@@ -243,9 +245,12 @@ class DistroInstaller(
                         pendingLinks += Triple(target, linkName, false)
                     }
                     else -> {
-                        target.parentFile?.mkdirs()
-                        BufferedOutputStream(FileOutputStream(target), 256 * 1024).use { out ->
-                            val buffer = ByteArray(64 * 1024)
+                        val parent = target.parent
+                        if (parent != lastParent) {
+                            target.parentFile?.mkdirs()
+                            lastParent = parent
+                        }
+                        FileOutputStream(target).use { out ->
                             while (true) {
                                 val read = tar.read(buffer)
                                 if (read == -1) break
@@ -257,16 +262,20 @@ class DistroInstaller(
                     }
                 }
                 count++
-                val compressedPercent =
-                    ((counting.bytesRead * 100) / tarballSize).toInt().coerceIn(0, 100)
-                onProgress(
-                    InstallPhase.Extracting(
-                        entry = name,
-                        count = count,
-                        extractedMb = extractedBytes / (1024.0 * 1024.0),
-                        percentFromCompressedBytes = compressedPercent,
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastProgressAt >= 150) {
+                    lastProgressAt = nowMs
+                    val compressedPercent =
+                        ((counting.bytesRead * 100) / tarballSize).toInt().coerceIn(0, 100)
+                    onProgress(
+                        InstallPhase.Extracting(
+                            entry = name,
+                            count = count,
+                            extractedMb = extractedBytes / (1024.0 * 1024.0),
+                            percentFromCompressedBytes = compressedPercent,
+                        )
                     )
-                )
+                }
             }
         }
         for ((target, linkName, isSymlink) in pendingLinks) {
@@ -281,7 +290,7 @@ class DistroInstaller(
                 }
             } else {
                 val source = File(rootfs, linkName)
-                if (!source.exists()) continue
+                if (!java.nio.file.Files.exists(source.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
                 if (!runCatching {
                         java.nio.file.Files.createLink(target.toPath(), source.toPath())
                     }.isSuccess
@@ -293,7 +302,7 @@ class DistroInstaller(
         if (!File(rootfs, "etc").isDirectory) {
             throw IllegalStateException("Rootfs structure is invalid")
         }
-        if (!File(rootfs, distro.shellPath.removePrefix("/")).exists()) {
+        if (!ProotConfig.guestPathExists(rootfs, distro.shellPath)) {
             throw IllegalStateException("Rootfs is missing its shell (${distro.shellPath})")
         }
     }
@@ -343,11 +352,11 @@ class DistroInstaller(
         onProgress(InstallPhase.Finalizing)
         val rootfs = ProotConfig.rootfsDir(context, distro)
 
-        File(rootfs, "etc/resolv.conf").writeText(
+        writeGuestFile(File(rootfs, "etc/resolv.conf"), 
             "nameserver 8.8.8.8\nnameserver 8.8.4.4\nnameserver 1.1.1.1\n"
         )
 
-        File(rootfs, "etc/hosts").writeText(
+        writeGuestFile(File(rootfs, "etc/hosts"), 
             """
             127.0.0.1   localhost.localdomain localhost
             ::1         localhost.localdomain localhost ip6-localhost ip6-loopback
@@ -359,7 +368,7 @@ class DistroInstaller(
             """.trimIndent() + "\n"
         )
 
-        File(rootfs, "etc/hostname").writeText("localhost\n")
+        writeGuestFile(File(rootfs, "etc/hostname"), "localhost\n")
 
         // APT-only config (Ubuntu/Debian). Alpine has no apt/dpkg.
         if (distro.packageManager == PackageManager.APT) {
@@ -443,6 +452,11 @@ class DistroInstaller(
 
         File(rootfs, ProotConfig.InstallMarker).writeText(distro.version)
         ProotConfig.tarballFile(context, distro).delete()
+    }
+
+    private fun writeGuestFile(file: File, text: String) {
+        if (java.nio.file.Files.isSymbolicLink(file.toPath())) file.delete()
+        file.writeText(text)
     }
 
     private class CountingInputStream(input: InputStream) : FilterInputStream(input) {

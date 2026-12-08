@@ -40,8 +40,7 @@ class SettingsFragment : Fragment() {
 
     private val lastPhase = mutableMapOf<String, InstallPhase>()
 
-    private var lastRenderAt = 0L
-    private var lastRenderedCount = 0
+    private var lastNotificationAt = 0L
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -56,7 +55,8 @@ class SettingsFragment : Fragment() {
             onCancel = { distro -> cancelInstall(distro) },
         )
         viewBinding.distroList.adapter = adapter
-        viewBinding.distroList.setHasFixedSize(false)
+        viewBinding.distroList.setHasFixedSize(true)
+        viewBinding.distroList.itemAnimator = null
         viewBinding.settingsTitle.setText(R.string.menu_settings)
         refreshRows()
         return viewBinding.root
@@ -74,7 +74,7 @@ class SettingsFragment : Fragment() {
             val activeId = DistroPrefs.activeDistroId(ctx)
             val newRows = DistroCatalogue.all.map { distro ->
                 val installed = ProotConfig.isInstalled(ctx, distro)
-                val sizeMb = if (installed) {
+                val sizeMb = if (installed && installingDistroId != distro.id) {
                     installedSizeMb(ProotConfig.rootfsDir(ctx, distro))
                 } else {
                     null
@@ -132,25 +132,20 @@ class SettingsFragment : Fragment() {
         val newInstaller = DistroInstaller(ctx.applicationContext, distro)
         installer = newInstaller
         installingDistroId = distro.id
-        lastRenderAt = 0L
-        lastRenderedCount = 0
-        refreshRows()
+        lastNotificationAt = 0L
+        adapter.updateInstalling(distro.id, null)
         installJob = lifecycleScope.launch {
             newInstaller.install { phase ->
-                // install() calls back on Dispatchers.IO.
-                notifications.showProgress(distro, phase)
                 lastPhase[distro.id] = phase
                 val now = System.currentTimeMillis()
-                val count = (phase as? InstallPhase.Extracting)?.count ?: 0
-                val due = now - lastRenderAt >= 200 ||
-                    count - lastRenderedCount >= 50 ||
-                    phase is InstallPhase.Done ||
-                    phase is InstallPhase.Failed ||
+                val terminal = phase is InstallPhase.Done || phase is InstallPhase.Failed ||
                     phase is InstallPhase.Cancelled
-                if (due) {
-                    lastRenderAt = now
-                    lastRenderedCount = count
-                    launch(Dispatchers.Main) { refreshRows() }
+                if (terminal || now - lastNotificationAt >= 500) {
+                    lastNotificationAt = now
+                    notifications.showProgress(distro, phase)
+                }
+                if (!terminal) {
+                    launch(Dispatchers.Main) { adapter.updateInstalling(distro.id, phase) }
                 }
             }
             // Install already reported its final phase; just refresh.
