@@ -25,19 +25,27 @@ class ZappTerminalViewClient(
     private val minFontSize = (defaultFontSize / 2).coerceAtLeast(12)
     private val maxFontSize = (defaultFontSize * 5 / 2).coerceAtLeast(defaultFontSize + 2)
 
+    val currentFontSize: Int get() = fontSize
+
+    fun changeFontSize(step: Int): Int {
+        val next = (fontSize + step).coerceIn(minFontSize, maxFontSize)
+        if (next != fontSize) {
+            fontSize = next
+            terminalView.setTextSize(next)
+            terminalView.updateSize()
+            terminalView.onScreenUpdated()
+            onFontSizeChanged(next)
+        }
+        return fontSize
+    }
+
     override fun onScale(scale: Float): Float {
         val step = when {
             scale < 0.9f -> -2
             scale > 1.1f -> 2
             else -> return scale
         }
-        val next = (fontSize + step).coerceIn(minFontSize, maxFontSize)
-        if (next != fontSize) {
-            fontSize = next
-            terminalView.setTextSize(next)
-            terminalView.onScreenUpdated()
-            onFontSizeChanged(next)
-        }
+        changeFontSize(step)
         return 1.0f
     }
 

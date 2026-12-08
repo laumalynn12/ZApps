@@ -1,6 +1,8 @@
 package com.zapp.app.terminal
 
 import android.Manifest
+import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,17 +15,22 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.google.android.material.button.MaterialButton
+import com.termux.shared.termux.extrakeys.ExtraKeyButton
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo
 import com.termux.shared.termux.extrakeys.ExtraKeysView
@@ -43,6 +50,7 @@ class TerminalFragment : Fragment() {
     private var viewClient: ZappTerminalViewClient? = null
     private var backCallback: OnBackPressedCallback? = null
     private var creatingSession = false
+    private var sessionAdapter: TerminalDrawerSessionAdapter? = null
 
     private val notificationLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -71,7 +79,9 @@ class TerminalFragment : Fragment() {
         }
 
         override fun onSessionTitleChanged(info: TerminalSessionInfo) {
-            if (isAdded && info.handle == currentHandle) updateTopBar(info)
+            if (!isAdded) return
+            if (info.handle == currentHandle) updateTopBar(info)
+            refreshSessionList()
         }
 
         override fun onTextChanged(info: TerminalSessionInfo) {
@@ -116,8 +126,16 @@ class TerminalFragment : Fragment() {
             insets
         }
 
+        val drawerBaseTop = b.rightDrawer.paddingTop
+        ViewCompat.setOnApplyWindowInsetsListener(b.rightDrawer) { v, insets ->
+            val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            v.setPadding(v.paddingLeft, drawerBaseTop + top, v.paddingRight, v.paddingBottom)
+            insets
+        }
+        b.terminalDrawerLayout.setScrimColor(0x99000000.toInt())
+
         // Keep extra keys above the keyboard.
-        ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(b.terminalContent) { v, insets ->
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val bottom = maxOf(ime, nav)
@@ -135,9 +153,9 @@ class TerminalFragment : Fragment() {
             (activity as? MainActivity)?.openDrawer()
         }
         b.btnNewSession.setOnClickListener { newSession() }
-        b.btnSessionList.setOnClickListener { showSessionList() }
         b.btnKeyboard.setOnClickListener { toggleSoftKeyboard() }
-        b.sessionTitle.setOnClickListener { showSessionList() }
+        b.sessionTitle.setOnClickListener { openRightDrawer(tools = false) }
+        setupRightDrawer(b)
 
         // TerminalView wiring: text size first, so the renderer exists
         // before any session can attach.
@@ -150,6 +168,7 @@ class TerminalFragment : Fragment() {
             onFontSizeChanged = { DistroPrefs.setFontSize(requireContext(), it) },
         ) { toggleSoftKeyboard() }
         viewClient = client
+        updateFontSizeLabel()
         terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
         // Extra keys inflate many buttons; keep first frame light.
@@ -161,8 +180,13 @@ class TerminalFragment : Fragment() {
 
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
-                // Back goes to Dashboard; sessions stay alive.
-                (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                val drawer = binding?.terminalDrawerLayout
+                if (drawer?.isDrawerOpen(GravityCompat.END) == true) {
+                    drawer.closeDrawer(GravityCompat.END)
+                } else {
+                    // Back goes to Dashboard; sessions stay alive.
+                    (activity as? MainActivity)?.openSection(R.id.nav_dashboard)
+                }
             }
         }.also { requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, it) }
     }
@@ -189,6 +213,7 @@ class TerminalFragment : Fragment() {
         if (!isAdded) return
         if (hidden) {
             backCallback?.isEnabled = false
+            binding?.terminalDrawerLayout?.closeDrawer(GravityCompat.END, false)
             (activity as? MainActivity)?.setMenuButtonVisible(true)
         } else {
             maybeRequestNotificationPermission()
@@ -206,6 +231,7 @@ class TerminalFragment : Fragment() {
         }
         service?.removeListener(sessionListener)
         service = null
+        sessionAdapter = null
         extraKeysView = null
         viewClient = null
         binding = null
@@ -266,6 +292,7 @@ class TerminalFragment : Fragment() {
 
     private fun detachAndUnbind() {
         currentHandle = null
+        binding?.terminalDrawerLayout?.closeDrawer(GravityCompat.END, false)
         runCatching { binding?.terminalView?.attachSession(null) }
         service?.removeListener(sessionListener)
         if (bound) {
@@ -290,6 +317,7 @@ class TerminalFragment : Fragment() {
         }
         terminalView.requestFocus()
         updateTopBar(info)
+        refreshSessionList()
     }
 
     private fun newSession() {
@@ -330,9 +358,18 @@ class TerminalFragment : Fragment() {
     }
 
     private fun refreshSessionList() {
-        val count = service?.sessionCount() ?: 0
-        binding?.sessionCount?.text =
-            if (count > 0) getString(R.string.terminal_session_count, count) else ""
+        val b = binding ?: return
+        val sessions = service?.getSessions() ?: emptyList()
+        b.sessionCount.text =
+            if (sessions.isNotEmpty()) {
+                getString(R.string.terminal_session_count, sessions.size)
+            } else {
+                ""
+            }
+        b.drawerSessionCount.text = getString(R.string.terminal_session_count, sessions.size)
+        b.drawerEmptyText.visibility = if (sessions.isEmpty()) View.VISIBLE else View.GONE
+        b.drawerSessionList.visibility = if (sessions.isEmpty()) View.GONE else View.VISIBLE
+        sessionAdapter?.submit(sessions, currentHandle)
     }
 
     // --- extra keys -----------------------------------------------------
@@ -340,7 +377,22 @@ class TerminalFragment : Fragment() {
     private fun setupExtraKeys(b: FragmentTerminalBinding, terminalView: TerminalView) {
         val keysView = b.extraKeysView
         extraKeysView = keysView
-        keysView.setExtraKeysViewClient(TerminalExtraKeys(terminalView))
+        val delegate = TerminalExtraKeys(terminalView)
+        keysView.setExtraKeysViewClient(object : ExtraKeysView.IExtraKeysView {
+            override fun onExtraKeyButtonClick(
+                view: View, buttonInfo: ExtraKeyButton, button: MaterialButton,
+            ) {
+                if (buttonInfo.key == DRAWER_KEY) {
+                    openRightDrawer(tools = false)
+                } else {
+                    delegate.onExtraKeyButtonClick(view, buttonInfo, button)
+                }
+            }
+
+            override fun performExtraKeyButtonHapticFeedback(
+                view: View, buttonInfo: ExtraKeyButton, button: MaterialButton,
+            ): Boolean = delegate.performExtraKeyButtonHapticFeedback(view, buttonInfo, button)
+        })
         val info = try {
             ExtraKeysInfo(
                 DEFAULT_EXTRA_KEYS,
@@ -357,18 +409,128 @@ class TerminalFragment : Fragment() {
         keysView.reload(info, heightPx.toFloat())
     }
 
-    // --- session list ---------------------------------------------------
+    // --- right drawer ---------------------------------------------------
 
-    private fun showSessionList() {
-        val svc = service ?: return
-        TerminalSessionListSheet.newInstance(
-            sessions = svc.getSessions(),
-            currentHandle = currentHandle,
-        ).apply {
-            onSelect = { handle -> switchToSession(handle) }
-            onKill = { handle -> killSession(handle) }
-            onRename = { handle, name -> renameSession(handle, name) }
-        }.show(parentFragmentManager, TAG_SESSION_SHEET)
+    private fun setupRightDrawer(b: FragmentTerminalBinding) {
+        val adapter = TerminalDrawerSessionAdapter(
+            onSelect = { handle ->
+                switchToSession(handle)
+                closeRightDrawer()
+            },
+            onKill = { handle -> killSession(handle) },
+            onRename = { handle, name -> showRenameDialog(handle, name) },
+        )
+        sessionAdapter = adapter
+        b.drawerSessionList.layoutManager = LinearLayoutManager(requireContext())
+        b.drawerSessionList.itemAnimator = null
+        b.drawerSessionList.adapter = adapter
+        b.tabSessions.setOnClickListener { selectDrawerTab(tools = false) }
+        b.tabTools.setOnClickListener { selectDrawerTab(tools = true) }
+        b.btnDrawerNewSession.setOnClickListener {
+            closeRightDrawer()
+            newSession()
+        }
+        b.toolNewSession.setOnClickListener {
+            closeRightDrawer()
+            newSession()
+        }
+        b.toolKillAll.setOnClickListener {
+            closeRightDrawer()
+            service?.killAllSessions()
+        }
+        b.toolKeyboard.setOnClickListener {
+            closeRightDrawer()
+            toggleSoftKeyboard()
+        }
+        b.toolFontSmaller.setOnClickListener { changeFontSize(-2) }
+        b.toolFontBigger.setOnClickListener { changeFontSize(2) }
+        b.toolPaste.setOnClickListener { pasteFromClipboard() }
+        b.toolClear.setOnClickListener {
+            binding?.terminalView?.inputCodePoint(
+                TerminalView.KEY_EVENT_SOURCE_VIRTUAL_KEYBOARD, 'l'.code, true, false,
+            )
+            closeRightDrawer()
+        }
+        selectDrawerTab(tools = false)
+        updateFontSizeLabel()
+        refreshSessionList()
+    }
+
+    private fun selectDrawerTab(tools: Boolean) {
+        val b = binding ?: return
+        b.panelSessions.visibility = if (tools) View.GONE else View.VISIBLE
+        b.panelTools.visibility = if (tools) View.VISIBLE else View.GONE
+        b.tabSessions.setBackgroundResource(
+            if (tools) R.drawable.bg_re_tab_inactive else R.drawable.bg_re_tab_active
+        )
+        b.tabTools.setBackgroundResource(
+            if (tools) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
+        )
+        b.tabSessions.setTextColor(
+            ContextCompat.getColor(
+                requireContext(),
+                if (tools) R.color.text_secondary else R.color.text_primary,
+            )
+        )
+        b.tabTools.setTextColor(
+            ContextCompat.getColor(
+                requireContext(),
+                if (tools) R.color.text_primary else R.color.text_secondary,
+            )
+        )
+        if (tools) updateFontSizeLabel() else refreshSessionList()
+    }
+
+    private fun openRightDrawer(tools: Boolean) {
+        val b = binding ?: return
+        selectDrawerTab(tools)
+        b.terminalDrawerLayout.openDrawer(GravityCompat.END)
+    }
+
+    private fun closeRightDrawer() {
+        binding?.terminalDrawerLayout?.closeDrawer(GravityCompat.END)
+    }
+
+    private fun changeFontSize(step: Int) {
+        viewClient?.changeFontSize(step)
+        updateFontSizeLabel()
+    }
+
+    private fun updateFontSizeLabel() {
+        val b = binding ?: return
+        val size = viewClient?.currentFontSize ?: return
+        b.toolFontSize.text = getString(R.string.terminal_tool_font_size, size)
+    }
+
+    private fun pasteFromClipboard() {
+        val ctx = context ?: return
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(ctx)?.toString()
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(ctx, R.string.terminal_clipboard_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        binding?.terminalView?.mEmulator?.paste(text)
+        closeRightDrawer()
+        binding?.terminalView?.requestFocus()
+    }
+
+    private fun showRenameDialog(handle: String, currentName: String) {
+        val input = EditText(requireContext()).apply {
+            setText(currentName)
+            setSingleLine()
+            selectAll()
+        }
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.terminal_rename_title)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) renameSession(handle, name)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // --- keyboard / IME -------------------------------------------------
@@ -395,11 +557,12 @@ class TerminalFragment : Fragment() {
     }
 
     companion object {
-        private const val TAG_SESSION_SHEET = "terminal_sessions"
+        private const val DRAWER_KEY = "DRAWER"
 
         // Default extra-keys layout, two rows.
         const val DEFAULT_EXTRA_KEYS =
-            "[[\"ESC\",\"/\",{\"key\": \"-\", \"popup\": \"|\"},\"HOME\",\"UP\",\"END\",\"PGUP\"], " +
+            "[[\"ESC\",{\"key\": \"DRAWER\", \"display\": \"≡\", \"popup\": \"/\"}," +
+                "{\"key\": \"-\", \"popup\": \"|\"},\"HOME\",\"UP\",\"END\",\"PGUP\"], " +
                 "[\"TAB\",\"CTRL\",\"ALT\",\"LEFT\",\"DOWN\",\"RIGHT\",\"PGDN\"]]"
     }
 }
