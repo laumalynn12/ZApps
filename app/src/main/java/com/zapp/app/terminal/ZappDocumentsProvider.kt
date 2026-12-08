@@ -13,51 +13,52 @@ import java.io.FileNotFoundException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 
+// One SAF root: ZApp/ holds a folder per installed distro.
 class ZappDocumentsProvider : DocumentsProvider() {
 
-    private data class DocRoot(
-        val id: String,
-        val title: String,
-        val summary: String,
-        val dir: File,
-    )
+    private data class DocRoot(val distro: Distro, val dir: File)
 
+    // level: 0 virtual root, 1 distro folder, 2+ inside a rootfs.
     private class Resolved(
-        val root: DocRoot,
+        val root: DocRoot?,
         val documentId: String,
         val parts: List<String>,
-        val file: File,
+        val file: File?,
         val target: File?,
+        val displayName: String,
+        val level: Int,
     )
 
     override fun onCreate(): Boolean = true
 
     override fun queryRoots(projection: Array<String>?): Cursor {
         val cursor = MatrixCursor(DEFAULT_ROOT_PROJECTION)
-        for (root in roots()) {
-            cursor.newRow().apply {
-                add(DocumentsContract.Root.COLUMN_ROOT_ID, root.id)
-                add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, root.id)
-                add(DocumentsContract.Root.COLUMN_TITLE, root.title)
-                add(DocumentsContract.Root.COLUMN_SUMMARY, root.summary)
-                add(
-                    DocumentsContract.Root.COLUMN_FLAGS,
-                    DocumentsContract.Root.FLAG_SUPPORTS_CREATE or
-                        DocumentsContract.Root.FLAG_SUPPORTS_SEARCH or
-                        DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD,
-                )
-                add(DocumentsContract.Root.COLUMN_MIME_TYPES, "*/*")
-                add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
-                add(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES, root.dir.usableSpace)
-            }
+        cursor.newRow().apply {
+            add(DocumentsContract.Root.COLUMN_ROOT_ID, ROOT_ID)
+            add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, ROOT_ID)
+            add(
+                DocumentsContract.Root.COLUMN_TITLE,
+                context?.getString(R.string.app_name) ?: "ZApp",
+            )
+            add(DocumentsContract.Root.COLUMN_SUMMARY, "Rootfs")
+            add(
+                DocumentsContract.Root.COLUMN_FLAGS,
+                DocumentsContract.Root.FLAG_SUPPORTS_SEARCH or
+                    DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD,
+            )
+            add(DocumentsContract.Root.COLUMN_MIME_TYPES, "*/*")
+            add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
+            add(
+                DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
+                context?.filesDir?.usableSpace ?: 0L,
+            )
         }
         return cursor
     }
 
     override fun queryDocument(documentId: String, projection: Array<String>?): Cursor {
-        val resolved = resolve(documentId)
         val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
-        includeFile(cursor, resolved)
+        includeFile(cursor, resolve(documentId))
         return cursor
     }
 
@@ -67,20 +68,29 @@ class ZappDocumentsProvider : DocumentsProvider() {
         sortOrder: String?,
     ): Cursor {
         val parent = resolve(parentDocumentId)
-        val parentDir = parent.target?.takeIf { it.isDirectory }
-            ?: throw FileNotFoundException(parentDocumentId)
         val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
-        val children = parentDir.listFiles().orEmpty()
-            .map { child -> child to childTarget(parent.root, child) }
-            .sortedWith(
-                compareBy({ it.second?.isDirectory != true }, { it.first.name.lowercase() })
-            )
-        for ((child, target) in children) {
-            val childId = "$parentDocumentId/${child.name}"
-            includeFile(
-                cursor,
-                Resolved(parent.root, childId, parent.parts + child.name, child, target),
-            )
+        if (parent.level == 0) {
+            for (root in installedRoots()) {
+                includeFile(cursor, distroFolder(root))
+            }
+        } else {
+            val root = parent.root ?: throw FileNotFoundException(parentDocumentId)
+            val parentDir = parent.target?.takeIf { it.isDirectory }
+                ?: throw FileNotFoundException(parentDocumentId)
+            val children = parentDir.listFiles().orEmpty()
+                .map { child -> child to childTarget(root, child) }
+                .sortedWith(
+                    compareBy({ it.second?.isDirectory != true }, { it.first.name.lowercase() })
+                )
+            for ((child, target) in children) {
+                includeFile(
+                    cursor,
+                    Resolved(
+                        root, "$parentDocumentId/${child.name}",
+                        parent.parts + child.name, child, target, child.name, 2,
+                    ),
+                )
+            }
         }
         context?.let {
             cursor.setNotificationUri(
@@ -96,7 +106,9 @@ class ZappDocumentsProvider : DocumentsProvider() {
         mode: String,
         signal: CancellationSignal?,
     ): ParcelFileDescriptor {
-        val target = resolve(documentId).target ?: throw FileNotFoundException(documentId)
+        val resolved = resolve(documentId)
+        if (resolved.level < 2) throw FileNotFoundException(documentId)
+        val target = resolved.target ?: throw FileNotFoundException(documentId)
         if (target.isDirectory) throw FileNotFoundException(documentId)
         if (!target.canWrite()) runCatching { target.setWritable(true, false) }
         return ParcelFileDescriptor.open(target, ParcelFileDescriptor.parseMode(mode))
@@ -108,6 +120,7 @@ class ZappDocumentsProvider : DocumentsProvider() {
         displayName: String,
     ): String {
         val parent = resolve(parentDocumentId)
+        if (parent.level == 0) throw FileNotFoundException(parentDocumentId)
         val parentDir = parent.target?.takeIf { it.isDirectory }
             ?: throw FileNotFoundException(parentDocumentId)
         val name = cleanName(displayName)
@@ -132,35 +145,34 @@ class ZappDocumentsProvider : DocumentsProvider() {
 
     override fun deleteDocument(documentId: String) {
         val resolved = resolve(documentId)
-        if (resolved.parts.isEmpty()) throw FileNotFoundException(documentId)
-        if (!deleteRecursively(resolved.file)) throw FileNotFoundException(documentId)
+        val file = resolved.file
+        if (resolved.level < 2 || file == null) throw FileNotFoundException(documentId)
+        if (!deleteRecursively(file)) throw FileNotFoundException(documentId)
         notifyChildren(parentIdOf(documentId))
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
         val resolved = resolve(documentId)
-        if (resolved.parts.isEmpty()) throw FileNotFoundException(documentId)
-        val parent = resolved.file.parentFile ?: throw FileNotFoundException(documentId)
+        val file = resolved.file
+        if (resolved.level < 2 || file == null) throw FileNotFoundException(documentId)
+        val parent = file.parentFile ?: throw FileNotFoundException(documentId)
         val target = File(parent, cleanName(displayName))
-        if (target != resolved.file &&
-            Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)
-        ) {
+        if (target != file && Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw IllegalStateException("Already exists: $displayName")
         }
-        if (!resolved.file.renameTo(target)) {
+        if (!file.renameTo(target)) {
             runCatching { parent.setWritable(true, false) }
-            if (!resolved.file.renameTo(target)) throw FileNotFoundException(documentId)
+            if (!file.renameTo(target)) throw FileNotFoundException(documentId)
         }
         notifyChildren(parentIdOf(documentId))
         return "${parentIdOf(documentId)}/${target.name}"
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
-        val parent = runCatching { parse(parentDocumentId) }.getOrNull() ?: return false
-        val child = runCatching { parse(documentId) }.getOrNull() ?: return false
-        if (parent.first.id != child.first.id) return false
-        if (child.second.size <= parent.second.size) return false
-        return child.second.subList(0, parent.second.size) == parent.second
+        val parent = runCatching { segments(parentDocumentId) }.getOrNull() ?: return false
+        val child = runCatching { segments(documentId) }.getOrNull() ?: return false
+        if (child.size <= parent.size) return false
+        return child.subList(0, parent.size) == parent
     }
 
     override fun getDocumentType(documentId: String): String = mimeTypeOf(resolve(documentId))
@@ -171,85 +183,95 @@ class ZappDocumentsProvider : DocumentsProvider() {
         query: String,
         projection: Array<String>?,
     ): Cursor {
-        val root = rootForId(rootId) ?: throw FileNotFoundException(rootId)
+        if (rootId != ROOT_ID) throw FileNotFoundException(rootId)
         val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
-        val rootPath = root.dir.canonicalPath
         var count = 0
-        fun walk(dir: File) {
-            if (count >= MAX_SEARCH_RESULTS) return
-            for (child in dir.listFiles().orEmpty()) {
+        for (root in installedRoots()) {
+            if (count >= MAX_SEARCH_RESULTS) break
+            if (root.distro.name.contains(query, ignoreCase = true)) {
+                includeFile(cursor, distroFolder(root))
+                count++
+            }
+            val rootPath = root.dir.canonicalPath
+            fun walk(dir: File) {
                 if (count >= MAX_SEARCH_RESULTS) return
-                val relative = child.path.removePrefix(rootPath + File.separator)
-                val childId = "${root.id}/$relative"
-                if (child.name.contains(query, ignoreCase = true)) {
-                    includeFile(
-                        cursor,
-                        Resolved(
-                            root, childId, relative.split('/'), child,
-                            childTarget(root, child),
-                        ),
-                    )
-                    count++
-                }
-                if (child.isDirectory && !Files.isSymbolicLink(child.toPath())) {
-                    walk(child)
+                for (child in dir.listFiles().orEmpty()) {
+                    if (count >= MAX_SEARCH_RESULTS) return
+                    val relative = child.path.removePrefix(rootPath + File.separator)
+                    if (child.name.contains(query, ignoreCase = true)) {
+                        includeFile(
+                            cursor,
+                            Resolved(
+                                root, "$ROOT_ID/${root.distro.id}/$relative",
+                                relative.split('/'), child,
+                                childTarget(root, child), child.name, 2,
+                            ),
+                        )
+                        count++
+                    }
+                    if (child.isDirectory && !Files.isSymbolicLink(child.toPath())) {
+                        walk(child)
+                    }
                 }
             }
+            walk(root.dir.canonicalFile)
         }
-        walk(root.dir.canonicalFile)
         return cursor
     }
 
-    private fun roots(): List<DocRoot> {
+    private fun installedRoots(): List<DocRoot> {
         val ctx = context ?: return emptyList()
         return DistroCatalogue.all
             .filter { ProotConfig.isInstalled(ctx, it) }
-            .map { distroRoot(it) }
+            .map { DocRoot(it, ProotConfig.rootfsDir(ctx, it)) }
     }
 
-    private fun distroRoot(distro: Distro): DocRoot {
-        val ctx = context ?: throw IllegalStateException("No context")
-        return DocRoot(
-            "$DISTRO_ROOT_PREFIX${distro.id}",
-            "${distro.name} ${distro.version}",
-            "Rootfs",
-            ProotConfig.rootfsDir(ctx, distro),
+    private fun distroFolder(root: DocRoot): Resolved {
+        val dir = root.dir.canonicalFile
+        // Version only when two installed distros share a name.
+        val duplicate = installedRoots().count { it.distro.name == root.distro.name } > 1
+        val name = if (duplicate) {
+            "${root.distro.name} ${root.distro.version}"
+        } else {
+            root.distro.name
+        }
+        return Resolved(
+            root, "$ROOT_ID/${root.distro.id}", emptyList(),
+            dir, dir, name, 1,
         )
     }
 
-    private fun rootForId(rootId: String): DocRoot? {
-        val ctx = context ?: return null
-        if (!rootId.startsWith(DISTRO_ROOT_PREFIX)) return null
-        val distro = DistroCatalogue.byId(rootId.removePrefix(DISTRO_ROOT_PREFIX))
-            ?: return null
-        if (!ProotConfig.isInstalled(ctx, distro)) return null
-        return distroRoot(distro)
-    }
-
-    private fun parse(documentId: String): Pair<DocRoot, List<String>> {
-        val rootId = documentId.substringBefore('/')
-        val root = rootForId(rootId) ?: throw FileNotFoundException(documentId)
-        if (documentId == rootId) return root to emptyList()
-        val parts = documentId.removePrefix("$rootId/").split('/')
+    // Ids: root, root/<distro-id>, root/<distro-id>/<path...>
+    private fun segments(documentId: String): List<String> {
+        val parts = documentId.split('/')
+        if (parts.firstOrNull() != ROOT_ID) throw FileNotFoundException(documentId)
         if (parts.any { it.isEmpty() || it == "." || it == ".." }) {
             throw FileNotFoundException(documentId)
         }
-        return root to parts
+        if (parts.size >= 2 && installedRoots().none { it.distro.id == parts[1] }) {
+            throw FileNotFoundException(documentId)
+        }
+        return parts
     }
 
     private fun resolve(documentId: String): Resolved {
-        val (root, parts) = parse(documentId)
-        if (parts.isEmpty()) {
-            val dir = root.dir.canonicalFile
-            return Resolved(root, documentId, parts, dir, dir)
+        val parts = segments(documentId)
+        if (parts.size == 1) {
+            return Resolved(
+                null, documentId, emptyList(), null, null,
+                context?.getString(R.string.app_name) ?: "ZApp", 0,
+            )
         }
-        val file = walk(root, parts, followFinal = false)
+        val root = installedRoots().first { it.distro.id == parts[1] }
+        if (parts.size == 2) return distroFolder(root)
+        val relative = parts.drop(2)
+        val file = walk(root, relative, followFinal = false)
             ?: throw FileNotFoundException(documentId)
-        val target = walk(root, parts, followFinal = true)
-        return Resolved(root, documentId, parts, file, target)
+        val target = walk(root, relative, followFinal = true)
+        return Resolved(root, documentId, relative, file, target, file.name, 2)
     }
 
-    // Links resolve inside the root, never to host paths.
+    // Links resolve inside the rootfs, never to host paths.
     private fun walk(root: DocRoot, parts: List<String>, followFinal: Boolean): File? {
         val rootDir = root.dir.canonicalFile
         var current = rootDir
@@ -297,30 +319,27 @@ class ZappDocumentsProvider : DocumentsProvider() {
         documentId.substringBeforeLast('/', documentId)
 
     private fun includeFile(cursor: MatrixCursor, resolved: Resolved) {
-        val isRoot = resolved.parts.isEmpty()
-        val isDir = resolved.target?.isDirectory == true
+        val isDir = resolved.level < 2 || resolved.target?.isDirectory == true
         val flags = when {
+            resolved.level == 0 -> 0
+            resolved.level == 1 -> DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
             isDir -> DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or
-                if (isRoot) 0 else {
-                    DocumentsContract.Document.FLAG_SUPPORTS_DELETE or
-                        DocumentsContract.Document.FLAG_SUPPORTS_RENAME
-                }
+                DocumentsContract.Document.FLAG_SUPPORTS_DELETE or
+                DocumentsContract.Document.FLAG_SUPPORTS_RENAME
             resolved.target != null -> DocumentsContract.Document.FLAG_SUPPORTS_WRITE or
                 DocumentsContract.Document.FLAG_SUPPORTS_DELETE or
                 DocumentsContract.Document.FLAG_SUPPORTS_RENAME
             else -> DocumentsContract.Document.FLAG_SUPPORTS_DELETE or
                 DocumentsContract.Document.FLAG_SUPPORTS_RENAME
         }
-        val modified = runCatching {
-            Files.getLastModifiedTime(resolved.file.toPath(), LinkOption.NOFOLLOW_LINKS)
-                .toMillis()
-        }.getOrDefault(0L)
+        val modified = resolved.file?.let { file ->
+            runCatching {
+                Files.getLastModifiedTime(file.toPath(), LinkOption.NOFOLLOW_LINKS).toMillis()
+            }.getOrDefault(0L)
+        } ?: 0L
         cursor.newRow().apply {
             add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, resolved.documentId)
-            add(
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                if (isRoot) resolved.root.title else resolved.file.name,
-            )
+            add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, resolved.displayName)
             add(DocumentsContract.Document.COLUMN_MIME_TYPE, mimeTypeOf(resolved))
             add(DocumentsContract.Document.COLUMN_FLAGS, flags)
             add(
@@ -336,10 +355,10 @@ class ZappDocumentsProvider : DocumentsProvider() {
     }
 
     private fun mimeTypeOf(resolved: Resolved): String {
-        if (resolved.target?.isDirectory == true) {
+        if (resolved.level < 2 || resolved.target?.isDirectory == true) {
             return DocumentsContract.Document.MIME_TYPE_DIR
         }
-        val extension = resolved.file.extension.lowercase()
+        val extension = resolved.file?.extension?.lowercase().orEmpty()
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
             ?: "application/octet-stream"
     }
@@ -387,7 +406,7 @@ class ZappDocumentsProvider : DocumentsProvider() {
 
     companion object {
         const val AUTHORITY = "com.zapp.app.documents"
-        private const val DISTRO_ROOT_PREFIX = "distro:"
+        private const val ROOT_ID = "root"
         private const val MAX_SEARCH_RESULTS = 100
         private const val MAX_LINKS = 40
         private const val MAX_WALK_STEPS = 512
