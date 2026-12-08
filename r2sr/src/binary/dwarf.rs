@@ -998,11 +998,37 @@ fn parse_line_program(
                     col = r.uleb()? as u32;
                 }
                 6 => is_stmt = !is_stmt,
-                7 => is_stmt = true,
-                10 => {
+                // 7=set_basic_block, 10=set_prologue_end, 11=set_epilogue_begin: no operands.
+                7 | 10 | 11 => {}
+                8 => {
+                    // DW_LNS_const_add_pc: advance by max special-opcode advance, then copy.
+                    let adv = 255u64.saturating_sub(opcode_base).wrapping_mul(min_len);
+                    addr = addr.wrapping_add(adv);
+                    table.rows.push(RawLineRow {
+                        addr,
+                        file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
+                        line: line.max(0) as u32,
+                        col,
+                        end_seq: false,
+                    });
+                    col = 0;
+                }
+                9 => {
+                    // DW_LNS_fixed_advance_pc: uhalf operand, advance, then copy.
+                    let off = r.u16()? as u64;
+                    addr = addr.wrapping_add(off);
+                    table.rows.push(RawLineRow {
+                        addr,
+                        file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
+                        line: line.max(0) as u32,
+                        col,
+                        end_seq: false,
+                    });
+                    col = 0;
+                }
+                12 => {
                     let _isa = r.uleb()?;
                 }
-                8 | 9 => {}
                 _ => {}
             }
             let _ = is_stmt;
