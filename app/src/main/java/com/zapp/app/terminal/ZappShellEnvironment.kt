@@ -3,7 +3,6 @@ package com.zapp.app.terminal
 import android.content.Context
 import com.termux.shared.shell.command.environment.ShellEnvironmentUtils
 import com.termux.shared.shell.command.environment.UnixShellEnvironment
-import com.termux.shared.termux.TermuxConstants
 import com.termux.shared.termux.shell.command.environment.TermuxShellEnvironment
 
 object ZappShellEnvironment {
@@ -22,10 +21,10 @@ object ZappShellEnvironment {
         return env.toTypedArray()
     }
 
-    // Default working directory for a new session: ~/home under files dir.
+    // Default working directory for a new session: shared home.
     fun defaultCwd(context: Context): String {
-        val home = TermuxConstants.TERMUX_HOME_DIR_PATH
-        runCatching { java.io.File(home).mkdirs() }
-        return home
+        val home = ProotConfig.homeDir(context)
+        runCatching { home.mkdirs() }
+        return home.absolutePath
     }
 }

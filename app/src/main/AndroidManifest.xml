@@ -30,6 +30,16 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <provider
+            android:name=".terminal.ZappDocumentsProvider"
+            android:authorities="com.zapp.app.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
         <activity
             android:name=".hex.ui.editor.HexEditorActivity"
             android:configChanges="keyboardHidden|orientation|screenLayout|screenSize|uiMode"
