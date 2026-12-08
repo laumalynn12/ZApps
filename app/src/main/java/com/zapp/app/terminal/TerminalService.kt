@@ -173,7 +173,6 @@ class TerminalService : Service() {
     @Synchronized
     fun createPreparedSession(prepared: PreparedSession?): TerminalSessionInfo? {
         if (prepared == null || sessions.size >= MAX_SESSIONS) return null
-        ensureForeground()
 
         val sessionName = prepared.name ?: defaultSessionName(prepared.distroLabel)
         val client = ZappTerminalSessionClient()
@@ -193,6 +192,7 @@ class TerminalService : Service() {
         client.info = info
         sessions += info
         currentHandle = info.handle
+        ensureForeground()
         updateNotification()
         notifyListChanged()
         return info
@@ -289,6 +289,8 @@ class TerminalService : Service() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
+
+    fun refreshNotification() = updateNotification()
 
     private fun updateNotification() {
         if (sessions.isEmpty()) return

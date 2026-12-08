@@ -64,7 +64,9 @@ class TerminalFragment : Fragment() {
     private var aiToolAdapter: AiToolAdapter? = null
 
     private val notificationLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) service?.refreshNotification()
+        }
 
     private val sessionListener = object : TerminalService.SessionEventListener {
         override fun onSessionFinished(info: TerminalSessionInfo, remainingCount: Int) {
