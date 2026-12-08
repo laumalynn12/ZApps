@@ -310,7 +310,8 @@ impl<'a> FormCtx<'a> {
     fn resolve_addrx(&self, idx: u64) -> Result<u64, String> {
         let byte_off = (self.addr_base as u64)
             .saturating_add(idx.saturating_mul(self.addr_size as u64));
-        read_at(self.secs.addr, byte_off, self.addr_size, self.le).ok_or("addrx oob")
+        read_at(self.secs.addr, byte_off, self.addr_size, self.le)
+            .ok_or_else(|| "addrx oob".to_string())
     }
 }
 
@@ -723,7 +724,7 @@ fn resolve_ranges(
             if version >= 5 {
                 parse_rnglist_at(secs, off, addr_size, le, addr_base)
             } else {
-                parse_debug_ranges(secs.ranges, *off, addr_size, le)
+                parse_debug_ranges(secs.ranges, off as u64, addr_size, le)
             }
         }
         (0x23, Val::Data(idx)) => {
@@ -1178,7 +1179,7 @@ fn parse_inner(secs: &DwarfSections, le: bool) -> DwarfInfo {
         if unit_len == 0 {
             break;
         }
-        let header_size = if dwarf64 { 12 } else { 4 };
+        let header_size: usize = if dwarf64 { 12 } else { 4 };
         let cu_total = header_size.saturating_add(unit_len as usize);
         let cu_end = pos.saturating_add(cu_total).min(secs.info.len());
         let cu_buf = &secs.info[pos..cu_end];
