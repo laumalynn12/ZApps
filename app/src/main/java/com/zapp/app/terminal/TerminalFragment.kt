@@ -1,20 +1,22 @@
 package com.zapp.app.terminal
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.termux.shared.termux.extrakeys.ExtraKeyButton
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo
@@ -37,6 +40,7 @@ import com.termux.shared.termux.terminal.io.TerminalExtraKeys
 import com.termux.view.TerminalView
 import com.zapp.app.MainActivity
 import com.zapp.app.R
+import com.zapp.app.databinding.DialogRenameSessionBinding
 import com.zapp.app.databinding.FragmentTerminalBinding
 
 class TerminalFragment : Fragment() {
@@ -478,9 +482,16 @@ class TerminalFragment : Fragment() {
     private fun refreshAiTools() {
         val adapter = aiToolAdapter ?: return
         val ctx = context ?: return
+        val current = currentSession()
+        val distroId = current?.distroId
         lifecycleScope.launch {
             val installed = withContext(Dispatchers.IO) {
-                val distro = ZappDistroSessions.resolveDistro(ctx, null)
+                // Failsafe session has no distro; do not borrow the active one.
+                val distro = if (current != null && distroId == null) {
+                    null
+                } else {
+                    ZappDistroSessions.resolveDistro(ctx, distroId)
+                }
                 if (distro == null) {
                     emptyMap()
                 } else {
@@ -491,6 +502,9 @@ class TerminalFragment : Fragment() {
         }
     }
 
+    private fun currentSession(): TerminalSessionInfo? =
+        currentHandle?.let { service?.getSession(it) } ?: service?.getCurrentSession()
+
     private fun onAiToolTap(tool: AiTool) {
         val ctx = context ?: return
         val svc = service ?: run {
@@ -498,27 +512,46 @@ class TerminalFragment : Fragment() {
             Toast.makeText(ctx, R.string.terminal_starting, Toast.LENGTH_SHORT).show()
             return
         }
+        val current = currentSession()
+        if (current == null || current.distroId == null) {
+            Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+            return
+        }
         lifecycleScope.launch {
+            // Installed tool opens in a new session; install runs in current.
             val prepared = withContext(Dispatchers.IO) {
-                val distro = ZappDistroSessions.resolveDistro(ctx, null)
+                val distro = ZappDistroSessions.resolveDistro(ctx, current.distroId)
                     ?: return@withContext null
-                val command = if (AiTools.isInstalled(ctx, distro, tool)) {
-                    AiTools.launchCommand(distro, tool)
-                } else {
-                    AiTools.installCommand(distro, tool)
+                if (!AiTools.isInstalled(ctx, distro, tool)) {
+                    return@withContext AiTools.installCommand(distro, tool) to null
                 }
-                svc.prepareSession(
+                val session = svc.prepareSession(
+                    distroId = distro.id,
                     name = tool.name,
-                    bootCommand = command,
+                    bootCommand = AiTools.launchCommand(distro, tool),
                     requireDistro = true,
-                )
+                ) ?: return@withContext null
+                null to session
             }
             if (!isAdded) return@launch
             if (prepared == null) {
                 Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
                 return@launch
             }
-            val created = svc.createPreparedSession(prepared)
+            val (installCommand, preparedSession) = prepared
+            if (installCommand != null) {
+                // Re-check: the session may have ended while resolving.
+                val target = svc.getSession(current.handle)
+                if (target == null || target.finished) {
+                    Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                closeRightDrawer()
+                target.terminalSession.write(installCommand + "\n")
+                binding?.terminalView?.requestFocus()
+                return@launch
+            }
+            val created = svc.createPreparedSession(preparedSession)
             if (created == null) {
                 Toast.makeText(ctx, R.string.terminal_create_failed, Toast.LENGTH_LONG).show()
             } else {
@@ -529,20 +562,48 @@ class TerminalFragment : Fragment() {
     }
 
     private fun showRenameDialog(handle: String, currentName: String) {
-        val input = EditText(requireContext()).apply {
-            setText(currentName)
-            setSingleLine()
-            selectAll()
-        }
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.terminal_rename_title)
-            .setView(input)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isNotEmpty()) renameSession(handle, name)
+        val dialogBinding = DialogRenameSessionBinding.inflate(layoutInflater)
+        val input = dialogBinding.renameInput
+        input.setText(currentName)
+        input.setSelection(input.text?.length ?: 0)
+        input.selectAll()
+
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setView(dialogBinding.root)
+            .create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+        )
+
+        fun save() {
+            val name = input.text?.toString()?.trim().orEmpty()
+            if (name.isEmpty()) {
+                dialogBinding.renameInputLayout.error =
+                    getString(R.string.terminal_rename_empty)
+                return
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            renameSession(handle, name)
+            dialog.dismiss()
+        }
+
+        dialogBinding.btnRenameCancel.setOnClickListener { dialog.dismiss() }
+        dialogBinding.btnRenameSave.setOnClickListener { save() }
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                save()
+                true
+            } else {
+                false
+            }
+        }
+        dialog.show()
+        input.requestFocus()
+        input.post {
+            val imm = requireContext()
+                .getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     // --- keyboard / IME -------------------------------------------------

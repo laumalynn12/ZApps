@@ -25,6 +25,10 @@
     <!-- %1$d = live session count -->
     <string name="terminal_session_count">%1$d sesi</string>
     <string name="terminal_rename_title">Ganti nama sesi</string>
+    <string name="terminal_rename_hint">Nama sesi</string>
+    <string name="terminal_rename_save">Simpan</string>
+    <string name="terminal_rename_cancel">Batal</string>
+    <string name="terminal_rename_empty">Nama tidak boleh kosong.</string>
     <string name="terminal_show_keyboard">Show keyboard</string>
     <string name="terminal_starting">Starting terminal…</string>
     <string name="terminal_create_failed">Could not start a terminal session.</string>

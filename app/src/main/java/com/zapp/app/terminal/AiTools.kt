@@ -80,7 +80,7 @@ object AiTools {
         val check = tool.binPaths.joinToString(" || ") { "test -x $it" }
         return "$PATH_EXPORT; echo 'Memasang ${tool.name}...'; " +
             "$deps && curl -fsSL ${tool.installUrl} | ${tool.installEnv}${tool.installShell}; " +
-            "if $check; then echo '${tool.name} terinstall. Ketuk lagi di Tools untuk membuka.'; " +
+            "if $check; then clear; " +
             "else echo 'Pemasangan ${tool.name} gagal, lihat pesan di atas.'; fi"
     }
 
