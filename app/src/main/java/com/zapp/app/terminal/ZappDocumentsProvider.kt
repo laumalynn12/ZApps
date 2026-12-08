@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 
 // One SAF root: ZApp/ holds a folder per installed distro.
 class ZappDocumentsProvider : DocumentsProvider() {
@@ -32,32 +33,26 @@ class ZappDocumentsProvider : DocumentsProvider() {
     override fun onCreate(): Boolean = true
 
     override fun queryRoots(projection: Array<String>?): Cursor {
-        val cursor = MatrixCursor(DEFAULT_ROOT_PROJECTION)
-        cursor.newRow().apply {
-            add(DocumentsContract.Root.COLUMN_ROOT_ID, ROOT_ID)
-            add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, ROOT_ID)
-            add(
-                DocumentsContract.Root.COLUMN_TITLE,
-                context?.getString(R.string.app_name) ?: "ZApp",
-            )
-            add(DocumentsContract.Root.COLUMN_SUMMARY, "Rootfs")
-            add(
-                DocumentsContract.Root.COLUMN_FLAGS,
-                DocumentsContract.Root.FLAG_SUPPORTS_SEARCH or
-                    DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD,
-            )
-            add(DocumentsContract.Root.COLUMN_MIME_TYPES, "*/*")
-            add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
-            add(
-                DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
-                context?.filesDir?.usableSpace ?: 0L,
-            )
-        }
+        val cursor = MatrixCursor(projection?.takeIf { it.isNotEmpty() } ?: DEFAULT_ROOT_PROJECTION)
+        val values = mapOf<String, Any?>(
+            DocumentsContract.Root.COLUMN_ROOT_ID to ROOT_ID,
+            DocumentsContract.Root.COLUMN_DOCUMENT_ID to ROOT_ID,
+            DocumentsContract.Root.COLUMN_TITLE to (context?.getString(R.string.app_name) ?: "ZApp"),
+            DocumentsContract.Root.COLUMN_SUMMARY to "Rootfs",
+            DocumentsContract.Root.COLUMN_FLAGS to
+                (DocumentsContract.Root.FLAG_SUPPORTS_SEARCH or
+                    DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD),
+            DocumentsContract.Root.COLUMN_MIME_TYPES to "*/*",
+            DocumentsContract.Root.COLUMN_ICON to R.mipmap.ic_launcher,
+            DocumentsContract.Root.COLUMN_AVAILABLE_BYTES to (context?.filesDir?.usableSpace ?: 0L),
+        )
+        val row = cursor.newRow()
+        for (column in cursor.columnNames) row.add(column, values[column])
         return cursor
     }
 
     override fun queryDocument(documentId: String, projection: Array<String>?): Cursor {
-        val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
+        val cursor = documentCursor(projection)
         includeFile(cursor, resolve(documentId))
         return cursor
     }
@@ -68,7 +63,7 @@ class ZappDocumentsProvider : DocumentsProvider() {
         sortOrder: String?,
     ): Cursor {
         val parent = resolve(parentDocumentId)
-        val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
+        val cursor = documentCursor(projection)
         if (parent.level == 0) {
             for (root in installedRoots()) {
                 includeFile(cursor, distroFolder(root))
@@ -184,7 +179,7 @@ class ZappDocumentsProvider : DocumentsProvider() {
         projection: Array<String>?,
     ): Cursor {
         if (rootId != ROOT_ID) throw FileNotFoundException(rootId)
-        val cursor = MatrixCursor(DEFAULT_DOCUMENT_PROJECTION)
+        val cursor = documentCursor(projection)
         var count = 0
         for (root in installedRoots()) {
             if (count >= MAX_SEARCH_RESULTS) break
@@ -337,22 +332,35 @@ class ZappDocumentsProvider : DocumentsProvider() {
                 Files.getLastModifiedTime(file.toPath(), LinkOption.NOFOLLOW_LINKS).toMillis()
             }.getOrDefault(0L)
         } ?: 0L
-        cursor.newRow().apply {
-            add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, resolved.documentId)
-            add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, resolved.displayName)
-            add(DocumentsContract.Document.COLUMN_MIME_TYPE, mimeTypeOf(resolved))
-            add(DocumentsContract.Document.COLUMN_FLAGS, flags)
-            add(
-                DocumentsContract.Document.COLUMN_SIZE,
-                when {
-                    isDir -> null
-                    resolved.target != null -> resolved.target.length()
-                    else -> 0L
-                },
-            )
-            add(DocumentsContract.Document.COLUMN_LAST_MODIFIED, modified)
+        // Unresolved (broken) links report their own lstat size, not 0.
+        val size: Long? = when {
+            isDir -> null
+            resolved.target != null -> resolved.target.length()
+            resolved.file != null -> runCatching {
+                Files.readAttributes(
+                    resolved.file.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).size()
+            }.getOrDefault(0L)
+            else -> 0L
         }
+        val values = mapOf<String, Any?>(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID to resolved.documentId,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME to resolved.displayName,
+            DocumentsContract.Document.COLUMN_MIME_TYPE to mimeTypeOf(resolved),
+            DocumentsContract.Document.COLUMN_FLAGS to flags,
+            DocumentsContract.Document.COLUMN_SIZE to size,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED to modified,
+        )
+        // Honor the caller's projection: write values in the requested column order.
+        // Clients that read by position (e.g. MT Manager) otherwise get wrong-column data.
+        val row = cursor.newRow()
+        for (column in cursor.columnNames) row.add(column, values[column])
     }
+
+    private fun documentCursor(projection: Array<String>?): MatrixCursor =
+        MatrixCursor(projection?.takeIf { it.isNotEmpty() } ?: DEFAULT_DOCUMENT_PROJECTION)
 
     private fun mimeTypeOf(resolved: Resolved): String {
         if (resolved.level < 2 || resolved.target?.isDirectory == true) {

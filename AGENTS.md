@@ -104,6 +104,11 @@ Focused tests:
   Its `JNI.java` deliberately has **no** `loadLibrary`: `libTools.so` must already be loaded
   (via `NativeTools`/`ReEngineNative` init or `TerminalService.ensureNativeLoaded`) before
   the first terminal session, or PTY calls fail.
+- `ZappDocumentsProvider` must honor the caller's `projection` in
+  `queryDocument`/`queryChildDocuments`/`querySearchDocuments`/`queryRoots` and write row
+  values in the requested column order. Rigid clients (MT Manager) read columns by requested
+  position; always returning the default projection order makes them read FLAGS as SIZE and
+  every file shows a tiny constant size.
 - Distro catalogue is hardcoded in `terminal/Distro.kt` (URL + SHA-256 per ABI per distro) —
   updating a distro version means editing that file. `DistroInstaller` invariants to preserve:
   verify SHA-256 before extracting, reject `..` tar entries, skip `dev/proc/sys`, create
