@@ -974,6 +974,7 @@ fn parse_line_program(
         } else if (op as u64) < opcode_base {
             match op {
                 1 => {
+                    // DW_LNS_copy appends a row but does not reset the column register.
                     table.rows.push(RawLineRow {
                         addr,
                         file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
@@ -981,7 +982,6 @@ fn parse_line_program(
                         col,
                         end_seq: false,
                     });
-                    col = 0;
                 }
                 2 => {
                     let adv = r.uleb()?;
@@ -1011,7 +1011,6 @@ fn parse_line_program(
                         col,
                         end_seq: false,
                     });
-                    col = 0;
                 }
                 9 => {
                     // DW_LNS_fixed_advance_pc: uhalf operand, advance, then copy.
@@ -1024,7 +1023,6 @@ fn parse_line_program(
                         col,
                         end_seq: false,
                     });
-                    col = 0;
                 }
                 12 => {
                     let _isa = r.uleb()?;
