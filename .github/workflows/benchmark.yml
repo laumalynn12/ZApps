@@ -149,6 +149,30 @@ jobs:
             "$clang" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -o /tmp/dwarf_fixture/lib_aarch64_d5.so /tmp/dwarf_fixture/t.c
           fi
 
+          cat > /tmp/dwarf_fixture/t2.cpp <<'EOF'
+          namespace dwarftest {
+          class Counter {
+            int v_;
+          public:
+            explicit Counter(int v) : v_(v) {}
+            void increment(int d) { v_ += d; }
+            int get() const { return v_; }
+          };
+          }
+          extern "C" int dt_counter_demo2() {
+            dwarftest::Counter c(1);
+            c.increment(2);
+            return c.get();
+          }
+          EOF
+          clangxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          if [ -x "$clangxx" ]; then
+            "$clangxx" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -nostdlib -o /tmp/dwarf_fixture/libspec_aarch64.so /tmp/dwarf_fixture/t2.cpp
+          fi
+          if command -v g++ >/dev/null 2>&1; then
+            g++ -g3 -O0 -fPIC -shared -nostdlib -o /tmp/dwarf_fixture/libspec_x86_64.so /tmp/dwarf_fixture/t2.cpp
+          fi
+
           for so in /tmp/dwarf_fixture/*.so; do
             [ -f "$so" ] || continue
             echo "=== DWARF fixture $so ==="

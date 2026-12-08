@@ -106,7 +106,11 @@ Focused tests:
   the first terminal session, or PTY calls fail.
 - DWARF support lives in `r2sr/src/binary/dwarf.rs` (v2–v5: CUs, subprograms, line programs,
   `.debug_ranges`/`.debug_rnglists`); session parses lazily via `dwarf_info()` and exposes
-  `dwarf_summary_tsv`/`query_dwarf_functions_tsv`/`lookup_dwarf_line_tsv`. Disasm rows get a
+  `dwarf_summary_tsv`/`query_dwarf_functions_tsv`/`lookup_dwarf_line_tsv`. Subprogram names and
+  declaration locations resolve recursively through `DW_AT_specification`/`DW_AT_abstract_origin`
+  (concrete DIE wins) with qualified namespace/class names; concrete DIEs without a direct name
+  are kept when they have `low_pc`. `line_row_count` counts non-`end_sequence` rows, matching
+  `llvm-dwarfdump --debug-line` data rows. Disasm rows get a
   `file:line:col` comment when the DWARF line changes. Compressed `.zdebug_*` sections are not
   decompressed. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
   step + `.github/scripts/dwarf_compare.py`) against `llvm-dwarfdump` on CI-generated `-g`

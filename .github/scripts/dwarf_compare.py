@@ -60,35 +60,95 @@ def parse_oracle_lines(text):
 
 
 def parse_dwarfdump(text):
-    oracle = {}
-    cur_tag = None
-    cur_name = None
-    cur_va = None
-
-    def flush():
-        if cur_tag == "DW_TAG_subprogram" and cur_name and cur_va is not None:
-            oracle.setdefault(cur_name, set()).add(cur_va)
-
-    die_re = re.compile(r"^0x[0-9a-fA-F]+:\s+(DW_TAG_\w+)")
+    # Build the DIE graph (parent = nearest preceding DIE at shallower
+    # indent), then resolve names through DW_AT_specification /
+    # DW_AT_abstract_origin with qualified namespace/class prefixes.
+    # Oracle entries are concrete subprograms only (have low_pc/entry_pc).
+    dies = []
+    by_offset = {}
+    stack = []  # list of (depth, die)
+    cur = None
+    die_re = re.compile(r"^(0x[0-9a-fA-F]+):(\s+)(DW_TAG_\w+)")
     name_re = re.compile(r'DW_AT_name\s+\("((?:[^"\\]|\\.)*)"\)')
     pc_re = re.compile(r"DW_AT_(?:low_pc|entry_pc)\s+\((0x[0-9a-fA-F]+)\)")
+    spec_re = re.compile(r"DW_AT_(specification|abstract_origin)\s+\((0x[0-9a-fA-F]+)\)")
     for line in text.splitlines():
         m = die_re.match(line)
         if m:
-            flush()
-            cur_tag = m.group(1)
-            cur_name = None
-            cur_va = None
+            depth = m.start(3)
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            cur = {
+                "offset": int(m.group(1), 16),
+                "tag": m.group(3),
+                "depth": depth,
+                "name": None,
+                "pc": None,
+                "specification": None,
+                "abstract_origin": None,
+                "parent": stack[-1][1] if stack else None,
+            }
+            dies.append(cur)
+            by_offset[cur["offset"]] = cur
+            stack.append((depth, cur))
             continue
-        if cur_tag != "DW_TAG_subprogram":
+        if cur is None:
             continue
         m = name_re.search(line)
         if m:
-            cur_name = m.group(1)
+            cur["name"] = m.group(1)
         m = pc_re.search(line)
         if m:
-            cur_va = int(m.group(1), 16)
-    flush()
+            cur["pc"] = int(m.group(1), 16)
+        m = spec_re.search(line)
+        if m:
+            cur[m.group(1)] = int(m.group(2), 16)
+
+    def resolve_name(die, seen):
+        if die is None:
+            return (None, None)
+        if die.get("name"):
+            return (die["name"], die)
+        if die["offset"] in seen:
+            return (None, None)
+        seen.add(die["offset"])
+        for key in ("specification", "abstract_origin"):
+            tgt = by_offset.get(die.get(key))
+            if tgt is not None:
+                n, src = resolve_name(tgt, seen)
+                if n:
+                    return (n, src)
+        return (None, None)
+
+    def qualified(die):
+        n, src = resolve_name(die, set())
+        if not n:
+            return None
+        parts = []
+        cur = src["parent"] if src else None
+        seen = set()
+        while cur is not None and cur["offset"] not in seen:
+            seen.add(cur["offset"])
+            if cur["tag"] in (
+                "DW_TAG_namespace",
+                "DW_TAG_class_type",
+                "DW_TAG_structure_type",
+                "DW_TAG_union_type",
+            ):
+                an, _src = resolve_name(cur, set())
+                if an:
+                    parts.append(an)
+            cur = cur["parent"]
+        parts.reverse()
+        parts.append(n)
+        return "::".join(parts)
+
+    oracle = {}
+    for die in dies:
+        if die["tag"] == "DW_TAG_subprogram" and die["pc"] is not None:
+            q = qualified(die)
+            if q:
+                oracle.setdefault(q, set()).add(die["pc"])
     return oracle
 
 
