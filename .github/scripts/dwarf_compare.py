@@ -21,6 +21,7 @@ def run(cmd):
 
 def parse_r2sr(text):
     funcs = set()
+    rows = set()
     summary_has = None
     for line in text.splitlines():
         if line.startswith("SUMMARY\t"):
@@ -33,7 +34,29 @@ def parse_r2sr(text):
                     funcs.add((parts[3], int(parts[1], 16)))
                 except ValueError:
                     pass
-    return summary_has, funcs
+        elif line.startswith("ROW\t"):
+            parts = line.split("\t")
+            if len(parts) >= 4 and not parts[3].endswith("end=1"):
+                try:
+                    loc = parts[2].rsplit(":", 2)
+                    rows.add((int(parts[1], 16), int(loc[1]), int(loc[2])))
+                except (ValueError, IndexError):
+                    pass
+    return summary_has, funcs, rows
+
+
+def parse_oracle_lines(text):
+    rows = set()
+    row_re = re.compile(r"^\s*(0x[0-9a-fA-F]+)\s+(\d+)\s+(\d+)\s+\d+\s+(.*)$")
+    for line in text.splitlines():
+        m = row_re.match(line)
+        if not m:
+            continue
+        rest = m.group(4)
+        if "end_sequence" in rest:
+            continue
+        rows.add((int(m.group(1), 16), int(m.group(2)), int(m.group(3))))
+    return rows
 
 
 def parse_dwarfdump(text):
@@ -77,14 +100,18 @@ def main():
     ap.add_argument("--r2sr-out")
     ap.add_argument("--source")
     ap.add_argument("--funcs", default="entry_func,helper_calc")
+    ap.add_argument("--check-lines", action="store_true")
     args = ap.parse_args()
 
     if args.r2sr_out:
         with open(args.r2sr_out) as f:
             r2sr_text = f.read()
     else:
-        _rc, r2sr_text = run([args.r2sr_bin, args.so])
-    summary_has, r2sr_funcs = parse_r2sr(r2sr_text)
+        cmd = [args.r2sr_bin, args.so]
+        if args.check_lines:
+            cmd.append("--rows")
+        _rc, r2sr_text = run(cmd)
+    summary_has, r2sr_funcs, r2sr_rows = parse_r2sr(r2sr_text)
 
     _rc, dump_text = run([args.dwarfdump, "--debug-info", args.so])
     oracle = parse_dwarfdump(dump_text)
@@ -113,7 +140,22 @@ def main():
             print("FAIL: r2sr is missing DWARF subprograms present in llvm-dwarfdump")
             failed = True
 
-    if args.source and oracle:
+    if args.check_lines:
+        _rc, line_text = run([args.dwarfdump, "--debug-line", args.so])
+        oracle_rows = parse_oracle_lines(line_text)
+        print(f"line rows: oracle={len(oracle_rows)} r2sr={len(r2sr_rows)}")
+        missing_rows = sorted(oracle_rows - r2sr_rows)
+        extra_rows = sorted(r2sr_rows - oracle_rows)
+        print(f"oracle rows subset of r2sr: missing={len(missing_rows)} extra_in_r2sr={len(extra_rows)}")
+        for va, ln, col in missing_rows[:10]:
+            print(f"  MISSING row {va:#x} line={ln} col={col}")
+        for va, ln, col in extra_rows[:10]:
+            print(f"  extra   row {va:#x} line={ln} col={col}")
+        if missing_rows:
+            print("FAIL: r2sr is missing line rows present in llvm-dwarfdump")
+            failed = True
+
+    if args.source and oracle and not args.check_lines:
         with open(args.source) as f:
             src_lines = f.read().splitlines()
         src_base = os.path.basename(args.source)

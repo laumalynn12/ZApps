@@ -153,7 +153,8 @@ jobs:
             [ -f "$so" ] || continue
             echo "=== DWARF fixture $so ==="
             "$r2sr_bin" "$so" 2>/dev/null | head -25 || true
-            python3 .github/scripts/dwarf_compare.py --so "$so" --source /tmp/dwarf_fixture/t.c --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin"
+            "$dwarfdump" --debug-line "$so" 2>/dev/null | head -40 || true
+            python3 .github/scripts/dwarf_compare.py --so "$so" --source /tmp/dwarf_fixture/t.c --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin" --check-lines
           done
 
           if [ -n "${BENCH_SO:-}" ] && [ -f "${BENCH_SO:-}" ]; then

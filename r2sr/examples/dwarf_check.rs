@@ -34,7 +34,12 @@ fn main() {
             f.va, f.end, f.name, f.file, f.line
         );
     }
-    for (addr, file, line, col, end_seq) in info.first_rows(20) {
+    let row_limit = if args.iter().any(|a| a == "--rows") {
+        usize::MAX
+    } else {
+        20
+    };
+    for (addr, file, line, col, end_seq) in info.first_rows(row_limit) {
         println!("ROW\t0x{addr:x}\t{file}:{line}:{col}\tend={}", end_seq as u8);
     }
     let mut lookup_args = args.iter().skip(2);
