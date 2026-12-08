@@ -113,6 +113,21 @@ class TerminalFragment : Fragment() {
             insets
         }
 
+        // Keep extra keys above the keyboard.
+        ViewCompat.setOnApplyWindowInsetsListener(b.root) { v, insets ->
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val bottom = maxOf(ime, nav)
+            if (v.paddingBottom != bottom) {
+                v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, bottom)
+                b.terminalView.post {
+                    b.terminalView.updateSize()
+                    b.terminalView.onScreenUpdated()
+                }
+            }
+            insets
+        }
+
         b.btnTerminalMenu.setOnClickListener {
             (activity as? MainActivity)?.openDrawer()
         }
