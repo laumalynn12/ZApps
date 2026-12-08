@@ -154,6 +154,10 @@ jobs:
             echo "=== DWARF fixture $so ==="
             "$r2sr_bin" "$so" 2>/dev/null | head -25 || true
             "$dwarfdump" --debug-line "$so" 2>/dev/null | head -40 || true
+            "$dwarfdump" --verbose --debug-line "$so" 2>/dev/null | head -80 || true
+            rf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            if [ ! -x "$rf" ]; then rf="$(command -v llvm-readelf || true)"; fi
+            if [ -n "$rf" ] && [ -x "$rf" ]; then "$rf" -x .debug_line "$so" 2>/dev/null | head -24 || true; fi
             python3 .github/scripts/dwarf_compare.py --so "$so" --source /tmp/dwarf_fixture/t.c --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin" --check-lines
           done
 
