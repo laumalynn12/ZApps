@@ -129,9 +129,10 @@ class SettingsFragment : Fragment() {
                     row.status != DistroStatus.ACTIVE
                 ) continue
                 val distro = row.distro
-                synchronized(sizingDistroIds) {
-                    if (!sizingDistroIds.add(distro.id)) continue
+                val sizing = synchronized(sizingDistroIds) {
+                    sizingDistroIds.add(distro.id)
                 }
+                if (!sizing) continue
                 try {
                     val sizeMb = installedSizeMb(ProotConfig.rootfsDir(ctx, distro))
                     DistroPrefs.setCachedSizeMb(ctx, distro.id, sizeMb)
