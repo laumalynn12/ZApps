@@ -34,6 +34,9 @@ fn main() {
             f.va, f.end, f.name, f.file, f.line
         );
     }
+    for (addr, file, line, col, end_seq) in info.first_rows(20) {
+        println!("ROW\t0x{addr:x}\t{file}:{line}:{col}\tend={}", end_seq as u8);
+    }
     let mut lookup_args = args.iter().skip(2);
     while let Some(arg) = lookup_args.next() {
         if arg == "--lookup" {

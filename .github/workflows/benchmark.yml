@@ -152,6 +152,7 @@ jobs:
           for so in /tmp/dwarf_fixture/*.so; do
             [ -f "$so" ] || continue
             echo "=== DWARF fixture $so ==="
+            "$r2sr_bin" "$so" 2>/dev/null | head -25 || true
             python3 .github/scripts/dwarf_compare.py --so "$so" --source /tmp/dwarf_fixture/t.c --dwarfdump "$dwarfdump" --r2sr-bin "$r2sr_bin"
           done
 

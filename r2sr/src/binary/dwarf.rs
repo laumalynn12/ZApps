@@ -58,6 +58,25 @@ impl DwarfInfo {
         self.rows.len()
     }
 
+    pub fn first_rows(&self, n: usize) -> Vec<(u64, String, u32, u32, bool)> {
+        self.rows
+            .iter()
+            .take(n)
+            .map(|r| {
+                (
+                    r.addr,
+                    self.files
+                        .get(r.file_idx as usize)
+                        .cloned()
+                        .unwrap_or_default(),
+                    r.line,
+                    r.col,
+                    r.end_seq,
+                )
+            })
+            .collect()
+    }
+
     pub fn line_for(&self, va: u64) -> Option<(&str, u32, u32)> {
         let idx = self.rows.partition_point(|r| r.addr <= va);
         if idx == 0 {
@@ -740,7 +759,8 @@ fn resolve_ranges(
 #[derive(Debug, Clone, Copy)]
 struct RawLineRow {
     addr: u64,
-    file: u32,
+    // 0-based index into the owning LineTable.files.
+    file_idx: u32,
     line: u32,
     col: u32,
     end_seq: bool,
@@ -822,7 +842,7 @@ fn parse_line_program(
             str_offsets_base: str_base,
         };
         let read_formats = |r: &mut Reader| -> Result<Vec<(u16, u16, Option<i64>)>, String> {
-            let count = r.u8()? as usize;
+            let count = r.uleb()? as usize;
             let mut fmts = Vec::with_capacity(count);
             for _ in 0..count {
                 let ct = r.uleb()? as u16;
@@ -904,7 +924,9 @@ fn parse_line_program(
         rows: Vec::new(),
     };
     let mut addr: u64 = 0;
-    let mut file: u32 = 1;
+    // DWARF5 file indexes are 0-based; earlier versions are 1-based.
+    let initial_file: u32 = if version >= 5 { 0 } else { 1 };
+    let mut file: u32 = initial_file;
     let mut line: i64 = 1;
     let mut col: u32 = 0;
     let mut is_stmt = default_is_stmt;
@@ -919,13 +941,13 @@ fn parse_line_program(
                 1 => {
                     table.rows.push(RawLineRow {
                         addr,
-                        file,
+                        file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
                         line: line.max(0) as u32,
                         col,
                         end_seq: true,
                     });
                     addr = 0;
-                    file = 1;
+                    file = initial_file;
                     line = 1;
                     col = 0;
                     is_stmt = default_is_stmt;
@@ -954,7 +976,7 @@ fn parse_line_program(
                 1 => {
                     table.rows.push(RawLineRow {
                         addr,
-                        file,
+                        file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
                         line: line.max(0) as u32,
                         col,
                         end_seq: false,
@@ -992,7 +1014,7 @@ fn parse_line_program(
             line = line.saturating_add(line_advance);
             table.rows.push(RawLineRow {
                 addr,
-                file,
+                file_idx: if version >= 5 { file } else { file.saturating_sub(1) },
                 line: line.max(0) as u32,
                 col,
                 end_seq: false,
@@ -1010,7 +1032,7 @@ fn parse_one_cu(
     le: bool,
     abbrev_cache: &mut AbbrevCache,
     cu_buf: &[u8],
-) -> Result<(CuInfo, Vec<PendingFunc>, Option<LineTable>), String> {
+) -> Result<(CuInfo, Vec<DwarfFunction>, Option<LineTable>), String> {
     let mut r = Reader::new(cu_buf, le);
     let first = r.u32()?;
     let dwarf64 = if first == 0xffff_ffff {
@@ -1149,7 +1171,34 @@ fn parse_one_cu(
     let line_table = stmt_list.and_then(|off| {
         parse_line_program(secs, off, le, &cu.comp_dir, addr_size).ok()
     });
-    Ok((cu, pending, line_table))
+    // DW_AT_decl_file is 0-based in DWARF5, 1-based before it.
+    let functions: Vec<DwarfFunction> = pending
+        .into_iter()
+        .filter_map(|p| {
+            let (va, end) = (p.va?, p.end?);
+            let file = match &line_table {
+                Some(lt) => {
+                    let idx = if version >= 5 {
+                        Some(p.decl_file as usize)
+                    } else if p.decl_file >= 1 {
+                        Some((p.decl_file - 1) as usize)
+                    } else {
+                        None
+                    };
+                    idx.and_then(|i| lt.files.get(i)).cloned().unwrap_or_default()
+                }
+                None => String::new(),
+            };
+            Some(DwarfFunction {
+                name: p.name,
+                va,
+                end,
+                file,
+                line: p.decl_line,
+            })
+        })
+        .collect();
+    Ok((cu, functions, line_table))
 }
 
 fn parse_inner(secs: &DwarfSections, le: bool) -> DwarfInfo {
@@ -1183,16 +1232,11 @@ fn parse_inner(secs: &DwarfSections, le: bool) -> DwarfInfo {
         let cu_total = header_size.saturating_add(unit_len as usize);
         let cu_end = pos.saturating_add(cu_total).min(secs.info.len());
         let cu_buf = &secs.info[pos..cu_end];
-        if let Ok((cu, pending, line_table)) = parse_one_cu(secs, le, &mut abbrev_cache, cu_buf)
+        if let Ok((cu, functions, line_table)) = parse_one_cu(secs, le, &mut abbrev_cache, cu_buf)
         {
-            let mut resolved_files: Vec<String> = Vec::new();
             if let Some(lt) = &line_table {
                 for row in &lt.rows {
-                    let local = row.file;
-                    if local == 0 {
-                        continue;
-                    }
-                    let Some(path) = lt.files.get((local - 1) as usize) else {
+                    let Some(path) = lt.files.get(row.file_idx as usize) else {
                         continue;
                     };
                     let gidx = *file_intern.entry(path.clone()).or_insert_with(|| {
@@ -1208,28 +1252,9 @@ fn parse_inner(secs: &DwarfSections, le: bool) -> DwarfInfo {
                         end_seq: row.end_seq,
                     });
                 }
-                resolved_files = lt.files.clone();
             }
             info.cus.push(cu);
-            for p in pending {
-                if let (Some(va), Some(end)) = (p.va, p.end) {
-                    let file = if p.decl_file >= 1 {
-                        resolved_files
-                            .get((p.decl_file - 1) as usize)
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    info.functions.push(DwarfFunction {
-                        name: p.name,
-                        va,
-                        end,
-                        file,
-                        line: p.decl_line,
-                    });
-                }
-            }
+            info.functions.extend(functions);
         }
         if cu_total == 0 {
             break;
