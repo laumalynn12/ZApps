@@ -5,6 +5,8 @@ import android.content.Context
 object DistroPrefs {
     private const val PREFS_NAME = "zapp_terminal_prefs"
     private const val KEY_ACTIVE_DISTRO_ID = "active_distro_id"
+    private const val KEY_FONT_SIZE = "terminal_font_size"
+    private const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
 
     fun activeDistroId(context: Context): String =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -19,5 +21,23 @@ object DistroPrefs {
             .edit()
             .putString(KEY_ACTIVE_DISTRO_ID, distroId)
             .apply()
+    }
+
+    fun fontSize(context: Context, defaultSize: Int): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_FONT_SIZE, defaultSize)
+
+    fun setFontSize(context: Context, size: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_FONT_SIZE, size).apply()
+    }
+
+    fun notificationAsked(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NOTIFICATION_ASKED, false)
+
+    fun markNotificationAsked(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_NOTIFICATION_ASKED, true).apply()
     }
 }

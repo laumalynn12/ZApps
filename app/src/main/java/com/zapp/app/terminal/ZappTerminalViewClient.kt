@@ -14,10 +14,32 @@ import com.termux.view.TerminalView
 class ZappTerminalViewClient(
     private val context: Context,
     private val terminalView: TerminalView,
+    initialFontSize: Int,
+    defaultFontSize: Int,
+    private val onFontSizeChanged: (Int) -> Unit,
     private val onToggleKeyboard: () -> Unit,
 ) : TermuxTerminalViewClientBase() {
 
     var extraKeysView: ExtraKeysView? = null
+    private var fontSize = initialFontSize
+    private val minFontSize = (defaultFontSize / 2).coerceAtLeast(12)
+    private val maxFontSize = (defaultFontSize * 5 / 2).coerceAtLeast(defaultFontSize + 2)
+
+    override fun onScale(scale: Float): Float {
+        val step = when {
+            scale < 0.9f -> -2
+            scale > 1.1f -> 2
+            else -> return scale
+        }
+        val next = (fontSize + step).coerceIn(minFontSize, maxFontSize)
+        if (next != fontSize) {
+            fontSize = next
+            terminalView.setTextSize(next)
+            terminalView.onScreenUpdated()
+            onFontSizeChanged(next)
+        }
+        return 1.0f
+    }
 
     override fun shouldBackButtonBeMappedToEscape(): Boolean = false
 

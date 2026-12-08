@@ -1,10 +1,13 @@
 package com.zapp.app.terminal
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import android.os.IBinder
 import android.view.LayoutInflater
 import android.view.View
@@ -12,6 +15,8 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
@@ -33,6 +38,9 @@ class TerminalFragment : Fragment() {
     private var extraKeysView: ExtraKeysView? = null
     private var viewClient: ZappTerminalViewClient? = null
     private var backCallback: OnBackPressedCallback? = null
+
+    private val notificationLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private val sessionListener = object : TerminalService.SessionEventListener {
         override fun onSessionFinished(info: TerminalSessionInfo, remainingCount: Int) {
@@ -139,8 +147,13 @@ class TerminalFragment : Fragment() {
         // TerminalView wiring: text size first, so the renderer exists
         // before any session can attach.
         val terminalView = b.terminalView
-        terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
-        val client = ZappTerminalViewClient(requireContext(), terminalView) { toggleSoftKeyboard() }
+        val defaultSize = TerminalView.getDefaultTextSize(requireContext())
+        val fontSize = DistroPrefs.fontSize(requireContext(), defaultSize)
+        terminalView.setTextSize(fontSize)
+        val client = ZappTerminalViewClient(
+            requireContext(), terminalView, fontSize, defaultSize,
+            onFontSizeChanged = { DistroPrefs.setFontSize(requireContext(), it) },
+        ) { toggleSoftKeyboard() }
         viewClient = client
         terminalView.setTerminalViewClient(client)
         terminalView.isFocusableInTouchMode = true
@@ -157,6 +170,7 @@ class TerminalFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        maybeRequestNotificationPermission()
         (activity as? MainActivity)?.setMenuButtonVisible(false)
         backCallback?.isEnabled = true
         bindTerminalService()
@@ -182,6 +196,7 @@ class TerminalFragment : Fragment() {
         if (hidden) {
             (activity as? MainActivity)?.setMenuButtonVisible(true)
         } else {
+            maybeRequestNotificationPermission()
             (activity as? MainActivity)?.setMenuButtonVisible(false)
             backCallback?.isEnabled = true
             binding?.terminalView?.let { view ->
@@ -204,6 +219,17 @@ class TerminalFragment : Fragment() {
         super.onDestroyView()
     }
 
+    private fun maybeRequestNotificationPermission() {
+        if (isHidden || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val ctx = context ?: return
+        if (DistroPrefs.notificationAsked(ctx)) return
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        DistroPrefs.markNotificationAsked(ctx)
+        notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     // --- sessions -------------------------------------------------------
 
     private fun bindTerminalService() {
@@ -219,7 +245,8 @@ class TerminalFragment : Fragment() {
         service?.setCurrentHandle(info.handle)
         val terminalView = binding?.terminalView ?: return
         if (terminalView.mRenderer == null) {
-            terminalView.setTextSize(TerminalView.getDefaultTextSize(requireContext()))
+            val defaultSize = TerminalView.getDefaultTextSize(requireContext())
+            terminalView.setTextSize(DistroPrefs.fontSize(requireContext(), defaultSize))
         }
         terminalView.attachSession(info.terminalSession)
         terminalView.post {
