@@ -246,8 +246,13 @@ def main():
             ext_gap += 1
             ext_insns += extra
         if len(ext_samples) < 8:
+            in_fn = sorted(v for v in r2sr_sampled if f["va"] <= v < f["end"])
+            last = ""
+            if in_fn:
+                lv = in_fn[-1]
+                last = f" last={r2sr_sampled[lv][1]} {r2sr_sampled[lv][2]}"
             ext_samples.append(
-                f"{f['va']:#x} r2sr_end={f['end']:#x} r2_end={r2_end:#x} next={nxt if nxt is None else hex(nxt)} extra_insns={extra}"
+                f"{f['va']:#x} r2sr_end={f['end']:#x} r2_end={r2_end:#x} next={nxt if nxt is None else hex(nxt)} extra_insns={extra}{last}"
             )
     lines.append(
         f"- extent: r2 extends beyond r2sr end in {ext_gap + ext_cross} functions "
@@ -287,6 +292,9 @@ def main():
         if (mn in ("b", "bl", "blr", "br", "call", "jmp", "cbz", "cbnz") or mn.startswith("b.")) and re.fullmatch(
             r"[a-z_][a-z0-9_.]*", r2_ops.strip()
         ):
+            return True
+        # adrp/adr with a bare symbol name instead of a numeric target.
+        if mn in ("adr", "adrp") and re.fullmatch(r"[wx]\d+,\s*[a-z_][a-z0-9_.$]*", r2_ops.strip()):
             return True
         return False
 
@@ -329,6 +337,9 @@ def main():
     if asm_mn:
         top = sorted(asm_mn.items(), key=lambda kv: -kv[1])[:12]
         lines.append(f"- r2sr asm fallback by mnemonic: {dict(top)}")
+        texts = sorted({m.group(0) for f in sampled for m in re.finditer(r'asm\("[^"]*"\)', f["text"])})
+        for t in texts[:8]:
+            lines.append(f"- asm sample: {t}")
     lines.append(f"- radare2 pdc output: {r2_nonempty}/{len(sampled)} functions")
     for f in sampled[:2]:
         lines.append(f"#### {f['name']} @ {f['va']:#x} — r2sr")
