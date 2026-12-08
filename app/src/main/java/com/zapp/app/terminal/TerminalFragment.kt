@@ -8,19 +8,24 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.Gravity
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -32,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.termux.shared.termux.extrakeys.ExtraKeyButton
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo
@@ -77,6 +83,7 @@ class TerminalFragment : Fragment() {
             }
             refreshSessionList()
             refreshAiTools()
+            refreshTema()
         }
 
         override fun onSessionListChanged(sessions: List<TerminalSessionInfo>) {
@@ -159,7 +166,7 @@ class TerminalFragment : Fragment() {
         }
         b.btnNewSession.setOnClickListener { newSession() }
         b.btnKeyboard.setOnClickListener { toggleSoftKeyboard() }
-        b.sessionTitle.setOnClickListener { openRightDrawer(tools = false) }
+        b.sessionTitle.setOnClickListener { openRightDrawer(TAB_SESSIONS) }
         setupRightDrawer(b)
 
         // TerminalView wiring: text size first, so the renderer exists
@@ -168,6 +175,9 @@ class TerminalFragment : Fragment() {
         val defaultSize = TerminalView.getDefaultTextSize(requireContext())
         val fontSize = DistroPrefs.fontSize(requireContext(), defaultSize)
         terminalView.setTextSize(fontSize)
+        ResourcesCompat.getFont(requireContext(), R.font.jetbrains_mono_nerd_font_mono)
+            ?.let { terminalView.setTypeface(it) }
+        applySavedPalette()
         val client = ZappTerminalViewClient(
             requireContext(), terminalView, fontSize, defaultSize,
             onFontSizeChanged = { DistroPrefs.setFontSize(requireContext(), it) },
@@ -315,6 +325,7 @@ class TerminalFragment : Fragment() {
             val defaultSize = TerminalView.getDefaultTextSize(requireContext())
             terminalView.setTextSize(DistroPrefs.fontSize(requireContext(), defaultSize))
         }
+        applySavedPalette(listOf(info))
         terminalView.attachSession(info.terminalSession)
         terminalView.post {
             terminalView.updateSize()
@@ -388,7 +399,7 @@ class TerminalFragment : Fragment() {
                 view: View, buttonInfo: ExtraKeyButton, button: MaterialButton,
             ) {
                 if (buttonInfo.key == DRAWER_KEY) {
-                    openRightDrawer(tools = false)
+                    openRightDrawer(TAB_SESSIONS)
                 } else {
                     delegate.onExtraKeyButtonClick(view, buttonInfo, button)
                 }
@@ -429,8 +440,9 @@ class TerminalFragment : Fragment() {
         b.drawerSessionList.layoutManager = LinearLayoutManager(requireContext())
         b.drawerSessionList.itemAnimator = null
         b.drawerSessionList.adapter = adapter
-        b.tabSessions.setOnClickListener { selectDrawerTab(tools = false) }
-        b.tabTools.setOnClickListener { selectDrawerTab(tools = true) }
+        b.tabSessions.setOnClickListener { selectDrawerTab(TAB_SESSIONS) }
+        b.tabTools.setOnClickListener { selectDrawerTab(TAB_TOOLS) }
+        b.tabTema.setOnClickListener { selectDrawerTab(TAB_TEMA) }
         b.btnDrawerNewSession.setOnClickListener {
             closeRightDrawer()
             newSession()
@@ -440,38 +452,38 @@ class TerminalFragment : Fragment() {
         b.panelTools.layoutManager = LinearLayoutManager(requireContext())
         b.panelTools.itemAnimator = null
         b.panelTools.adapter = toolsAdapter
-        selectDrawerTab(tools = false)
+        selectDrawerTab(TAB_SESSIONS)
         refreshSessionList()
     }
 
-    private fun selectDrawerTab(tools: Boolean) {
+    private fun selectDrawerTab(tab: Int) {
         val b = binding ?: return
-        b.panelSessions.visibility = if (tools) View.GONE else View.VISIBLE
-        b.panelTools.visibility = if (tools) View.VISIBLE else View.GONE
-        b.tabSessions.setBackgroundResource(
-            if (tools) R.drawable.bg_re_tab_inactive else R.drawable.bg_re_tab_active
-        )
-        b.tabTools.setBackgroundResource(
-            if (tools) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
-        )
-        b.tabSessions.setTextColor(
-            ContextCompat.getColor(
-                requireContext(),
-                if (tools) R.color.text_secondary else R.color.text_primary,
+        b.panelSessions.visibility = if (tab == TAB_SESSIONS) View.VISIBLE else View.GONE
+        b.panelTools.visibility = if (tab == TAB_TOOLS) View.VISIBLE else View.GONE
+        b.panelTema.visibility = if (tab == TAB_TEMA) View.VISIBLE else View.GONE
+        val tabs = listOf(b.tabSessions, b.tabTools, b.tabTema)
+        tabs.forEachIndexed { index, view ->
+            val active = index == tab
+            view.setBackgroundResource(
+                if (active) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
             )
-        )
-        b.tabTools.setTextColor(
-            ContextCompat.getColor(
-                requireContext(),
-                if (tools) R.color.text_primary else R.color.text_secondary,
+            view.setTextColor(
+                ContextCompat.getColor(
+                    requireContext(),
+                    if (active) R.color.text_primary else R.color.text_secondary,
+                )
             )
-        )
-        if (tools) refreshAiTools() else refreshSessionList()
+        }
+        when (tab) {
+            TAB_TOOLS -> refreshAiTools()
+            TAB_TEMA -> refreshTema()
+            else -> refreshSessionList()
+        }
     }
 
-    private fun openRightDrawer(tools: Boolean) {
+    private fun openRightDrawer(tab: Int) {
         val b = binding ?: return
-        selectDrawerTab(tools)
+        selectDrawerTab(tab)
         b.terminalDrawerLayout.openDrawer(GravityCompat.END)
     }
 
@@ -561,6 +573,259 @@ class TerminalFragment : Fragment() {
         }
     }
 
+    // --- tema -----------------------------------------------------------
+
+    private fun applySavedPalette(sessions: List<TerminalSessionInfo>? = null) {
+        val ctx = context ?: return
+        val palette = TerminalCustomize.paletteById(DistroPrefs.paletteId(ctx))
+        TerminalCustomize.applyPalette(palette, sessions ?: service?.getSessions().orEmpty())
+        binding?.terminalView?.setBackgroundColor(palette.background)
+        binding?.terminalView?.invalidate()
+    }
+
+    private fun refreshTema() {
+        val ctx = context ?: return
+        if (binding == null) return
+        val current = currentSession()
+        lifecycleScope.launch {
+            val state = withContext(Dispatchers.IO) {
+                val distro = if (current != null && current.distroId == null) {
+                    null
+                } else {
+                    ZappDistroSessions.resolveDistro(ctx, current?.distroId)
+                }
+                TerminalCustomize.state(ctx, distro)
+            }
+            if (isAdded) buildTemaPanel(state)
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    private fun temaText(text: String, size: Float, colorRes: Int, bold: Boolean = false) =
+        TextView(requireContext()).apply {
+            this.text = text
+            textSize = size
+            setTextColor(ContextCompat.getColor(requireContext(), colorRes))
+            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+
+    private fun temaRow(selected: Boolean): LinearLayout =
+        LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(
+                if (selected) R.drawable.bg_re_tab_active else R.drawable.bg_session_row
+            )
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+
+    private fun temaBadge(): TextView =
+        temaText(getString(R.string.terminal_tema_selected), 12f, R.color.teal, bold = true)
+
+    private fun buildTemaPanel(state: TerminalCustomize.State) {
+        val b = binding ?: return
+        val content = b.temaContent
+        content.removeAllViews()
+        val selectedPalette = DistroPrefs.paletteId(requireContext())
+
+        content.addView(
+            temaText(getString(R.string.terminal_tema_warna), 16f, R.color.text_primary, true)
+                .apply { setPadding(0, 0, 0, dp(10)) }
+        )
+        for (palette in TerminalCustomize.palettes) {
+            val row = temaRow(palette.id == selectedPalette)
+            row.addView(
+                temaText(palette.name, 15f, R.color.text_primary).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            val dots = LinearLayout(requireContext()).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (color in palette.ansi.slice(1..6) + palette.cursor) {
+                dots.addView(View(requireContext()).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(color)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(13), dp(13)).apply {
+                        marginStart = dp(4)
+                    }
+                })
+            }
+            row.addView(dots)
+            if (palette.id == selectedPalette) {
+                row.addView(temaBadge().apply { setPadding(dp(10), 0, 0, 0) })
+            }
+            row.setOnClickListener {
+                DistroPrefs.setPaletteId(requireContext(), palette.id)
+                applySavedPalette()
+                buildTemaPanel(state)
+            }
+            content.addView(row)
+        }
+
+        content.addView(
+            temaText(getString(R.string.terminal_tema_prompt), 16f, R.color.text_primary, true)
+                .apply { setPadding(0, dp(14), 0, dp(6)) }
+        )
+        content.addView(
+            temaText(
+                getString(
+                    if (state.distro == null) R.string.terminal_tema_no_distro
+                    else R.string.terminal_tema_prompt_note
+                ),
+                13f, R.color.text_secondary,
+            ).apply { setPadding(0, 0, 0, dp(10)) }
+        )
+        for (preset in TerminalCustomize.presets) {
+            val selected = state.distro != null && preset == state.presetId
+            val row = temaRow(selected)
+            row.alpha = if (state.distro == null) 0.45f else 1f
+            row.addView(
+                temaText(TerminalCustomize.presetName(preset), 15f, R.color.text_primary).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            if (selected) row.addView(temaBadge())
+            row.setOnClickListener { onPresetTap(preset) }
+            content.addView(row)
+        }
+
+        content.addView(
+            temaText(getString(R.string.terminal_tema_lainnya), 16f, R.color.text_primary, true)
+                .apply { setPadding(0, dp(14), 0, dp(10)) }
+        )
+        content.addView(
+            temaToggleRow(
+                state, "blesh",
+                getString(R.string.terminal_tema_blesh),
+                getString(R.string.terminal_tema_blesh_desc),
+                state.bleEnabled,
+            )
+        )
+        content.addView(
+            temaToggleRow(
+                state, "fastfetch",
+                getString(R.string.terminal_tema_fastfetch),
+                getString(R.string.terminal_tema_fastfetch_desc),
+                state.fastfetchEnabled,
+            )
+        )
+    }
+
+    private fun temaToggleRow(
+        state: TerminalCustomize.State,
+        id: String,
+        name: String,
+        desc: String,
+        enabled: Boolean,
+    ): LinearLayout {
+        val row = temaRow(false)
+        row.alpha = if (state.distro == null) 0.45f else 1f
+        val texts = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(temaText(name, 15f, R.color.text_primary))
+        texts.addView(temaText(desc, 12f, R.color.text_secondary))
+        row.addView(texts)
+        val toggle = MaterialSwitch(requireContext()).apply {
+            isChecked = enabled
+            isEnabled = state.distro != null
+            setOnCheckedChangeListener { _, checked -> onTemaToggle(id, name, checked) }
+        }
+        row.addView(toggle)
+        return row
+    }
+
+    private fun runInCurrentSession(command: String): Boolean {
+        val current = currentSession() ?: return false
+        val target = service?.getSession(current.handle) ?: return false
+        if (target.finished) return false
+        closeRightDrawer()
+        target.terminalSession.write(command + "\n")
+        binding?.terminalView?.requestFocus()
+        return true
+    }
+
+    private fun onPresetTap(preset: String) {
+        val ctx = context ?: return
+        val current = currentSession()
+        if (current == null || current.distroId == null) {
+            Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val command = withContext(Dispatchers.IO) {
+                val distro = ZappDistroSessions.resolveDistro(ctx, current.distroId)
+                    ?: return@withContext null to false
+                TerminalCustomize.applyPreset(ctx, distro, preset) to true
+            }
+            if (!isAdded) return@launch
+            val (typed, ok) = command
+            if (!ok) {
+                Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+            } else if (typed != null) {
+                if (!runInCurrentSession(typed)) {
+                    Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Toast.makeText(
+                    ctx,
+                    getString(
+                        R.string.terminal_tema_preset_applied,
+                        TerminalCustomize.presetName(preset),
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshTema()
+            }
+        }
+    }
+
+    private fun onTemaToggle(id: String, name: String, on: Boolean) {
+        val ctx = context ?: return
+        val current = currentSession()
+        if (current == null || current.distroId == null) {
+            Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+            refreshTema()
+            return
+        }
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val distro = ZappDistroSessions.resolveDistro(ctx, current.distroId)
+                    ?: return@withContext null to false
+                TerminalCustomize.setToggle(ctx, distro, id, on) to true
+            }
+            if (!isAdded) return@launch
+            val (typed, ok) = result
+            if (!ok) {
+                Toast.makeText(ctx, R.string.terminal_tool_no_distro, Toast.LENGTH_LONG).show()
+                refreshTema()
+            } else if (typed != null) {
+                if (!runInCurrentSession(typed)) refreshTema()
+            } else {
+                Toast.makeText(
+                    ctx,
+                    getString(
+                        if (on) R.string.terminal_tema_toggle_on
+                        else R.string.terminal_tema_toggle_off,
+                        name,
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshTema()
+            }
+        }
+    }
+
     private fun showRenameDialog(handle: String, currentName: String) {
         val dialogBinding = DialogRenameSessionBinding.inflate(layoutInflater)
         val input = dialogBinding.renameInput
@@ -631,6 +896,9 @@ class TerminalFragment : Fragment() {
 
     companion object {
         private const val DRAWER_KEY = "DRAWER"
+        private const val TAB_SESSIONS = 0
+        private const val TAB_TOOLS = 1
+        private const val TAB_TEMA = 2
 
         // Default extra-keys layout, two rows.
         const val DEFAULT_EXTRA_KEYS =

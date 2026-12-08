@@ -224,12 +224,23 @@ object ProotConfig {
             "PATH=$GuestPath",
             "TERM=xterm-256color",
             "TMPDIR=/tmp",
-            *bootShell(distro, bootCommand),
+            *bootShell(context, distro, bootCommand),
         )
     }
 
-    private fun bootShell(distro: Distro, bootCommand: String?): Array<String> {
-        val shell = distro.shellPath
+    fun shellPath(context: Context, distro: Distro): String {
+        val rootfs = rootfsDir(context, distro)
+        return when {
+            guestPathExists(rootfs, "/usr/bin/bash") -> "/usr/bin/bash"
+            guestPathExists(rootfs, "/bin/bash") -> "/bin/bash"
+            else -> distro.shellPath
+        }
+    }
+
+    private fun bootShell(
+        context: Context, distro: Distro, bootCommand: String?,
+    ): Array<String> {
+        val shell = shellPath(context, distro)
         return if (bootCommand == null) {
             arrayOf(shell, "-l")
         } else {
@@ -364,7 +375,7 @@ object ProotConfig {
     fun writeShellProfile(context: Context, distro: Distro) {
         val rootfs = rootfsDir(context, distro)
         if (!File(rootfs, "etc").isDirectory) return
-        val isBash = distro.shellPath.endsWith("bash")
+        val isBash = shellPath(context, distro).endsWith("bash")
         runCatching {
             File(rootfs, "etc/profile.d").mkdirs()
             val profileScript = buildString {

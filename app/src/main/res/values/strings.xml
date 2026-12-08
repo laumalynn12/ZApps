@@ -30,6 +30,20 @@
     <string name="terminal_rename_cancel">Batal</string>
     <string name="terminal_rename_empty">Nama tidak boleh kosong.</string>
     <string name="terminal_show_keyboard">Show keyboard</string>
+    <string name="terminal_tab_tema">Tema</string>
+    <string name="terminal_tema_warna">Warna Terminal</string>
+    <string name="terminal_tema_prompt">Prompt (Starship)</string>
+    <string name="terminal_tema_prompt_note">Tap preset buat pasang Starship di sesi ini. Setelah terpasang, ganti preset langsung kepakai di prompt berikutnya.</string>
+    <string name="terminal_tema_lainnya">Lainnya</string>
+    <string name="terminal_tema_blesh">ble.sh</string>
+    <string name="terminal_tema_blesh_desc">Syntax highlighting + autosuggestion di bash. Kepakai di sesi baru / setelah reload.</string>
+    <string name="terminal_tema_fastfetch">Fastfetch</string>
+    <string name="terminal_tema_fastfetch_desc">Banner info sistem saat sesi baru dibuka.</string>
+    <string name="terminal_tema_no_distro">Prompt dan toggle butuh distro. Install distro dulu di Settings.</string>
+    <string name="terminal_tema_preset_applied">Preset %1$s diterapkan.</string>
+    <string name="terminal_tema_toggle_on">%1$s aktif di sesi baru.</string>
+    <string name="terminal_tema_toggle_off">%1$s dimatikan di sesi baru.</string>
+    <string name="terminal_tema_selected">Aktif</string>
     <string name="terminal_starting">Starting terminal…</string>
     <string name="terminal_create_failed">Could not start a terminal session.</string>
 </resources>

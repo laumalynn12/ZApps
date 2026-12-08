@@ -119,10 +119,23 @@
                 android:id="@+id/tab_tools"
                 android:layout_width="0dp"
                 android:layout_height="44dp"
+                android:layout_marginEnd="8dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_re_tab_inactive"
                 android:gravity="center"
                 android:text="@string/terminal_tab_tools"
+                android:textColor="@color/text_secondary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tab_tema"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_re_tab_inactive"
+                android:gravity="center"
+                android:text="@string/terminal_tab_tema"
                 android:textColor="@color/text_secondary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -191,6 +204,21 @@
             android:layout_marginTop="16dp"
             android:layout_weight="1"
             android:visibility="gone" />
+
+        <ScrollView
+            android:id="@+id/panel_tema"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="16dp"
+            android:layout_weight="1"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/tema_content"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
 
     </LinearLayout>
 </androidx.drawerlayout.widget.DrawerLayout>

@@ -42,6 +42,24 @@ object DistroPrefs {
             .edit().putBoolean(KEY_NOTIFICATION_ASKED, true).apply()
     }
 
+    fun paletteId(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("terminal_palette_id", "default") ?: "default"
+
+    fun setPaletteId(context: Context, paletteId: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString("terminal_palette_id", paletteId).apply()
+    }
+
+    fun starshipPreset(context: Context, distroId: String): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("starship_preset_$distroId", "default") ?: "default"
+
+    fun setStarshipPreset(context: Context, distroId: String, presetId: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString("starship_preset_$distroId", presetId).apply()
+    }
+
     fun cachedInstalledIds(context: Context): Set<String> =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getStringSet(KEY_INSTALLED_IDS, emptySet()) ?: emptySet()
