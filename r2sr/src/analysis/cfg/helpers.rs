@@ -10,10 +10,10 @@ pub(super) fn norm_target(elf: &ElfBinary, va: u64) -> u64 {
 }
 
 pub(super) fn is_call_noreturn(
-    pub(super) data: &[u8],
-    pub(super) elf: &ElfBinary,
-    pub(super) funcs: &[FunctionEntry],
-    pub(super) dec: &DecodedInsn,
+    data: &[u8],
+    elf: &ElfBinary,
+    funcs: &[FunctionEntry],
+    dec: &DecodedInsn,
 ) -> bool {
     let mut candidate_name: Option<String> = None;
     if let Some(bt) = dec.branch_target {
@@ -75,10 +75,10 @@ pub(super) fn is_call_noreturn(
 /// (`konst`). Any other write clears both slots for that register, so a
 /// value only survives while the register is provably untouched.
 pub(super) fn track_a64_reg(
-    pub(super) addr: &mut [Option<u64>; 32],
-    pub(super) konst: &mut [Option<u64>; 32],
-    pub(super) insn: &DecodedInsn,
-    pub(super) elf: &ElfBinary,
+    addr: &mut [Option<u64>; 32],
+    konst: &mut [Option<u64>; 32],
+    insn: &DecodedInsn,
+    elf: &ElfBinary,
 ) {
     let mut written = insn.a64_regs_written;
     if let Some((rd, page)) = insn.adrp_reg {
