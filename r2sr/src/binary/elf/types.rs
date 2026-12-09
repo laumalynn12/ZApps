@@ -424,17 +424,17 @@ pub struct DynamicInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct ElfLazyExtras {
-    dynsym_vals: Vec<u64>,
-    dynsym_name_offs: Vec<u32>,
-    dynsym_str_off: usize,
-    dynsym_str_len: usize,
-    dyn_info: OnceLock<Option<DynamicInfo>>,
-    relocs: OnceLock<RelocTable>,
-    unwinds: OnceLock<Vec<UnwindFunc>>,
-    init_funcs: OnceLock<Vec<u64>>,
+    pub(super) dynsym_vals: Vec<u64>,
+    pub(super) dynsym_name_offs: Vec<u32>,
+    pub(super) dynsym_str_off: usize,
+    pub(super) dynsym_str_len: usize,
+    pub(super) dyn_info: OnceLock<Option<DynamicInfo>>,
+    pub(super) relocs: OnceLock<RelocTable>,
+    pub(super) unwinds: OnceLock<Vec<UnwindFunc>>,
+    pub(super) init_funcs: OnceLock<Vec<u64>>,
     /// Demangled class name -> vtable VA (`AMan` -> `_ZTV4AMan`), built
     /// once from the `_ZTV*` symbols.
-    vtable_by_class: OnceLock<HashMap<String, u64>>,
+    pub(super) vtable_by_class: OnceLock<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Clone)]
