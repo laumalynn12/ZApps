@@ -410,7 +410,16 @@ def main():
     goto_star = sum(f["text"].count("goto *(") for f in sampled)
     vcall_unres = sum(f["text"].count("vcall(") for f in sampled)
     fp_raw = sum(len(re.findall(r"[,(]\s*[qsd]\d{1,2}\s*[,)]", f["text"])) for f in sampled)
-    junk_ret = sum(len(re.findall(r"return v\d+;", f["text"])) for f in sampled)
+    def _is_void_header(text):
+        for line in text.splitlines():
+            if "{" in line and "(" in line:
+                return line.strip().startswith("void ")
+        return False
+
+    junk_ret = sum(
+        len(re.findall(r"return v\d+;", f["text"])) if _is_void_header(f["text"]) else 0
+        for f in sampled
+    )
     param_mm = 0
     param_checked = 0
     for f in sampled:

@@ -35,7 +35,7 @@ pub struct PropResult {
 // With no parameter set at all (a pure forwarder), the arguments
 // are left alone. Tail calls are never trimmed: forwarding all
 // arguments is what a wrapper does.
-fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
+fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: Arch) {
     let n = blocks.len();
     if n == 0 {
         return;
@@ -155,8 +155,11 @@ fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
                             // A bare register placeholder stands for
                             // whatever the register holds: a value
                             // defined here, or a parameter.
-                            Expr::Reg { reg, .. } if (*reg as usize) < 8 => {
-                                ((defined >> *reg) & 1) == 1 || param_set[*reg as usize]
+                            Expr::Reg { reg, .. } => {
+                                ((defined >> *reg) & 1) == 1
+                                    || arg_slot_of(arch, *reg)
+                                        .map(|s| param_set[s as usize])
+                                        .unwrap_or(false)
                             }
                             _ => true,
                         };
@@ -231,7 +234,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: A
     // defined here and outside this function's parameter set) would
     // otherwise be counted as parameters by the liveness fallback
     // below, so they are trimmed before liveness is computed.
-    trim_call_args(cfg, blocks);
+    trim_call_args(cfg, blocks, arch);
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for e in &cfg.edges {
         if let Some(tb) = e.to_block {
