@@ -437,6 +437,8 @@ class ReStudioFragment : Fragment() {
             showMcpDialog = { mcpController.showMcpServerDialog() },
             toggleMcpQuick = { mcpController.toggleMcpQuick() },
             getUpdatingSearchText = { isUpdatingSearchText },
+            refreshTabCb = { refreshActiveTab() },
+            updateFilterCb = { updateFilterButtons() },
         )
     }
 

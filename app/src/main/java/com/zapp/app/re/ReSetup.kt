@@ -41,6 +41,8 @@ class SetupController(
     private val showMcpDialog: () -> Unit,
     private val toggleMcpQuick: () -> Unit,
     private val getUpdatingSearchText: () -> Boolean,
+    private val refreshTabCb: () -> Unit,
+    private val updateFilterCb: () -> Unit,
 ) {
     fun setupInfiniteScroll(lm: LinearLayoutManager) {
         val b = getBinding() ?: return
@@ -118,7 +120,7 @@ class SetupController(
                     if (needsRefresh) {
                         ReStudioStore.tabQueries[ReStudioStore.currentTab] = q
                         invalidateCacheCb(ReStudioStore.currentTab)
-                        refreshActiveTab()
+                        refreshTabCb()
                     }
                     hideKeyboard()
                 }
@@ -141,14 +143,14 @@ class SetupController(
 
         val selectFilter = { idx: Int ->
             val changed = when (ReStudioStore.currentTab) {
-                Tab.FUNCTIONS -> (functionFilter != idx).also { functionFilter = idx }
-                Tab.SYMBOLS -> (symbolFilter != idx).also { symbolFilter = idx }
+                Tab.FUNCTIONS -> (ReStudioStore.functionFilter != idx).also { ReStudioStore.functionFilter = idx }
+                Tab.SYMBOLS -> (ReStudioStore.symbolFilter != idx).also { ReStudioStore.symbolFilter = idx }
                 else -> false
             }
             if (changed) {
-                updateFilterButtons()
+                updateFilterCb()
                 invalidateCacheCb(ReStudioStore.currentTab)
-                refreshActiveTab()
+                refreshTabCb()
             }
         }
         b.btnFilter0.setOnClickListener { selectFilter(0) }
@@ -164,16 +166,16 @@ class SetupController(
             }
         }
         b.btnNavBack.setOnClickListener {
-            if (navIndex > 0) {
-                navIndex--
-                val spot = navHistory[navIndex]
+            if (ReStudioStore.navIndex > 0) {
+                ReStudioStore.navIndex--
+                val spot = ReStudioStore.navHistory[ReStudioStore.navIndex]
                 navigateCb(spot.va, spot.highlightVa, spot.label, false)
             }
         }
         b.btnNavForward.setOnClickListener {
-            if (navIndex + 1 < navHistory.size) {
-                navIndex++
-                val spot = navHistory[navIndex]
+            if (ReStudioStore.navIndex + 1 < ReStudioStore.navHistory.size) {
+                ReStudioStore.navIndex++
+                val spot = ReStudioStore.navHistory[ReStudioStore.navIndex]
                 navigateCb(spot.va, spot.highlightVa, spot.label, false)
             }
         }
