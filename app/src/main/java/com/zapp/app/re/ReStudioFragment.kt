@@ -257,6 +257,8 @@ class ReStudioFragment : Fragment() {
 
     private fun toggleFlowDrawer(kind: FlowKind) = flowDrawerController.toggle(kind)
 
+    private fun populateFlowDrawer(kind: FlowKind) = flowDrawerController.populateFlowDrawer(kind)
+
     private fun showGotoDialog() = gotoController.show()
 
     private fun showRowContextActions(row: ReRowUi) = contextActionsController.showRow(row)
