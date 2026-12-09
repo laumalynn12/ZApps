@@ -423,4 +423,3 @@ impl<'a, 'b> Parser<'a, 'b> {
         Some(out)
     }
 }
-}
