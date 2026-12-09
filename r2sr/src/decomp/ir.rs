@@ -85,6 +85,8 @@ pub enum BinOp {
     Mul,
     MulWideS,
     MulWideU,
+    MulHiU,
+    MulHiS,
     SDiv,
     UDiv,
     SMod,
@@ -114,7 +116,9 @@ impl BinOp {
         match self {
             BinOp::Add => "+",
             BinOp::Sub => "-",
-            BinOp::Mul | BinOp::MulWideS | BinOp::MulWideU => "*",
+            BinOp::Mul | BinOp::MulWideS | BinOp::MulWideU | BinOp::MulHiU | BinOp::MulHiS => {
+                "*"
+            }
             BinOp::SDiv | BinOp::UDiv => "/",
             BinOp::SMod | BinOp::UMod => "%",
             BinOp::And => "&",

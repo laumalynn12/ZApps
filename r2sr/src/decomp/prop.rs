@@ -1478,6 +1478,10 @@ fn fold_constants(expr: Expr) -> Expr {
                     BinOp::Add => Some(lc.wrapping_add(rc)),
                     BinOp::Sub => Some(lc.wrapping_sub(rc)),
                     BinOp::Mul => Some(lc.wrapping_mul(rc)),
+                    BinOp::MulHiU => Some((((lc as u128) * (rc as u128)) >> 64) as u64),
+                    BinOp::MulHiS => {
+                        Some((((lc as i64 as i128) * (rc as i64 as i128)) >> 64) as u64)
+                    }
                     BinOp::And => Some(lc & rc),
                     BinOp::Or => Some(lc | rc),
                     BinOp::Xor => Some(lc ^ rc),
@@ -1645,6 +1649,8 @@ fn eval_const_expr(
                 BinOp::Add => Some(l.wrapping_add(r)),
                 BinOp::Sub => Some(l.wrapping_sub(r)),
                 BinOp::Mul => Some(l.wrapping_mul(r)),
+                BinOp::MulHiU => Some((((l as u128) * (r as u128)) >> 64) as u64),
+                BinOp::MulHiS => Some((((l as i64 as i128) * (r as i64 as i128)) >> 64) as u64),
                 BinOp::And => Some(l & r),
                 BinOp::Or => Some(l | r),
                 BinOp::Xor => Some(l ^ r),

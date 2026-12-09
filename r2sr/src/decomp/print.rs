@@ -601,6 +601,17 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
                 out.push(')');
             }
         }
+        Expr::Binary(op, a, b) if matches!(op, BinOp::MulHiU | BinOp::MulHiS) => {
+            out.push_str(if *op == BinOp::MulHiU {
+                "umulh("
+            } else {
+                "smulh("
+            });
+            write_expr(out, a, depth + 1, NumStyle::Auto, false);
+            out.push_str(", ");
+            write_expr(out, b, depth + 1, NumStyle::Auto, false);
+            out.push(')');
+        }
         Expr::Binary(op, a, b) => {
             let child_style_rhs = match op {
                 BinOp::Shl

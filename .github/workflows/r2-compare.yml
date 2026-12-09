@@ -164,7 +164,7 @@ jobs:
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
             if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x0 0x8 0x10 0x18 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
-            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex"; do
+            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex" "0x48E81E0 resizegrow"; do
               set -- $spec
               "$PSEUDO_BIN" "$BENCH_SO" --va "$1" > "chk_$2.txt" 2>/dev/null || true
               echo "--- pseudo $2 $1 ---" >> report.md
@@ -180,6 +180,7 @@ jobs:
             grep -q "goto \*(" chk_killzvolume.txt && echo "CHECK: FAIL killz goto star" >> report.md || echo "CHECK: killz goto star absent" >> report.md
             grep -qF 'asm("fmov' chk_streamingtex.txt && echo "CHECK: FAIL streamingtex fmov asm" >> report.md || echo "CHECK: streamingtex fmov lifted" >> report.md
             grep -qE "Fmod\([^)]*360" fire_pseudo.txt && echo "CHECK: fire fmod const arg present" >> report.md || echo "CHECK: FAIL fire fmod const arg missing" >> report.md
+            grep -qF 'asm("umulh' chk_resizegrow.txt && echo "CHECK: FAIL resizegrow umulh asm" >> report.md || echo "CHECK: resizegrow umulh lifted" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 

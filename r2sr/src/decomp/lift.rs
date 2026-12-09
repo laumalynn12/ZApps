@@ -1815,6 +1815,7 @@ where
             }
             "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr" | "eor" | "lsl" | "lsr"
             | "asr" | "mul" | "sdiv" | "udiv" | "smull" | "umull" | "smnegl" | "bic" | "bics"
+            | "umulh" | "smulh"
             | "orn" | "eon"
                 if ops.len() >= 3 =>
             {
@@ -1851,6 +1852,8 @@ where
                         "smull" | "smnegl" => (BinOp::MulWideS, true, 64),
                         "umull" => (BinOp::MulWideU, false, 64),
                         "mul" => (BinOp::Mul, true, rd_bits),
+                        "umulh" => (BinOp::MulHiU, false, rd_bits),
+                        "smulh" => (BinOp::MulHiS, true, rd_bits),
                         "sdiv" => (BinOp::SDiv, true, rd_bits),
                         _ => (BinOp::UDiv, false, rd_bits),
                     };
