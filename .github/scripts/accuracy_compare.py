@@ -62,14 +62,34 @@ def norm_ops(s):
     """Presentational operand normalization only: annotation comments,
     <symbol> targets, whitespace, '#'/'$' immediate markers, AT&T '%'
     register prefixes, and numeral radix (0x4 vs 4 vs #4)."""
+    s = s.lower()
     s = re.sub(r"<[^>]*>", "", s)
-    s = s.split(";")[0].split(" @ ")[0]
+    s = s.split(";")[0].split(" @ ")[0].split(" //")[0]
+    s = re.sub(r"\s+#\s+-?\d+\s*$", "", s)  # rip-relative target annotation
+    s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)  # segment overrides
     s = s.replace("%", "")
     s = re.sub(r"[#$](-?0x[0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
     s = re.sub(r"[#$](-?\d+)", r"\1", s)
     s = re.sub(r"\b0x([0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
     s = re.sub(r"\s*,\s*", ", ", s)
-    return re.sub(r"\s+", " ", s).strip().lower()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def norm_dem(s):
+    # llvm-cxxfilt prints `>>`; libiberty style prints `> >`. Spacing only.
+    s = s.strip()
+    while "> >" in s:
+        s = s.replace("> >", ">>")
+    return s
+
+
+def canon_insn(mnem, ops):
+    # Disassemblers differ on prefix placement (`rep movsb` vs `rep` +
+    # `movsb ...`); canonicalize to the joined form.
+    if mnem in ("rep", "repz", "repe", "repne", "lock") and ops:
+        first, _, rest = ops.partition(" ")
+        return (f"{mnem} {first}", rest)
+    return (mnem, ops)
 
 
 def parse_readelf_sections(out):
@@ -234,7 +254,7 @@ def main():
                 r2_by_va.setdefault(hx(r[0]), []).append(r)
         # ARM mapping symbols ($a/$t/$d...) are synthetic mode markers, tracked
         # by r2sr separately as arm_map entries, not as symbols.
-        oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"] and not s["name"].startswith("$")]
+        oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"] and not s["name"].startswith("$") and s["type"] != "SECTION"]
         va_hit = sum(1 for s in oracle_live if s["va"] in r2_by_va)
         M.put(label, "symbols", "va_recall", frac(va_hit, len(oracle_live)))
         missing_syms = [f"{s['name']}@{s['va']:#x}({s['type']})" for s in oracle_live if s["va"] not in r2_by_va][:8]
@@ -274,13 +294,13 @@ def main():
                 if od.strip() == raw:
                     continue  # oracle cannot demangle; not counted against r2sr
                 tot += 1
-                if dem_map.get(raw, "").strip() == od.strip():
+                if norm_dem(dem_map.get(raw, "")) == norm_dem(od):
                     ok += 1
                 elif len(dem_samples) < 5:
                     dem_samples.append(f"{raw} | oracle={od.strip()} | r2sr={dem_map.get(raw, '').strip()}")
             M.put(label, "demangle", "accuracy", frac(ok, tot))
             for smp in dem_samples:
-                report.append(f"- demangle mismatch ({label}): {smp[:220]}")
+                report.append(f"- demangle mismatch ({label}): {smp[:800]}")
             M.put(label, "demangle", "oracle_demangleable", tot)
 
         # ---- Relocations / GOT / PLT ----
@@ -394,14 +414,37 @@ def main():
                     i = 0
                     while i < len(toks) and re.fullmatch(r"[0-9a-f]{2}", toks[i]):
                         i += 1
-                    if i == 0 and toks and re.fullmatch(r"[0-9a-f]{8}", toks[0]):
-                        i = 1
+                    if i == 0:
+                        # Grouped encoding: one 8-hex token, or Thumb
+                        # 4-hex groups (one or two).
+                        if toks and re.fullmatch(r"[0-9a-f]{8}", toks[0]):
+                            i = 1
+                        else:
+                            while i < min(2, len(toks)) and re.fullmatch(r"[0-9a-f]{4}", toks[i]):
+                                i += 1
                     if i >= len(toks):
                         continue
-                    insns[addr] = (toks[i], norm_ops(" ".join(toks[i + 1:])))
+                    insns[addr] = canon_insn(toks[i], norm_ops(" ".join(toks[i + 1:])))
                 return insns
 
             ora_insns = parse_objdump(od)
+            if not ora_insns:
+                # NDK llvm-objdump has no MIPS target; GNU cross objdump
+                # prints register names (system llvm-objdump prints numbers).
+                gnu_names = []
+                if "mips64" in label:
+                    gnu_names = ["mips64el-linux-gnuabi64-objdump"]
+                elif "mipsel" in label:
+                    gnu_names = ["mipsel-linux-gnu-objdump"]
+                elif "mips" in label:
+                    gnu_names = ["mips-linux-gnu-objdump"]
+                for gname in gnu_names:
+                    alt = shutil.which(gname)
+                    if alt:
+                        od = run([alt, "-d", f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
+                        ora_insns = parse_objdump(od)
+                        if ora_insns:
+                            break
             if not ora_insns:
                 alt = shutil.which("llvm-objdump")
                 if alt and alt != args.objdump:
@@ -417,7 +460,7 @@ def main():
                     except ValueError:
                         continue
                     if start <= va < stop:
-                        r2_insns[va] = (p[2], norm_ops(p[3]))
+                        r2_insns[va] = canon_insn(p[2], norm_ops(p[3]))
             common = set(ora_insns) & set(r2_insns)
             M.put(label, "disasm", "boundary_agree", frac(len(common), len(ora_insns)))
             M.put(label, "disasm", "oracle_count", len(ora_insns))

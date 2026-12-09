@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) fn arm_fp_to_r11(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"fp")
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            && (i + 2 >= b.len() || !(b[i + 2].is_ascii_alphanumeric() || b[i + 2] == b'_'))
+        {
+            out.push_str("r11");
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub(super) fn extract_decoded(
     cs: &Capstone,
     arch: Arch,
@@ -14,7 +33,14 @@ pub(super) fn extract_decoded(
     raw[..len as usize].copy_from_slice(&raw_slice[..len as usize]);
 
     let mnemonic = insn.mnemonic().unwrap_or(".unknown").to_string();
-    let operands = insn.op_str().unwrap_or("").to_string();
+    let operands_raw = insn.op_str().unwrap_or("").to_string();
+    // Capstone spells r11 as `fp`; LLVM spells it `r11`. Display only:
+    // `parse_arm_reg` maps both spellings to the same IR register.
+    let operands = if matches!(arch, Arch::Arm32) {
+        arm_fp_to_r11(&operands_raw)
+    } else {
+        operands_raw
+    };
 
     let mut out = DecodedInsn {
         va,
