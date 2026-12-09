@@ -2543,7 +2543,8 @@ mod tests {
         let cfg = build_function_cfg(&bytes, &elf, &funcs, 0x1000);
         let df = analyze_function_dataflow(&bytes, &elf, &funcs, &cfg, |_| None, |_| None);
         let ctx = LiftCtx::new(&bytes, &elf, &funcs, &cfg, &df, |_| None, |_| None);
-        let mut lifted: Vec<LiftedBlock> = cfg.blocks.iter().map(|b| ctx.lift_block(b)).collect();
+        let mut lifted: Vec<LiftedBlock> =
+            cfg.blocks.iter().map(|b| ctx.lift_block(b, None).0).collect();
         let prop = propagate_function(&cfg, &mut lifted);
         (lifted, prop)
     }
