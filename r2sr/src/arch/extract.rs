@@ -1,19 +1,26 @@
 use super::*;
 
-pub(super) fn arm_fp_to_r11(s: &str) -> String {
+pub(super) fn arm_alias_regs(s: &str) -> String {
+    const ALIASES: [(&str, &str); 3] = [("fp", "r11"), ("ip", "r12"), ("sl", "r10")];
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i..].starts_with(b"fp")
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-            && (i + 2 >= b.len() || !(b[i + 2].is_ascii_alphanumeric() || b[i + 2] == b'_'))
-        {
-            out.push_str("r11");
-            i += 2;
-        } else {
-            out.push(b[i] as char);
-            i += 1;
+        let hit = ALIASES.iter().find(|(alias, _)| {
+            b[i..].starts_with(alias.as_bytes())
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && (i + 2 >= b.len()
+                    || !(b[i + 2].is_ascii_alphanumeric() || b[i + 2] == b'_'))
+        });
+        match hit {
+            Some((_, repl)) => {
+                out.push_str(repl);
+                i += 2;
+            }
+            None => {
+                out.push(b[i] as char);
+                i += 1;
+            }
         }
     }
     out
@@ -34,10 +41,10 @@ pub(super) fn extract_decoded(
 
     let mnemonic = insn.mnemonic().unwrap_or(".unknown").to_string();
     let operands_raw = insn.op_str().unwrap_or("").to_string();
-    // Capstone spells r11 as `fp`; LLVM spells it `r11`. Display only:
-    // `parse_arm_reg` maps both spellings to the same IR register.
+    // Capstone spells r10/r11/r12 as `sl`/`fp`/`ip`; LLVM uses the numbered
+    // names. Display only: `parse_arm_reg` maps both spellings equally.
     let operands = if matches!(arch, Arch::Arm) {
-        arm_fp_to_r11(&operands_raw)
+        arm_alias_regs(&operands_raw)
     } else {
         operands_raw
     };

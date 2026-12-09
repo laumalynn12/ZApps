@@ -248,22 +248,27 @@ def main():
         sym_out = run([args.readelf, "--syms", "-W", path])
         oracle_syms = parse_readelf_syms(sym_out)
         dump_syms = parse_r2sr_dump(run([args.elf_dump, path, "symbols"]))
+        # llvm-readelf prints the Thumb-state bit in st_value for ARM symtab
+        # entries; r2sr stores the masked address. Normalize both sides.
+        def va_norm(v):
+            return (v & ~1) if "arm" in label else v
+
         r2_by_va = {}
         for r in dump_syms.get("SYM", []):
             if len(r) >= 6:
-                r2_by_va.setdefault(hx(r[0]), []).append(r)
+                r2_by_va.setdefault(va_norm(hx(r[0])), []).append(r)
         # ARM mapping symbols ($a/$t/$d...) are synthetic mode markers, tracked
         # by r2sr separately as arm_map entries, not as symbols.
         oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"] and not s["name"].startswith("$") and s["type"] != "SECTION"]
-        va_hit = sum(1 for s in oracle_live if s["va"] in r2_by_va)
+        va_hit = sum(1 for s in oracle_live if va_norm(s["va"]) in r2_by_va)
         M.put(label, "symbols", "va_recall", frac(va_hit, len(oracle_live)))
-        missing_syms = [f"{s['name']}@{s['va']:#x}({s['type']})" for s in oracle_live if s["va"] not in r2_by_va][:8]
+        missing_syms = [f"{s['name']}@{s['va']:#x}({s['type']})" for s in oracle_live if va_norm(s["va"]) not in r2_by_va][:8]
         if missing_syms:
             report.append(f"- missing symbols sample ({label}): " + ", ".join(missing_syms))
         size_hit = 0
         size_total = 0
         for s in oracle_live:
-            cands = r2_by_va.get(s["va"]) or []
+            cands = r2_by_va.get(va_norm(s["va"])) or []
             for r in cands:
                 if strip_at(r[4]) == strip_at(s["name"]):
                     size_total += 1
@@ -313,6 +318,11 @@ def main():
         undef_names = {strip_at(s["name"]) for s in oracle_syms if s["ndx"] == "UND" and s["name"]}
         got_names = {strip_at(r[1]) for r in dump_relocs.get("GOT", []) if len(r) >= 2 and r[1]}
         plt_names = {strip_at(r[1]) for r in dump_relocs.get("PLT", []) if len(r) >= 2 and r[1]}
+        M.put(label, "relocs", "oracle_count", len(oracle_offs))
+        M.put(label, "relocs", "r2sr_count", len(r2_slots))
+        miss_offs = sorted(oracle_offs - r2_slots)[:6]
+        if miss_offs:
+            report.append(f"- reloc oracle-only offsets ({label}): " + ", ".join(f"{o:#x}" for o in miss_offs) + f" (oracle={len(oracle_offs)} r2sr={len(r2_slots)})")
         M.put(label, "relocs", "got_name_recall", frac(len(undef_names & got_names), len(undef_names)))
         M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
 
@@ -337,6 +347,9 @@ def main():
         r2_strs = {clean(r[1]) for r in dump_strs.get("STR", []) if len(r) >= 2 and clean(r[1])}
         M.put(label, "strings", "recall", frac(len(ora_strs & r2_strs), len(ora_strs)))
         M.put(label, "strings", "precision", frac(len(ora_strs & r2_strs), len(r2_strs)))
+        miss_strs = sorted(ora_strs - r2_strs)[:5]
+        if miss_strs:
+            report.append(f"- strings oracle-only ({label}): " + " | ".join(s[:60] for s in miss_strs))
 
         # ---- DWARF ----
         dd = run([args.dwarfdump, "--debug-info", path])
@@ -384,7 +397,7 @@ def main():
         # ---- Function boundaries ----
         fdump = parse_r2sr_dump(run([args.elf_dump, path, "functions"]))
         r2_funcs = {hx(r[0]) for r in fdump.get("FUNC", []) if r}
-        oracle_funcs = {s["va"] for s in oracle_syms if s["type"] == "FUNC" and s["va"] != 0 and s["ndx"] != "UND"}
+        oracle_funcs = {va_norm(s["va"]) for s in oracle_syms if s["type"] == "FUNC" and s["va"] != 0 and s["ndx"] != "UND"}
         M.put(label, "functions", "symbol_recall", frac(len(oracle_funcs & r2_funcs), len(oracle_funcs)))
 
         # ---- Disassembly vs llvm-objdump (first window of first exec section) ----
@@ -470,6 +483,12 @@ def main():
                 ops_ok = sum(1 for a in common if ora_insns[a][0] == r2_insns[a][0] and ora_insns[a][1] == r2_insns[a][1])
                 M.put(label, "disasm", "mnemonic_agree", frac(mnem_ok, len(common)))
                 M.put(label, "disasm", "operand_agree", frac(ops_ok, len(common)))
+                only_ora = sorted(set(ora_insns) - set(r2_insns))[:5]
+                if only_ora:
+                    report.append(f"- disasm oracle-only insns ({label}): " + "; ".join(f"@{a:#x} {ora_insns[a]}" for a in only_ora))
+                only_r2 = sorted(set(r2_insns) - set(ora_insns))[:5]
+                if only_r2:
+                    report.append(f"- disasm r2sr-only insns ({label}): " + "; ".join(f"@{a:#x} {r2_insns[a]}" for a in only_r2))
                 shown = 0
                 for a in sorted(common):
                     if ora_insns[a][0] != r2_insns[a][0] and shown < 4:

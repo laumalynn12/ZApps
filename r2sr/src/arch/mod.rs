@@ -170,6 +170,24 @@ impl DecodedInsn {
         s
     }
 
+    /// Mnemonic with the condition suffix appended (`bx` + EQ -> `bxeq`),
+    /// matching LLVM disassembly spelling. Display only: `mnemonic` stays
+    /// suffix-free for raw matching. AArch64 dotted forms (`b.eq`) already
+    /// carry the condition and are left unchanged.
+    pub fn display_mnemonic(&self) -> String {
+        const SUFFIX: [&str; 14] = [
+            "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt",
+            "gt", "le",
+        ];
+        match self.cond {
+            Some(cc) if (cc as usize) < SUFFIX.len()
+                && !self.mnemonic.contains('.')
+                && !self.mnemonic.starts_with('.') =>
+                format!("{}{}", self.mnemonic, SUFFIX[cc as usize]),
+            _ => self.mnemonic.clone(),
+        }
+    }
+
     pub fn fallback(va: u64, bytes: &[u8]) -> Self {
         Self::fallback_ex(Arch::AArch64, va, bytes, true, false)
     }

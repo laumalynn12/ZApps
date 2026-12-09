@@ -46,7 +46,10 @@ fn main() {
                 );
                 println!(
                     "0x{:x}\t{}\t{}\t{}",
-                    dec.va, dec.len, dec.mnemonic, dec.operands
+                    dec.va,
+                    dec.len,
+                    dec.display_mnemonic(),
+                    dec.operands
                 );
                 pos += dec.len.max(1) as usize;
             }

@@ -375,7 +375,7 @@ impl AnalysisSession {
                 dec.va,
                 file_off,
                 dec.raw_hex(),
-                sanitize(&dec.mnemonic),
+                sanitize(&dec.display_mnemonic()),
                 sanitize(&dec.operands),
                 target_va,
                 sanitize(&comment),
