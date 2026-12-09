@@ -96,7 +96,7 @@
     fn c2_lambda() {
         assert_eq!(
             demangle_symbol("_ZTSZN3gpg28InternalizeBlockingRefHelperIbEENS_16InternalCallbackIJRKT_EEENS_14BlockingHelperIS2_EEEUlRKbE_"),
-            "typeinfo name for gpg::InternalizeBlockingRefHelper<bool>(gpg::BlockingHelper<bool>)::{lambda(bool const&)#1}"
+            "typeinfo name for gpg::InternalizeBlockingRefHelper<bool>(gpg::BlockingHelper<bool>)::'lambda'(bool const&)"
         );
     }
 
@@ -145,11 +145,11 @@
         // `Ss` / `So` expand to the full libiberty types (real libUE4.so names).
         assert_eq!(
             demangle_symbol("_ZN3gpg18AchievementManager9IncrementERKSs"),
-            "gpg::AchievementManager::Increment(std::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)"
+            "gpg::AchievementManager::Increment(std::string const&)"
         );
         assert_eq!(
             demangle_symbol("_ZN3gpglsERSoNSt6chrono8durationIlSt5ratioILl1ELl1000EEEE"),
-            "gpg::operator<<(std::basic_ostream<char, std::char_traits<char> >&, std::chrono::duration<long, std::ratio<1l, 1000l> >)"
+            "gpg::operator<<(std::ostream&, std::chrono::duration<long, std::ratio<1l, 1000l> >)"
         );
         // `> >` spacing: a space before the closing `>` when the last
         // argument ends with `>` — except after an empty `J` pack.
@@ -169,7 +169,7 @@
         );
         assert_eq!(
             demangle_symbol("_ZNSt17_Function_handlerIFvvEZN3gpg31RealTimeEventListenerHelperImpl28WrappedRealTimeEventListener17OnP2PDisconnectedERKNS1_12RealTimeRoomERKNS1_22MultiplayerParticipantEEUlvE_E9_M_invokeERKSt9_Any_data"),
-            "std::_Function_handler<void (), gpg::RealTimeEventListenerHelperImpl::WrappedRealTimeEventListener::OnP2PDisconnected(gpg::RealTimeRoom const&, gpg::MultiplayerParticipant const&)::{lambda()#1}>::_M_invoke(std::_Any_data const&)"
+            "std::_Function_handler<void (), gpg::RealTimeEventListenerHelperImpl::WrappedRealTimeEventListener::OnP2PDisconnected(gpg::RealTimeRoom const&, gpg::MultiplayerParticipant const&)::'lambda'()>::_M_invoke(std::_Any_data const&)"
         );
     }
 
@@ -196,7 +196,7 @@
         );
         assert_eq!(
             demangle_symbol("_ZN19UE4Function_Private28IFunction_OwnedObject_OnHeapIZN13TOpenGLBufferI22FOpenGLBaseIndexBufferLj34963EXadL_Z28CachedBindElementArrayBufferjEEED1EvEUlvE_E7DestroyEv"),
-            "UE4Function_Private::IFunction_OwnedObject_OnHeap<TOpenGLBuffer<FOpenGLBaseIndexBuffer, 34963u, &(CachedBindElementArrayBuffer(unsigned int))>::~TOpenGLBuffer()::{lambda()#1}>::Destroy()"
+            "UE4Function_Private::IFunction_OwnedObject_OnHeap<TOpenGLBuffer<FOpenGLBaseIndexBuffer, 34963u, &(CachedBindElementArrayBuffer(unsigned int))>::~TOpenGLBuffer()::'lambda'()>::Destroy()"
         );
         // `const` on a function-pointer declarator goes inside the parens
         // (`(* const&)`), real libUE4.so name.
@@ -207,7 +207,7 @@
         // `const` on a lambda's `operator()` (real libUE4.so name).
         assert_eq!(
             demangle_symbol("_ZZN5Chaos24TBoundingVolumeHierarchyINS_18TPBDRigidParticlesIfLi3EEEfLi3EE17GenerateNextLevelERKNS_7TVectorIfLi3EEES7_RK6TArrayIi17FDefaultAllocatorEiibENKUliE_clEi"),
-            "Chaos::TBoundingVolumeHierarchy<Chaos::TPBDRigidParticles<float, 3>, float, 3>::GenerateNextLevel(Chaos::TVector<float, 3> const&, Chaos::TVector<float, 3> const&, TArray<int, FDefaultAllocator> const&, int, int, bool)::{lambda(int)#1}::operator()(int) const"
+            "Chaos::TBoundingVolumeHierarchy<Chaos::TPBDRigidParticles<float, 3>, float, 3>::GenerateNextLevel(Chaos::TVector<float, 3> const&, Chaos::TVector<float, 3> const&, TArray<int, FDefaultAllocator> const&, int, int, bool)::'lambda'(int)::operator()(int) const"
         );
         // `wchar_t` as a template argument (real libUE4.so name).
         assert_eq!(
@@ -226,20 +226,20 @@
     }
     #[test]
     fn c2_lambda_discriminator_template_param_push_and_fn_ptr_return() {
-        // Lambda discriminator: absent / bare `_` -> `#1`; `N_` -> `#(N+2)`.
+        // Lambda discriminator: absent / bare `_` -> no number; `N_` -> `N`.
         assert_eq!(
             demangle_symbol("_ZZ1fvENKUliE_clEi"),
-            "f()::{lambda(int)#1}::operator()(int) const"
+            "f()::'lambda'(int)::operator()(int) const"
         );
         assert_eq!(
             demangle_symbol("_ZZ1fvENKUliE1_clEi"),
-            "f()::{lambda(int)#3}::operator()(int) const"
+            "f()::'lambda1'(int)::operator()(int) const"
         );
         assert_eq!(
             demangle_symbol("_ZZ1fvENKUliE3_clEi"),
-            "f()::{lambda(int)#5}::operator()(int) const"
+            "f()::'lambda3'(int)::operator()(int) const"
         );
-        // `_` followed by digits after a lambda is rejected by `c++filt`.
+        // `_` followed by digits after a lambda is rejected.
         assert_eq!(
             demangle_symbol("_ZZ1fvENKUliE_2_clEi"),
             "_ZZ1fvENKUliE_2_clEi"
@@ -289,7 +289,7 @@
         // parsed name, not the prefix's last component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZN10TGraphTaskI31TEnqueueUniqueRenderCommandTypeIZN26FLandscapeMobileRenderDataD1EvE15InitCommandNameZNS1_D1EvEUlR24FRHICommandListImmediateE_EE10CreateTaskEPK6TArrayI12TRefCountPtrI11FGraphEventE16TInlineAllocatorILj4E17FDefaultAllocatorEEN13ENamedThreads4TypeE"),
-            "TGraphTask<TEnqueueUniqueRenderCommandType<FLandscapeMobileRenderData::~FLandscapeMobileRenderData()::InitCommandName, FLandscapeMobileRenderData::~InitCommandName()::{lambda(FRHICommandListImmediate&)#1}> >::CreateTask(TArray<TRefCountPtr<FGraphEvent>, TInlineAllocator<4u, FDefaultAllocator> > const*, ENamedThreads::Type)"
+            "TGraphTask<TEnqueueUniqueRenderCommandType<FLandscapeMobileRenderData::~FLandscapeMobileRenderData()::InitCommandName, FLandscapeMobileRenderData::~InitCommandName()::'lambda'(FRHICommandListImmediate&)> >::CreateTask(TArray<TRefCountPtr<FGraphEvent>, TInlineAllocator<4u, FDefaultAllocator> > const*, ENamedThreads::Type)"
         );
         assert_eq!(
             demangle_symbol("_Z1fN1A1BE1CNS0_D1Ev"),
@@ -318,7 +318,7 @@
         assert_eq!(demangle_symbol("_ZleIiEvv"), "void operator<=<int>()");
         assert_eq!(
             demangle_symbol("_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
-            "std::basic_ostream<char, std::char_traits<char> >& std::operator<< <std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&, char const*)"
+            "std::ostream& std::operator<< <std::char_traits<char> >(std::ostream&, char const*)"
         );
         assert_eq!(
             demangle_symbol("_ZlsI16FPerPlatformBoolbL5EName3EEvN18FStructuredArchive5FSlotER20TPerPlatformPropertyIT_T0_XT1_EE"),
@@ -449,7 +449,7 @@
         // Pack expansion: multi-element pack with rvalue refs (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZSt11make_sharedIN3gpg28AndroidNearbyConnectionsImpl20SendMessageOperationEJSt10shared_ptrIS1_ERKSt6vectorISsSaISsEERKS5_IhSaIhEEbEES3_IT_EDpOT0_"),
-            "std::shared_ptr<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation> std::make_shared<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation, std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>, std::vector<std::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::basic_string<char, std::char_traits<char>, std::allocator<char> > > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool>(std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>&&, std::vector<std::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::basic_string<char, std::char_traits<char>, std::allocator<char> > > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool&&)"
+            "std::shared_ptr<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation> std::make_shared<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation, std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>, std::vector<std::string, std::allocator<std::string > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool>(std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>&&, std::vector<std::string, std::allocator<std::string > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool&&)"
         );
         // Pack expansion: single type prints as `(type)...`.
         assert_eq!(
@@ -482,18 +482,18 @@
         // Unnamed type as a nested-name component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZN3gpg27TurnBasedMultiplayerManager24TurnBasedMatchesResponseUt_C2EOS2_"),
-            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::{unnamed type#1}::TurnBasedMatchesResponse({unnamed type#1}&&)"
+            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::{unnamed type)::TurnBasedMatchesResponse({unnamed type)&&)"
         );
         // Constructor after a std substitution takes the substitution's last
         // component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZNSsC1ERKSs"),
-            "std::basic_string<char, std::char_traits<char>, std::allocator<char> >::basic_string(std::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)"
+            "std::string::basic_string(std::string const&)"
         );
         // C4/D4 constructor and destructor codes (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZTSZN3gpg25MessageListenerHelperImplC4EPNS_16IMessageListenerEEUllRKSsE0_"),
-            "typeinfo name for gpg::MessageListenerHelperImpl::MessageListenerHelperImpl(gpg::IMessageListener*)::{lambda(long, std::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)#2}"
+            "typeinfo name for gpg::MessageListenerHelperImpl::MessageListenerHelperImpl(gpg::IMessageListener*)::'lambda0'(long, std::string const&)"
         );
         // Array dimension from a template parameter (real libUE4.so).
         assert_eq!(

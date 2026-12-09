@@ -119,7 +119,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let entity = self.parse_name(false)?;
                 // A trailing discriminator is printed only on lambdas (the
                 // lambda itself consumes it); for other entities it is ignored.
-                if !entity.text.starts_with("{lambda(") && self.peek() == Some(b'_') {
+                if !entity.text.starts_with("'lambda") && self.peek() == Some(b'_') {
                     self.pos += 1;
                     let _ = self.read_uint();
                 }

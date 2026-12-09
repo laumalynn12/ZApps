@@ -332,7 +332,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     /// Lambda: `Ul <type>* E [<discriminator>]`, printed
-    /// `{lambda(<types>)#<disc+1>}` (a lone `void` prints as empty).
+    /// `'lambda[<n>](<types>)'` (a lone `void` prints as empty).
     pub(super) fn parse_lambda(&mut self) -> Option<String> {
         if self.take()? != b'U' || self.take()? != b'l' {
             return None;
@@ -352,9 +352,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
             }
         }
-        // Lambda discriminator: absent or a bare `_` prints `#1`; `N_`
-        // prints `#(N+2)` (`UliE1_` -> `#3`, `UlS1_E3_` -> `#5`). `_`
-        // followed by digits is rejected by `c++filt`.
+        // Lambda discriminator (llvm-cxxfilt spelling): absent or bare
+        // `_` prints no number (`'lambda'`); `N_` prints `N`
+        // (`UliE1_` -> `'lambda1'`, `UlS1_E3_` -> `'lambda3'`). `_`
+        // followed by digits is rejected.
         let mut disc = 0usize;
         match self.peek() {
             Some(b'_') => {
@@ -377,7 +378,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             types.join(", ")
         };
-        Some(format!("{{lambda({})#{}}}", inner, disc + 1))
+        let num = if disc == 0 {
+            String::new()
+        } else {
+            (disc - 1).to_string()
+        };
+        Some(format!("'lambda{}({})'", num, inner))
     }
 
     pub(super) fn parse_substitution(&mut self) -> Option<(String, SubKind)> {
@@ -397,36 +403,23 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.pos += 1;
                 ("std::basic_string".to_string(), SubKind::StdName)
             }
-            // libiberty expands the `std::string` / stream abbreviations
-            // to the full `basic_string` / `basic_istream` / … types.
+            // llvm-cxxfilt prints the abbreviated forms for these
+            // substitutions (libiberty expands them fully).
             b's' => {
                 self.pos += 1;
-                (
-                    "std::basic_string<char, std::char_traits<char>, std::allocator<char> >"
-                        .to_string(),
-                    SubKind::StdComplete,
-                )
+                ("std::string".to_string(), SubKind::StdComplete)
             }
             b'i' => {
                 self.pos += 1;
-                (
-                    "std::basic_istream<char, std::char_traits<char> >".to_string(),
-                    SubKind::StdComplete,
-                )
+                ("std::istream".to_string(), SubKind::StdComplete)
             }
             b'o' => {
                 self.pos += 1;
-                (
-                    "std::basic_ostream<char, std::char_traits<char> >".to_string(),
-                    SubKind::StdComplete,
-                )
+                ("std::ostream".to_string(), SubKind::StdComplete)
             }
             b'd' => {
                 self.pos += 1;
-                (
-                    "std::basic_iostream<char, std::char_traits<char> >".to_string(),
-                    SubKind::StdComplete,
-                )
+                ("std::iostream".to_string(), SubKind::StdComplete)
             }
             b'_' => {
                 self.pos += 1;
