@@ -929,7 +929,7 @@ where
                             stmts.push(Stmt::Assign {
                                 va: insn.va,
                                 dst: LVal::Mem {
-                                    addr: Box::new(Expr::Imm(lit)),
+                                    addr: Expr::Imm(lit),
                                     width: mem.width_bytes,
                                 },
                                 src,
