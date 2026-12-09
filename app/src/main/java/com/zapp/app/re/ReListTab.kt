@@ -41,7 +41,7 @@ class ListTabController(
         setIsFetchingMore(false)
 
         if (ReStudioStore.currentTab == Tab.DISASM) {
-            val target = if (disasmStartVa != 0L) disasmStartVa else (getSummary()?.entryVa ?: 0L)
+            val target = if (ReStudioStore.disasmStartVa != 0L) ReStudioStore.disasmStartVa else (getSummary()?.entryVa ?: 0L)
             loadDisasmInitialCb(target, ReStudioStore.disasmHighlightVa, genSnapshot)
             return
         }
@@ -58,11 +58,11 @@ class ListTabController(
 
         val tabSnapshot = ReStudioStore.currentTab
         val qSnapshot = getSearchQuery(tabSnapshot)
-        val fFilter = functionFilter
-        val sFilter = symbolFilter
+        val fFilter = ReStudioStore.functionFilter
+        val sFilter = ReStudioStore.symbolFilter
         val filterForTab = getTabFilter(tabSnapshot)
         val xTargetSnapshot = ReStudioStore.xrefTargetVa
-        val xLabelSnapshot = xrefTargetLabel
+        val xLabelSnapshot = ReStudioStore.xrefTargetLabel
 
         setLoading(true)
         worker.execute {
@@ -99,11 +99,11 @@ class ListTabController(
 
                 val entry = TabListCache(
                     rows = ArrayList(rows),
-                    ReStudioStore.totalCount = total,
-                    ReStudioStore.loadedCount = rows.size,
+                    totalCount = total,
+                    loadedCount = rows.size,
                     query = qSnapshot,
                     filter = filterForTab,
-                    ReStudioStore.xrefTargetVa = xTargetSnapshot,
+                    xrefTargetVa = xTargetSnapshot,
                     xrefTargetLabel = xLabelSnapshot,
                     emptyText = emptyText,
                 )
@@ -121,8 +121,8 @@ class ListTabController(
         val genSnapshot = getQueryGeneration()
         val tabSnapshot = ReStudioStore.currentTab
         val qSnapshot = getSearchQuery(tabSnapshot)
-        val fFilter = functionFilter
-        val sFilter = symbolFilter
+        val fFilter = ReStudioStore.functionFilter
+        val sFilter = ReStudioStore.symbolFilter
         val offsetSnapshot = ReStudioStore.loadedCount
         setIsFetchingMore(true)
 
@@ -138,7 +138,7 @@ class ListTabController(
                     getListAdapter().appendList(moreRows)
                     ReStudioStore.tabListCache[tabSnapshot]?.let { cached ->
                         cached.rows.addAll(moreRows)
-                        cached.ReStudioStore.loadedCount = ReStudioStore.loadedCount
+                        cached.loadedCount = ReStudioStore.loadedCount
                         if (tabSnapshot == Tab.XREFS && cached.ReStudioStore.xrefTargetVa != 0L) {
                             xrefHistoryCache[cached.ReStudioStore.xrefTargetVa] = cached
                         }

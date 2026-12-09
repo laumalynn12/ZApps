@@ -293,6 +293,7 @@ class ReStudioFragment : Fragment() {
             updateNavButtons = { updateNavButtonsUi() },
             setLoading = { setLoading(it) },
             restoreScroll = { pos, off -> restoreContentScroll(pos, off) },
+            updateStatus = { tab, total -> updateStatusLabel(tab, total) },
         )
     }
 

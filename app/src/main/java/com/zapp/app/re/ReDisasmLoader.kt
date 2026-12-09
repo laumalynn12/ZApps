@@ -24,6 +24,7 @@ class DisasmLoaderController(
     private val updateNavButtons: () -> Unit,
     private val setLoading: (Boolean) -> Unit,
     private val restoreScroll: (pos: Int, topOffset: Int) -> Unit,
+    private val updateStatus: (Tab, Int) -> Unit,
 ) {
     fun restoreOrLoadDisasm(
         startVa: Long,
@@ -106,7 +107,7 @@ class DisasmLoaderController(
             val pName = cached.flow?.funcName ?: ReTsvParser.formatHex(pVa)
             loadPseudo(pVa, pName)
         } else {
-            updateStatusLabel(Tab.DISASM, cached.rows.size)
+            updateStatus(Tab.DISASM, cached.rows.size)
             b.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
             if (cached.rows.isEmpty()) {
                 b.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
@@ -203,7 +204,7 @@ class DisasmLoaderController(
                     startVa = startVa,
                     scopeFunc = scopeSnapshot,
                     rows = ArrayList(rows),
-                    ReStudioStore.hasMoreDisasm = moreAvailable,
+                    hasMoreDisasm = moreAvailable,
                     flow = flow,
                     callers = initialCallers,
                     callersLoaded = callersReady,
@@ -249,7 +250,7 @@ class DisasmLoaderController(
                     val pName = flow?.funcName ?: ReTsvParser.formatHex(pVa)
                     loadPseudo(pVa, pName)
                 } else {
-                    updateStatusLabel(Tab.DISASM, rows.size)
+                    updateStatus(Tab.DISASM, rows.size)
                     b.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
                     if (rows.isEmpty()) {
                         b.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
@@ -297,7 +298,7 @@ class DisasmLoaderController(
         }
         if (scopedEnd != 0L && nextVa >= scopedEnd) {
             ReStudioStore.hasMoreDisasm = false
-            ReStudioStore.disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.ReStudioStore.hasMoreDisasm = false
+            ReStudioStore.disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.hasMoreDisasm = false
             return
         }
         val genSnapshot = getQueryGeneration()
