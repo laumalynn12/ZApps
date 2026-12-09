@@ -1525,7 +1525,10 @@ mod tests {
     #[test]
     fn records_br_tail_calls_as_call_sites() {
         // QueueWork (0x31a0b54): `br x1` at 0x31a0b68 after
-        // `ldr x1, [x8, #16]` through this's vptr.
+        // `ldr x1, [x8, #16]` through this's vptr. The slot is
+        // vptr-relative, so it reads _ZTV + 0x10 (header) + 0x10,
+        // which holds FRunnable::Stop in the bench libUE4
+        // (FImgMediaSchedulerThread vtable: Init/Run/Stop/Exit).
         let Some(df) = analyze_fixture(0x31a0b54) else {
             return;
         };
@@ -1536,11 +1539,13 @@ mod tests {
             .expect("br x1 call site at 0x31a0b68");
         assert_eq!(cs.mnemonic, "br");
         assert!(cs.is_indirect, "cs: {:?}", cs);
+        assert_eq!(cs.target_va, Some(0x301e1f0), "cs: {:?}", cs);
         assert!(
-            cs.target_label.contains("vtable[+0x10]"),
+            cs.target_label.contains("FRunnable::Stop"),
             "label: {}",
             cs.target_label
         );
+        assert_eq!(cs.confidence, Confidence::Resolved);
         // BeginPickupWeapon (0x3357968): the vtable pointer is spilled to
         // [sp, #8] across a call and reloaded into x3 before `br x3`.
         // The slot resolves through AMyPlayerController's own vtable to
