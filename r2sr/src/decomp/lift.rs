@@ -221,6 +221,7 @@ where
         let mut last_cmp: Option<CmpFlags> = entry_cmp.cloned();
         let mut regs_read: u32 = 0;
         let mut regs_written: u32 = 0;
+        let mut fp_versions: [Option<u32>; 32] = [None; 32];
         let last_idx = blk.insns.len().saturating_sub(1);
         for (idx, insn) in blk.insns.iter().enumerate() {
             regs_written |= arm_written_mask(insn);
@@ -232,7 +233,13 @@ where
             if is_tail_insn {
                 break;
             }
-            self.lift_arm_insn(insn, &mut stmts, &mut last_cmp, &mut regs_read);
+            self.lift_arm_insn(
+                insn,
+                &mut stmts,
+                &mut last_cmp,
+                &mut regs_read,
+                &mut fp_versions,
+            );
         }
         let term = self.build_term(blk, last_cmp.as_ref(), None);
         (
@@ -249,12 +256,231 @@ where
         )
     }
 
+    /// VFP scalar instructions. Returns `None` when the mnemonic is
+    /// not VFP, `Some(true)` when lifted, `Some(false)` when it is
+    /// VFP but not modelled (vector forms, vmrs, ...) so the caller
+    /// keeps the honest asm fallback. Predicated forms (`vmovgt`)
+    /// lift unconditionally like other predicated ARM insns (v1).
+    #[allow(clippy::too_many_arguments)]
+    fn lift_arm_vfp_insn(
+        &self,
+        mn_full: &str,
+        ops: &[&str],
+        insn: &DecodedInsn,
+        stmts: &mut Vec<Stmt>,
+        last_cmp: &mut Option<CmpFlags>,
+        regs_read: &mut u32,
+        fp_versions: &mut [Option<u32>; 32],
+    ) -> Option<bool> {
+        let base = mn_full.split('.').next().unwrap_or(mn_full);
+        let is_vfp = mn_full.starts_with('v')
+            && matches!(
+                base,
+                "vldr" | "vstr" | "vmov" | "vadd" | "vsub" | "vmul" | "vdiv" | "vmla" | "vmls"
+                    | "vcvt" | "vcmp" | "vcmpe" | "vmovgt" | "vmovge" | "vmovlt" | "vmovle"
+                    | "vmoveq" | "vmovne"
+            );
+        if !is_vfp {
+            return None;
+        }
+        let fp_op = |tok: &str| -> Option<Expr> {
+            parse_arm_fp_reg(tok).map(|(r, bits)| fp_read_expr(fp_versions, r, bits))
+        };
+        if base == "vldr" || base == "vstr" {
+            if ops.len() >= 2 {
+                if let Some(mem) = insn.mem_op {
+                    let ir = |d: u8| {
+                        if d == 13 {
+                            REG_SP
+                        } else if d == 14 {
+                            REG_LR
+                        } else if d == 11 {
+                            REG_FP
+                        } else {
+                            d
+                        }
+                    };
+                    let pm = ParsedMem {
+                        base_reg: ir(mem.base),
+                        index: mem.index.map(|i| (ir(i), 32)),
+                        disp: mem.disp,
+                        scale: 1,
+                        extend: None,
+                    };
+                    if base == "vldr" {
+                        if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
+                            let ty = ValType::from_fp_width(fb / 8);
+                            let src = if mem.base == 15 {
+                                match insn.literal_va {
+                                    Some(lit) => self.resolve_literal_load(lit),
+                                    None => self.make_load_expr(insn.va, pm, fb / 8, false),
+                                }
+                            } else {
+                                self.make_load_expr(insn.va, pm, fb / 8, false)
+                            };
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                                src,
+                                ty,
+                            });
+                            return Some(true);
+                        }
+                    } else if let Some(src) = fp_op(ops[0]) {
+                        let w = mem.width_bytes.max(4);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: self.make_store_lval(insn.va, pm, w),
+                            src,
+                            ty: ValType::from_fp_width(w),
+                        });
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if base.starts_with("vmov") {
+            if ops.len() >= 2 {
+                if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
+                    let src = fp_op(ops[1])
+                        .or_else(|| arm_operand_expr(ops[1], insn, regs_read))
+                        .or_else(|| {
+                            ops[1]
+                                .trim()
+                                .strip_prefix('#')
+                                .and_then(|t| t.trim().parse::<f64>().ok())
+                                .map(Expr::FImm)
+                        });
+                    if let Some(src) = src {
+                        let ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                            src,
+                            ty,
+                        });
+                        return Some(true);
+                    }
+                } else if let Some(dst) = parse_arm_reg(ops[0]) {
+                    if let Some(src) = fp_op(ops[1]) {
+                        push_assign32(stmts, insn.va, dst, src, ValType::U32);
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if matches!(base, "vadd" | "vsub" | "vmul" | "vdiv" | "vmla" | "vmls") && ops.len() >= 3 {
+            if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
+                if let (Some(a), Some(b)) = (fp_op(ops[1]), fp_op(ops[2])) {
+                    let ty = ValType::from_fp_width(fb / 8);
+                    let expr = match base {
+                        "vadd" => Expr::Binary(BinOp::Add, Box::new(a), Box::new(b)),
+                        "vsub" => Expr::Binary(BinOp::Sub, Box::new(a), Box::new(b)),
+                        "vmul" => Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b)),
+                        "vdiv" => Expr::Binary(BinOp::SDiv, Box::new(a), Box::new(b)),
+                        "vmla" => Expr::Binary(
+                            BinOp::Add,
+                            Box::new(fp_read_expr(fp_versions, fd, fb)),
+                            Box::new(Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b))),
+                        ),
+                        _ => Expr::Binary(
+                            BinOp::Sub,
+                            Box::new(fp_read_expr(fp_versions, fd, fb)),
+                            Box::new(Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b))),
+                        ),
+                    };
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                        src: expr,
+                        ty,
+                    });
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        if base == "vcvt" && ops.len() >= 2 {
+            let parts: Vec<&str> = mn_full.split('.').collect();
+            if parts.len() >= 3 {
+                let (dk, sk) = (parts[1], parts[2]);
+                if dk == "f32" || dk == "f64" {
+                    if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
+                        let ty = ValType::from_fp_width(fb / 8);
+                        let src = if sk == "s32" || sk == "u32" {
+                            arm_operand_expr(ops[1], insn, regs_read).map(|e| {
+                                Expr::Unary(
+                                    if fb >= 64 {
+                                        UnaryOp::Scvtf64
+                                    } else {
+                                        UnaryOp::Scvtf32
+                                    },
+                                    Box::new(e),
+                                )
+                            })
+                        } else {
+                            fp_op(ops[1])
+                        };
+                        if let Some(src) = src {
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                                src,
+                                ty,
+                            });
+                            return Some(true);
+                        }
+                    }
+                } else if (dk == "s32" || dk == "u32") && (sk == "f32" || sk == "f64") {
+                    if let Some(dst) = parse_arm_reg(ops[0]) {
+                        if let Some(src) = fp_op(ops[1]) {
+                            let uop = if dk == "s32" {
+                                UnaryOp::Fcvtzs32
+                            } else {
+                                UnaryOp::Fcvtzu32
+                            };
+                            push_assign32(
+                                stmts,
+                                insn.va,
+                                dst,
+                                Expr::Unary(uop, Box::new(src)),
+                                ValType::from_bits(32, dk == "s32"),
+                            );
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if (base == "vcmp" || base == "vcmpe") && ops.len() >= 2 {
+            if let Some(lhs) = fp_op(ops[0]) {
+                let rhs = fp_op(ops[1]).or_else(|| {
+                    ops[1]
+                        .trim()
+                        .strip_prefix('#')
+                        .and_then(|t| t.trim().parse::<f64>().ok())
+                        .map(Expr::FImm)
+                });
+                if let Some(rhs) = rhs {
+                    *last_cmp = Some(CmpFlags::plain(lhs, rhs, false));
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        Some(false)
+    }
+
     fn lift_arm_insn(
         &self,
         insn: &DecodedInsn,
         stmts: &mut Vec<Stmt>,
         last_cmp: &mut Option<CmpFlags>,
         regs_read: &mut u32,
+        fp_versions: &mut [Option<u32>; 32],
     ) {
         let mn_full = insn.mnemonic.to_ascii_lowercase();
         let ops = split_operands(&insn.operands);
@@ -296,6 +522,24 @@ where
             return;
         }
         let (mn, sets_flags) = split_arm_mnemonic(&mn_full);
+
+        // VFP scalar instructions (`vadd.f32`, `vldr`, `vcvt.f64.s32`).
+        match self.lift_arm_vfp_insn(
+            &mn_full,
+            &ops,
+            insn,
+            stmts,
+            last_cmp,
+            regs_read,
+            fp_versions,
+        ) {
+            Some(true) => return,
+            Some(false) => {
+                asm_fallback(stmts);
+                return;
+            }
+            None => {}
+        }
 
         // PC-relative literal load (`ldr rd, [pc, #imm]`): the decoder
         // resolved the pool address.
@@ -1083,7 +1327,8 @@ where
         }
 
         match mn.as_str() {
-            "movss" | "movsd" | "movaps" | "movups" | "movdqa" | "movdqu" | "movq" | "movd"
+            "movss" | "movsd" | "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu"
+                | "movq" | "movd"
                 if ops.len() >= 2 =>
             {
                 if ops[0].contains('[') {
@@ -1152,6 +1397,20 @@ where
                                 target: target.to_string(),
                                 args: vec![lhs, rhs],
                             },
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
+                }
+            }
+            "cvtss2sd" | "cvtsd2ss" if ops.len() >= 2 => {
+                if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
+                    if let Some(src) = x86_fp_operand_expr(fp_versions, ops[1], &mem_load) {
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src,
                             ty: fp_ty,
                         });
                         return;
@@ -4483,6 +4742,24 @@ fn x86_cond_code(suffix: &str) -> Option<CondCode> {
         "ns" => CondCode::Pl,
         _ => return None,
     })
+}
+
+/// ARM VFP register (`s0`..`s31`, `d0`..`d31`) to (register, bits).
+/// `dN` shares the versioning slot of `sN` (its low half in hardware).
+fn parse_arm_fp_reg(tok: &str) -> Option<(u8, u8)> {
+    let t = tok.trim().trim_end_matches(',').to_ascii_lowercase();
+    let (num, bits) = if let Some(n) = t.strip_prefix('s') {
+        (n, 32)
+    } else if let Some(n) = t.strip_prefix('d') {
+        (n, 64)
+    } else {
+        return None;
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u8 = num.parse().ok()?;
+    (n <= 31).then_some((n, bits))
 }
 
 /// Parse an ARM register name to its IR number (`pc` stays 15).

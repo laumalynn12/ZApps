@@ -188,6 +188,8 @@ jobs:
             grep -qE "Fmod\([^)]*360" fire_pseudo.txt && echo "CHECK: fire fmod const arg present" >> report.md || echo "CHECK: FAIL fire fmod const arg missing" >> report.md
             awk '/^## lib_x86_64_O0.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: x86_64_O0 zero asm fallback" >> report.md || echo "CHECK: FAIL x86_64_O0 asm present" >> report.md
             awk '/^## lib_x86_64_O2.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: x86_64_O2 zero asm fallback" >> report.md || echo "CHECK: FAIL x86_64_O2 asm present" >> report.md
+            awk '/^## lib_arm32_O0.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: arm32_O0 zero asm fallback" >> report.md || echo "CHECK: FAIL arm32_O0 asm present" >> report.md
+            awk '/^## lib_arm32_O2.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: arm32_O2 zero asm fallback" >> report.md || echo "CHECK: FAIL arm32_O2 asm present" >> report.md
             grep -qF 'asm("umulh' chk_resizegrow.txt && echo "CHECK: FAIL resizegrow umulh asm" >> report.md || echo "CHECK: resizegrow umulh lifted" >> report.md
             grep -qE "return v[0-9]+;" chk_gendtor.txt && echo "CHECK: FAIL gendtor junk return" >> report.md || echo "CHECK: gendtor junk return absent" >> report.md
             grep -qE 'asm\("(sub|movi) v' chk_pollcontroller.txt && echo "CHECK: FAIL pollcontroller neon asm" >> report.md || echo "CHECK: pollcontroller neon lifted" >> report.md
