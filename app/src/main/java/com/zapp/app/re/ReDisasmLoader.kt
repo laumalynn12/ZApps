@@ -22,6 +22,8 @@ class DisasmLoaderController(
     private val loadPseudo: (targetVa: Long, title: String?) -> Unit,
     private val populateDrawer: (FlowKind) -> Unit,
     private val updateNavButtons: () -> Unit,
+    private val setLoading: (Boolean) -> Unit,
+    private val restoreScroll: (pos: Int, topOffset: Int) -> Unit,
 ) {
     fun restoreOrLoadDisasm(
         startVa: Long,
@@ -29,7 +31,8 @@ class DisasmLoaderController(
         genSnapshot: Int,
         restoreCachedScroll: Boolean,
     ) {
-        if (isDisasmPseudoMode && startVa != 0L) {
+        val b = getBinding() ?: return
+        if (ReStudioStore.isDisasmPseudoMode && startVa != 0L) {
             loadPseudo(startVa, ReStudioStore.currentFlow?.funcName)
         }
         val key = DisasmCacheKey(startVa, ReStudioStore.disasmScopeFunc)
@@ -47,6 +50,7 @@ class DisasmLoaderController(
         genSnapshot: Int,
         restoreCachedScroll: Boolean,
     ) {
+        val b = getBinding() ?: return
         val activeSession = getSession() ?: return
         setLoading(false)
         setIsFetchingMore(false)
@@ -57,20 +61,20 @@ class DisasmLoaderController(
 
         ReStudioStore.currentFlow = cached.flow
         ReStudioStore.currentCallers = resolvedCallers
-        ReStudioStore.hasMoreDisasm = cached.ReStudioStore.hasMoreDisasm
+        ReStudioStore.hasMoreDisasm = cached.hasMoreDisasm
         cached.callers = resolvedCallers
         cached.callersLoaded = callersReady
 
         getDisasmAdapter().submitWindow(cached.rows, highlightVa)
-        if (!isDisasmPseudoMode) {
+        if (!ReStudioStore.isDisasmPseudoMode) {
             if (restoreCachedScroll && (highlightVa == cached.highlightVa || cached.scrollPos > 0)) {
-                restoreContentScroll(cached.scrollPos, cached.scrollOffset)
+                restoreScroll(cached.scrollPos, cached.scrollOffset)
             } else {
                 val hlIdx = cached.rows.indexOfFirst { it.va == highlightVa }
                 if (hlIdx > 0) {
-                    restoreContentScroll(hlIdx, 0)
+                    restoreScroll(hlIdx, 0)
                 } else {
-                    getBinding()?.rvContent.scrollToPosition(0)
+                    b.rvContent.scrollToPosition(0)
                 }
             }
         }
@@ -79,33 +83,33 @@ class DisasmLoaderController(
         val funcTitle = cached.flow?.let {
             "${it.funcName}  (${it.startVaHex}..${it.endVaHex})"
         } ?: ReTsvParser.formatHex(cached.startVa)
-        getBinding()?.tvDisasmFuncTitle.text = funcTitle
+        b.tvDisasmFuncTitle.text = funcTitle
 
         val calleeCount = cached.flow?.calleesCount ?: 0
         val dataCount = cached.flow?.dataRefsCount ?: 0
-        getBinding()?.btnFlowCallers.text = if (cached.flow == null) {
+        b.btnFlowCallers.text = if (cached.flow == null) {
             fragment.getString(R.string.re_flow_callers, 0)
         } else if (callersReady) {
             fragment.getString(R.string.re_flow_callers, resolvedCallers.size)
         } else {
             fragment.getString(R.string.re_flow_callers_loading)
         }
-        getBinding()?.btnFlowCallees.text = fragment.getString(R.string.re_flow_callees, calleeCount)
-        getBinding()?.btnFlowData.text = fragment.getString(R.string.re_flow_data, dataCount)
+        b.btnFlowCallees.text = fragment.getString(R.string.re_flow_callees, calleeCount)
+        b.btnFlowData.text = fragment.getString(R.string.re_flow_data, dataCount)
 
-        if (activeFlowDrawer != null) {
-            populateDrawer(activeFlowDrawer!!)
+        if (ReStudioStore.activeFlowDrawer != null) {
+            populateDrawer(ReStudioStore.activeFlowDrawer!!)
         }
 
-        if (isDisasmPseudoMode) {
+        if (ReStudioStore.isDisasmPseudoMode) {
             val pVa = cached.flow?.startVa?.takeIf { it != 0L } ?: cached.startVa
             val pName = cached.flow?.funcName ?: ReTsvParser.formatHex(pVa)
             loadPseudo(pVa, pName)
         } else {
             updateStatusLabel(Tab.DISASM, cached.rows.size)
-            getBinding()?.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
+            b.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
             if (cached.rows.isEmpty()) {
-                getBinding()?.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
+                b.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(cached.startVa)}"
             }
         }
         updateNavButtons()
@@ -121,8 +125,8 @@ class DisasmLoaderController(
                     cached.callersLoaded = true
                     if (getQueryGeneration() == genSnapshot) {
                         ReStudioStore.currentCallers = callers
-                        getBinding()?.btnFlowCallers.text = fragment.getString(R.string.re_flow_callers, callers.size)
-                        if (activeFlowDrawer == FlowKind.CALLERS) {
+                        b.btnFlowCallers.text = fragment.getString(R.string.re_flow_callers, callers.size)
+                        if (ReStudioStore.activeFlowDrawer == FlowKind.CALLERS) {
                             populateDrawer(FlowKind.CALLERS)
                         }
                     }
@@ -145,6 +149,7 @@ class DisasmLoaderController(
     }
 
     fun loadDisasmInitial(startVa: Long, highlightVa: Long, genSnapshot: Int) {
+        val b = getBinding() ?: return
         val activeSession = getSession() ?: return
         val scopeSnapshot = ReStudioStore.disasmScopeFunc
         val existingBundle = findCachedFlowContaining(startVa)
@@ -214,40 +219,40 @@ class DisasmLoaderController(
                 ReStudioStore.currentCallers = initialCallers
                 ReStudioStore.hasMoreDisasm = moreAvailable
                 getDisasmAdapter().submitWindow(rows, highlightVa)
-                if (!isDisasmPseudoMode) {
-                    getBinding()?.rvContent.scrollToPosition(0)
+                if (!ReStudioStore.isDisasmPseudoMode) {
+                    b.rvContent.scrollToPosition(0)
                 }
 
                 val funcTitle = flow?.let {
                     "${it.funcName}  (${it.startVaHex}..${it.endVaHex})"
                 } ?: ReTsvParser.formatHex(startVa)
-                getBinding()?.tvDisasmFuncTitle.text = funcTitle
+                b.tvDisasmFuncTitle.text = funcTitle
 
                 val calleeCount = flow?.calleesCount ?: 0
                 val dataCount = flow?.dataRefsCount ?: 0
-                getBinding()?.btnFlowCallers.text = if (flow == null) {
+                b.btnFlowCallers.text = if (flow == null) {
                     fragment.getString(R.string.re_flow_callers, 0)
                 } else if (callersReady) {
                     fragment.getString(R.string.re_flow_callers, initialCallers.size)
                 } else {
                     fragment.getString(R.string.re_flow_callers_loading)
                 }
-                getBinding()?.btnFlowCallees.text = fragment.getString(R.string.re_flow_callees, calleeCount)
-                getBinding()?.btnFlowData.text = fragment.getString(R.string.re_flow_data, dataCount)
+                b.btnFlowCallees.text = fragment.getString(R.string.re_flow_callees, calleeCount)
+                b.btnFlowData.text = fragment.getString(R.string.re_flow_data, dataCount)
 
-                if (activeFlowDrawer != null) {
-                    populateDrawer(activeFlowDrawer!!)
+                if (ReStudioStore.activeFlowDrawer != null) {
+                    populateDrawer(ReStudioStore.activeFlowDrawer!!)
                 }
 
-                if (isDisasmPseudoMode) {
+                if (ReStudioStore.isDisasmPseudoMode) {
                     val pVa = flow?.startVa?.takeIf { it != 0L } ?: startVa
                     val pName = flow?.funcName ?: ReTsvParser.formatHex(pVa)
                     loadPseudo(pVa, pName)
                 } else {
                     updateStatusLabel(Tab.DISASM, rows.size)
-                    getBinding()?.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                    b.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
                     if (rows.isEmpty()) {
-                        getBinding()?.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
+                        b.tvEmptyState.text = "No mapped instructions at ${ReTsvParser.formatHex(startVa)}"
                     }
                 }
                 updateNavButtons()
@@ -264,8 +269,8 @@ class DisasmLoaderController(
                     }
                     if (getQueryGeneration() != genSnapshot) return@post
                     ReStudioStore.currentCallers = callers
-                    getBinding()?.btnFlowCallers.text = fragment.getString(R.string.re_flow_callers, callers.size)
-                    if (activeFlowDrawer == FlowKind.CALLERS) {
+                    b.btnFlowCallers.text = fragment.getString(R.string.re_flow_callers, callers.size)
+                    if (ReStudioStore.activeFlowDrawer == FlowKind.CALLERS) {
                         populateDrawer(FlowKind.CALLERS)
                     }
                 }
@@ -274,6 +279,7 @@ class DisasmLoaderController(
     }
 
     fun loadMoreDisasmChunk() {
+        val b = getBinding() ?: return
         val activeSession = getSession() ?: return
         val last = getDisasmAdapter().lastRow() ?: return
         val insnBytes = last.rawBytesHex.split(' ').count { it.isNotEmpty() }.coerceIn(1, 16).toLong()
@@ -323,7 +329,7 @@ class DisasmLoaderController(
                 }
                 ReStudioStore.disasmCache[DisasmCacheKey(startSnapshot, scopeSnapshot)]?.let { cached ->
                     cached.rows.addAll(moreRows)
-                    cached.ReStudioStore.hasMoreDisasm = ReStudioStore.hasMoreDisasm
+                    cached.hasMoreDisasm = ReStudioStore.hasMoreDisasm
                 }
             }
         }

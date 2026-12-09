@@ -27,6 +27,7 @@ class ListTabController(
     private val loadDisasmInitialCb: (startVa: Long, highlightVa: Long, gen: Int) -> Unit,
 ) {
     fun refreshActiveTab() {
+        val b = getBinding() ?: return
         val activeSession = getSession()
         if (activeSession == null || !activeSession.isOpen) {
             renderEmpty()
@@ -46,12 +47,12 @@ class ListTabController(
         }
 
         if (ReStudioStore.currentTab == Tab.XREFS && ReStudioStore.xrefTargetVa == 0L) {
-            getBinding()?.tvXrefTarget.setText(R.string.re_xrefs_empty_hint)
-            getBinding()?.btnJumpXrefTarget.visibility = View.GONE
+            b.tvXrefTarget.setText(R.string.re_xrefs_empty_hint)
+            b.btnJumpXrefTarget.visibility = View.GONE
             getListAdapter().submitList(emptyList())
-            getBinding()?.tvResultStatus.text = ""
-            getBinding()?.tvEmptyState.setText(R.string.re_xrefs_empty_hint)
-            getBinding()?.tvEmptyState.visibility = View.VISIBLE
+            b.tvResultStatus.text = ""
+            b.tvEmptyState.setText(R.string.re_xrefs_empty_hint)
+            b.tvEmptyState.visibility = View.VISIBLE
             return
         }
 
@@ -74,11 +75,11 @@ class ListTabController(
                 ReStudioStore.totalCount = total
                 ReStudioStore.loadedCount = rows.size
                 getListAdapter().submitList(rows)
-                getBinding()?.rvContent.scrollToPosition(0)
+                b.rvContent.scrollToPosition(0)
 
                 if (tabSnapshot == Tab.XREFS) {
-                    getBinding()?.tvXrefTarget.text = "Xrefs to $xLabelSnapshot (${ReTsvParser.formatHex(xTargetSnapshot)})"
-                    getBinding()?.btnJumpXrefTarget.visibility = View.VISIBLE
+                    b.tvXrefTarget.text = "Xrefs to $xLabelSnapshot (${ReTsvParser.formatHex(xTargetSnapshot)})"
+                    b.btnJumpXrefTarget.visibility = View.VISIBLE
                 }
 
                 updateStatusLabel(tabSnapshot, total)
@@ -91,9 +92,9 @@ class ListTabController(
                 } else {
                     ""
                 }
-                getBinding()?.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                b.tvEmptyState.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
                 if (rows.isEmpty()) {
-                    getBinding()?.tvEmptyState.text = emptyText
+                    b.tvEmptyState.text = emptyText
                 }
 
                 val entry = TabListCache(
@@ -115,6 +116,7 @@ class ListTabController(
     }
 
     fun loadMoreListChunk() {
+        val b = getBinding() ?: return
         val activeSession = getSession() ?: return
         val genSnapshot = getQueryGeneration()
         val tabSnapshot = ReStudioStore.currentTab
@@ -240,7 +242,8 @@ class ListTabController(
     }
 
     fun updateStatusLabel(tab: Tab, total: Int) {
-        getBinding()?.tvResultStatus.text = when (tab) {
+        val b = getBinding() ?: return
+        b.tvResultStatus.text = when (tab) {
             Tab.SECTIONS -> "$total sections • tap executable section to disassemble"
             Tab.STRINGS -> "$total strings • tap to find xrefs"
             Tab.FUNCTIONS -> "$total functions • tap to follow flow & disasm"

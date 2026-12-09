@@ -291,6 +291,8 @@ class ReStudioFragment : Fragment() {
             loadPseudo = { va, title -> pseudoController.loadOrRestore(va, title) },
             populateDrawer = { kind -> populateFlowDrawer(kind) },
             updateNavButtons = { updateNavButtonsUi() },
+            setLoading = { setLoading(it) },
+            restoreScroll = { pos, off -> restoreContentScroll(pos, off) },
         )
     }
 
