@@ -278,7 +278,7 @@ where
                 base,
                 "vldr" | "vstr" | "vmov" | "vadd" | "vsub" | "vmul" | "vdiv" | "vmla" | "vmls"
                     | "vcvt" | "vcmp" | "vcmpe" | "vmovgt" | "vmovge" | "vmovlt" | "vmovle"
-                    | "vmoveq" | "vmovne"
+                    | "vmoveq" | "vmovne" | "vmrs"
             );
         if !is_vfp {
             return None;
@@ -286,6 +286,17 @@ where
         let fp_op = |tok: &str| -> Option<Expr> {
             parse_arm_fp_reg(tok).map(|(r, bits)| fp_read_expr(fp_versions, r, bits))
         };
+        if base == "vmrs" {
+            // `vmrs apsr_nzcv, fpscr` copies FPSCR flags into APSR;
+            // the preceding vcmp already recorded them in last_cmp.
+            if ops
+                .first()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("apsr"))
+            {
+                return Some(true);
+            }
+            return Some(false);
+        }
         if base == "vldr" || base == "vstr" {
             if ops.len() >= 2 {
                 if let Some(mem) = insn.mem_op {
@@ -410,7 +421,15 @@ where
                     if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
                         let ty = ValType::from_fp_width(fb / 8);
                         let src = if sk == "s32" || sk == "u32" {
-                            arm_operand_expr(ops[1], insn, regs_read).map(|e| {
+                            // Capstone reports the GP source in the FP
+                            // bank (`vcvt.f64.s32 d17, s0` for source r0).
+                            let gpr = arm_operand_expr(ops[1], insn, regs_read).or_else(|| {
+                                parse_arm_fp_reg(ops[1]).map(|(r, _)| Expr::Reg {
+                                    reg: arm_ir_reg(r),
+                                    bits: 32,
+                                })
+                            });
+                            gpr.map(|e| {
                                 Expr::Unary(
                                     if fb >= 64 {
                                         UnaryOp::Scvtf64
