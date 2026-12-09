@@ -1,5 +1,7 @@
 package com.zapp.app.re
 
+import com.zapp.app.R
+
 /** Row context-action menus (open/decompile/xrefs/copy/hex) for list and disassembly rows. */
 class ContextActionsController(
     private val listDialog: ReListDialogController,
