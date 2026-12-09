@@ -405,7 +405,6 @@ class HexEditorActivity : AppCompatActivity() {
         }
     }
 
-    // ---- APK container mode ----
     private fun showPasteMenu() {
         val labels = listOf(
             "Paste from Hex Text",

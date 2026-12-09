@@ -43,6 +43,9 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
   AI tools, theme customization, DocumentsProvider.
 - `res/layout`, `res/drawable`, `res/values` — layouts, Material vector
   icons, strings/colors/theme.
+- Oversized files were split by responsibility into small modules (pure
+  refactor, no behavior change); see "File size and structure rules" in
+  `AGENTS.md`.
 
 ## Rules
 

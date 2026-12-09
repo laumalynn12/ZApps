@@ -90,13 +90,17 @@ Focused tests:
   process singleton `ReStudioStore`, terminal sessions in the foreground `TerminalService`
   (lazy-started on first Terminal open, max 8). Don't assume fragment lifecycle resets state.
   Extracted controllers follow one pattern — `PseudoTabController`, `ReMcpTabController`,
-  `TerminalThemeController`: constructor takes `fragment` + a `getBinding` lambda (+ callback
+  `TerminalThemeController`, `GraphTabController`, `FlowDrawerController`, `ListTabController`,
+  `DisasmLoaderController`, `TabChromeController`, `RowClickController`, `NavController`,
+  `LibraryOpenController`, `GotoDialogController`, `ContextActionsController`,
+  `ReListDialogController`: constructor takes `fragment` + a `getBinding` lambda (+ callback
   lambdas). Reuse it instead of growing the god fragments (`ReStudioFragment`, `TerminalFragment`).
 - Intent routing in `MainActivity.handleExternalOpen`: `.so/.elf/.apk` → RE Studio, anything
   else → hex editor. External files arrive via `/proc/self/fd` descriptors or real paths —
   dumper and RE Studio both depend on that, since SAF grants often have no readable path.
 - RE Studio's Kotlin↔Rust data plane is **tab-separated strings**: Rust `*_tsv()` in
-  `r2sr/src/analysis/session.rs` ↔ column-index parsers in `re/ReModels.kt` (`ReTsvParser`).
+  `r2sr/src/analysis/session/` (`summary.rs`, `functions.rs`, `symbols.rs`, `inspect.rs`,
+  `lookup.rs`) ↔ column-index parsers in `re/ReModels.kt` (`ReTsvParser`).
   Change the format on both sides together (and its tests on both sides); Rust must sanitize
   tab/newline out of names/strings or Kotlin rows corrupt silently.
 - `com.termux.*` (`app/src/main/java/com/termux/`) is vendored upstream Java (terminal
@@ -104,7 +108,7 @@ Focused tests:
   Its `JNI.java` deliberately has **no** `loadLibrary`: `libTools.so` must already be loaded
   (via `NativeTools`/`ReEngineNative` init or `TerminalService.ensureNativeLoaded`) before
   the first terminal session, or PTY calls fail.
-- DWARF support lives in `r2sr/src/binary/dwarf.rs` (v2–v5: CUs, subprograms, line programs,
+- DWARF support lives in `r2sr/src/binary/dwarf/` (v2–v5: CUs, subprograms, line programs,
   `.debug_ranges`/`.debug_rnglists`); session parses lazily via `dwarf_info()` and exposes
   `dwarf_summary_tsv`/`query_dwarf_functions_tsv`/`lookup_dwarf_line_tsv`. Subprogram names and
   declaration locations resolve recursively through `DW_AT_specification`/`DW_AT_abstract_origin`
@@ -114,7 +118,7 @@ Focused tests:
   `file:line:col` comment when the DWARF line changes. Compressed `.zdebug_*` sections are not
   decompressed. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
   step + `.github/scripts/dwarf_compare.py`) against `llvm-dwarfdump` on CI-generated `-g`
-  fixtures and on the `bench-assets` release binary; synthetic unit tests are in `dwarf.rs`.
+  fixtures and on the `bench-assets` release binary; synthetic unit tests are in `dwarf/tests.rs`.
 - `ZappDocumentsProvider` must honor the caller's `projection` in
   `queryDocument`/`queryChildDocuments`/`querySearchDocuments`/`queryRoots` and write row
   values in the requested column order. Rigid clients (MT Manager) read columns by requested
@@ -130,6 +134,19 @@ Focused tests:
 - Signing secrets: anti-split/inject default to the bundled `assets/testkey.p12`
   (password `android`, in `ApkSigningHelper`). Passwords created via `KeystoreStore` sit in
   plaintext SharedPreferences (existing debt) — never log passwords or key material.
+
+## File size and structure rules
+
+- Soft limit 500 lines per file: above it, no new logic goes into the file; put it in a new file.
+- Hard limit 800 lines: the file must be split by responsibility as soon as it is touched.
+- Functions over ~80 lines must be broken into helpers.
+- One file, one responsibility. If a name needs "and", split it.
+- Rust: `foo/mod.rs` + submodules with `pub use` re-exports. Kotlin: controllers with the
+  `fragment + getBinding` pattern.
+- Splitting is move-only: never rename JNI, proguard-kept, or TSV-coupled symbols.
+- Exceptions: vendored `com.termux.*`, generated files, static data tables.
+- Comments minimal, English only, no separator lines. All repo text stays English.
+- No local builds in this environment: verify through GitHub CI.
 
 ## Project rules (from README — preserve)
 

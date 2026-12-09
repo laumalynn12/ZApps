@@ -52,7 +52,6 @@ object HexGen {
         }
     }
 
-    // ---- ARM64 ----
 
     private fun movChunks32(rd: Int, value: Int): List<Int> {
         val out = ArrayList<Int>(2)
@@ -102,7 +101,6 @@ object HexGen {
         return out
     }
 
-    // ---- ARMv7 (ARM mode) ----
 
     private fun movwMovt(rd: Int, value: Int): List<Int> {
         val low = value and 0xFFFF
