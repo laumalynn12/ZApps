@@ -94,6 +94,14 @@ impl ElfBinary {
                 }
             }
         }
+        self.map_ibt_plt_by_order(
+            data,
+            dynsym_str_bytes,
+            dynsym_name_offs,
+            &mut plt_by_va,
+            &mut plt_syms,
+            &mut plt_owned,
+        );
         (plt_by_va, plt_syms, plt_owned)
     }
 
@@ -375,6 +383,106 @@ impl ElfBinary {
                     }
                 }
             }
+        }
+    }
+
+    /// IBT `.plt` entries (`endbr64; push $idx; jmp PLT0`) carry no
+    /// `jmp *got` stub to scan; the linker allocates them in `.rela.plt`
+    /// order, so the i-th `endbr64` past PLT0 names the i-th JUMP_SLOT.
+    fn map_ibt_plt_by_order(
+        &self,
+        data: &[u8],
+        dynsym_str_bytes: &[u8],
+        dynsym_name_offs: &[u32],
+        plt_by_va: &mut HashMap<u64, String>,
+        plt_syms: &mut Vec<SymbolInfo>,
+        plt_owned: &mut Vec<String>,
+    ) {
+        if !matches!(self.arch, Arch::X86_64 | Arch::X86) {
+            return;
+        }
+        let Some(plt) = self.section_by_name(".plt") else {
+            return;
+        };
+        let Some(plt_bytes) = slice_range(data, plt.offset, plt.size) else {
+            return;
+        };
+        let endbr: &[u8] = if self.arch == Arch::X86_64 {
+            &[0xF3, 0x0F, 0x1E, 0xFA]
+        } else {
+            &[0xF3, 0x0F, 0x1E, 0xFB]
+        };
+        let mut stubs: Vec<u64> = Vec::new();
+        let mut pos = 0usize;
+        while pos + 4 <= plt_bytes.len() {
+            if &plt_bytes[pos..pos + 4] == endbr {
+                stubs.push(plt.addr + pos as u64);
+                pos += 4;
+            } else {
+                pos += 1;
+            }
+        }
+        if stubs.len() < 2 {
+            return;
+        }
+        stubs.remove(0); // PLT0
+        let rel_sec = self
+            .sections
+            .iter()
+            .find(|s| s.name.contains("plt") && (s.sh_type == SHT_RELA || s.sh_type == SHT_REL));
+        let Some(rel_sec) = rel_sec else { return };
+        let Some(rel_bytes) = slice_range(data, rel_sec.offset, rel_sec.size) else {
+            return;
+        };
+        let is_rela = rel_sec.sh_type == SHT_RELA;
+        let stride = if self.is_64 {
+            if is_rela { 24 } else { 16 }
+        } else if is_rela {
+            12
+        } else {
+            8
+        };
+        let mut order: Vec<usize> = Vec::new();
+        let mut off = 0usize;
+        while off + stride <= rel_bytes.len() {
+            let (r_type, sym_idx) = if self.is_64 {
+                let info = read_u64(rel_bytes, off + 8, self.is_le).unwrap_or(0);
+                ((info & 0xFFFF_FFFF) as u32, (info >> 32) as usize)
+            } else {
+                let info = read_u32(rel_bytes, off + 4, self.is_le).unwrap_or(0);
+                (info & 0xFF, (info >> 8) as usize)
+            };
+            if r_type == 7 {
+                order.push(sym_idx);
+            }
+            off += stride;
+        }
+        for (i, &sym_idx) in order.iter().enumerate() {
+            let Some(&stub_va) = stubs.get(i) else { break };
+            if plt_by_va.contains_key(&stub_va) {
+                continue;
+            }
+            let Some(&str_off) = dynsym_name_offs.get(sym_idx) else {
+                continue;
+            };
+            let sym_name = read_cstr_cow(dynsym_str_bytes, str_off as usize);
+            if sym_name.is_empty() {
+                continue;
+            }
+            let label = format!("{sym_name}@plt");
+            let owned_idx = plt_owned.len() as u64;
+            let name_len = label.len() as u32;
+            plt_by_va.insert(stub_va, label.clone());
+            plt_owned.push(label);
+            plt_syms.push(SymbolInfo {
+                va: stub_va,
+                size: 16,
+                name_off: OWNED_SYM_FLAG | owned_idx,
+                name_len,
+                sym_type: 2,
+                bind: 1,
+                kind: SymbolKind::PltStub,
+            });
         }
     }
 
