@@ -10,7 +10,7 @@ object HexGen {
     enum class Kind { INT, LONG, FLOAT, DOUBLE, BOOL, NOP, RET }
 
     private const val A64_RET = 0xD65F03C0.toInt()
-    private const val A64_NOP = 0xD503201F
+    private const val A64_NOP = 0xD503201F.toInt()
     private const val A32_BXLR = 0xE12FFF1E.toInt()
     private const val A32_NOP = 0xE320F000.toInt()
 
