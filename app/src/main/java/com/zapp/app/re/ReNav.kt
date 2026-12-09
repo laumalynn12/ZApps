@@ -6,6 +6,7 @@ import android.os.Handler
 import android.widget.Toast
 import androidx.core.net.toUri
 import com.zapp.app.hex.ui.editor.HexEditorActivity
+import java.io.File
 import java.util.Locale
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.FragmentReStudioBinding
@@ -217,7 +218,7 @@ class NavController(
         intent.addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         )
-        startActivity(intent)
+        fragment.startActivity(intent)
     }
 
     fun openInHex(offset: Long) {
