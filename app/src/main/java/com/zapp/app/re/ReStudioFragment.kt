@@ -435,6 +435,8 @@ class ReStudioFragment : Fragment() {
             launchPicker = { pickFileLauncher.launch(arrayOf("*/*")) },
             navigateCb = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
             showMcpDialog = { mcpController.showMcpServerDialog() },
+            toggleMcpQuick = { mcpController.toggleMcpQuick() },
+            getUpdatingSearchText = { isUpdatingSearchText },
         )
     }
 

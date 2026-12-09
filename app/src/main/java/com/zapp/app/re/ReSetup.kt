@@ -2,6 +2,8 @@ package com.zapp.app.re
 
 import android.os.Handler
 import android.text.Editable
+import android.view.inputmethod.EditorInfo
+import android.view.KeyEvent
 import android.text.TextWatcher
 import android.view.View
 import androidx.fragment.app.Fragment
@@ -37,6 +39,8 @@ class SetupController(
     private val launchPicker: () -> Unit,
     private val navigateCb: (startVa: Long, highlightVa: Long, label: String, pushHistory: Boolean) -> Unit,
     private val showMcpDialog: () -> Unit,
+    private val toggleMcpQuick: () -> Unit,
+    private val getUpdatingSearchText: () -> Boolean,
 ) {
     fun setupInfiniteScroll(lm: LinearLayoutManager) {
         val b = getBinding() ?: return
@@ -65,7 +69,7 @@ class SetupController(
             showMcpDialog()
         }
         b.btnMcpToggle.setOnLongClickListener {
-            mcpController.toggleMcpQuick()
+            toggleMcpQuick()
             true
         }
     }
@@ -93,8 +97,8 @@ class SetupController(
             override fun afterTextChanged(s: Editable?) {
                 val nextQuery = s?.toString().orEmpty()
                 b.btnClearSearch.visibility = if (nextQuery.isEmpty()) View.GONE else View.VISIBLE
-                if (isUpdatingSearchText) return
-                if (nextQuery == getSearchQuery()) return
+                if (getUpdatingSearchText()) return
+                if (nextQuery == getSearchQuery(ReStudioStore.currentTab)) return
                 ReStudioStore.tabQueries[ReStudioStore.currentTab] = nextQuery
                 mainHandler.removeCallbacks(getSearchRunnable())
                 mainHandler.postDelayed(getSearchRunnable(), 220L)
@@ -110,7 +114,7 @@ class SetupController(
                 if (event == null || event.action == KeyEvent.ACTION_DOWN) {
                     mainHandler.removeCallbacks(getSearchRunnable())
                     val q = b.etSearch.text?.toString().orEmpty()
-                    val needsRefresh = q != getSearchQuery() || tabListCache[ReStudioStore.currentTab]?.query != q
+                    val needsRefresh = q != getSearchQuery(ReStudioStore.currentTab) || ReStudioStore.tabListCache[ReStudioStore.currentTab]?.query != q
                     if (needsRefresh) {
                         ReStudioStore.tabQueries[ReStudioStore.currentTab] = q
                         invalidateCacheCb(ReStudioStore.currentTab)
