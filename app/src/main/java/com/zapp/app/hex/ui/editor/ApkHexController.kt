@@ -106,7 +106,7 @@ class ApkHexController(
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        (window.decorView as? ViewGroup)?.addView(
+        (activity.window.decorView as? ViewGroup)?.addView(
             container,
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -202,7 +202,7 @@ class ApkHexController(
         scroller.addView(listLayout)
         scroller.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            (resources.displayMetrics.heightPixels * 0.55).toInt(),
+            (activity.resources.displayMetrics.heightPixels * 0.55).toInt(),
         )
         container.addView(scroller)
 
@@ -229,7 +229,7 @@ class ApkHexController(
             row.gravity = Gravity.CENTER_VERTICAL
             row.setPadding(dp(8), dp(10), dp(8), dp(10))
             val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+            activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
             row.background = ContextCompat.getDrawable(activity, out.resourceId)
 
             val texts = LinearLayout(activity)
@@ -415,14 +415,14 @@ class ApkHexController(
         val filter = IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply {
             addDataScheme("package")
         }
-        registerReceiver(packageRemovedReceiver, filter)
+        activity.registerReceiver(packageRemovedReceiver, filter)
         packageReceiverRegistered = true
     }
 
     private fun unregisterPackageReceiver() {
         if (!packageReceiverRegistered) return
         try {
-            unregisterReceiver(packageRemovedReceiver)
+            activity.unregisterReceiver(packageRemovedReceiver)
         } catch (_: Exception) {
         }
         packageReceiverRegistered = false
@@ -439,7 +439,7 @@ class ApkHexController(
     }
 
     private fun dp(value: Int): Int =
-        (value * activity.resources.displayMetrics.density).toInt()
+        (value * activity.activity.resources.displayMetrics.density).toInt()
 
     private fun toast(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()

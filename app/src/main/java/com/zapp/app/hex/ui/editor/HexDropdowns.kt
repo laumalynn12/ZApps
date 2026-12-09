@@ -73,7 +73,7 @@ class HexDropdowns(
             rowLayout.gravity = Gravity.CENTER_VERTICAL
             rowLayout.setPadding(dp(12), dp(11), dp(12), dp(11))
             val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+            activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
             rowLayout.setBackgroundResource(out.resourceId)
             val iconView = ImageView(activity)
             iconView.setImageResource(icons[i])
@@ -131,7 +131,7 @@ class HexDropdowns(
             textView.setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             textView.setPadding(dp(12), dp(11), dp(12), dp(11))
             val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+            activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
             textView.setBackgroundResource(out.resourceId)
             textView.setOnClickListener {
                 popup.dismiss()
@@ -164,5 +164,5 @@ class HexDropdowns(
 
 
     private fun dp(value: Int): Int =
-        (value * activity.resources.displayMetrics.density).toInt()
+        (value * activity.activity.resources.displayMetrics.density).toInt()
 }
