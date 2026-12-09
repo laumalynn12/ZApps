@@ -4,7 +4,10 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
 
 ## Features
 
-- Dashboard, IL2CPP dumper, anti-split merger, library injector, hex editor,
+- Dashboard, IL2CPP dumper, anti-split merger, library injector, hex editor
+  (with a Hex Gen tool: overflow menu → generates ARMv7/ARM64 return-value,
+  NOP, and RET hex patch codes for Int/Long/Float/Double/Bool, copyable to
+  the clipboard),
   RE Studio (ELF browser/disassembler/decompiler with C-like pseudo-code
   for AArch64, ARM32/Thumb, and x86-64; disassembly and pseudo-code
   accuracy measured against radare2 in the manual `r2-compare` workflow).

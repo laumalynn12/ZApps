@@ -1,5 +1,7 @@
 package com.zapp.app.hex.ui.editor
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -13,6 +15,8 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.ImageView
 import android.widget.PopupWindow
 import android.widget.ScrollView
@@ -29,6 +33,7 @@ import com.zapp.app.hex.data.FileByteSource
 import com.zapp.app.hex.data.HexDocument
 import com.zapp.app.databinding.ActivityHexEditorBinding
 import com.zapp.app.databinding.DialogGotoBinding
+import com.zapp.app.databinding.DialogHexGenBinding
 import com.zapp.app.databinding.DialogInputTextBinding
 import java.io.File
 import java.nio.ByteBuffer
@@ -300,8 +305,8 @@ class HexEditorActivity : AppCompatActivity() {
     private var menuAnchor: View? = null
 
     private fun showMainMenu() {
-        val icons = listOf(R.drawable.ic_search, R.drawable.ic_eye, R.drawable.ic_goto, R.drawable.ic_paste, R.drawable.ic_exit)
-        val labels = listOf("Search", "Inspector", "Goto...", "Paste from...", "Exit")
+        val icons = listOf(R.drawable.ic_search, R.drawable.ic_eye, R.drawable.ic_goto, R.drawable.ic_paste, R.drawable.ic_hex_gen, R.drawable.ic_exit)
+        val labels = listOf("Search", "Inspector", "Goto...", "Paste from...", "Hex Gen", "Exit")
         showMenuDialog(icons, labels) { index ->
             when (index) {
                 0 -> binding.panelContainer.openPanel(binding.panelSearch, true)
@@ -311,9 +316,90 @@ class HexEditorActivity : AppCompatActivity() {
                 }
                 2 -> showGotoDialog()
                 3 -> showPasteMenu()
-                4 -> requestExit()
+                4 -> showHexGenDialog()
+                5 -> requestExit()
             }
         }
+    }
+
+    private fun showHexGenDialog() {
+        val genBinding = DialogHexGenBinding.inflate(layoutInflater)
+        val dialog = AlertDialog.Builder(this)
+            .setView(genBinding.root)
+            .create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val kinds = HexGen.Kind.values()
+        genBinding.spKind.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            HexGen.kindLabels(),
+        )
+
+        fun currentArch(): HexGen.Arch =
+            if (genBinding.rbArmv7.isChecked) HexGen.Arch.ARMV7 else HexGen.Arch.ARM64
+
+        fun currentKind(): HexGen.Kind = kinds[genBinding.spKind.selectedItemPosition.coerceIn(0, kinds.lastIndex)]
+
+        fun runGenerate() {
+            val kind = currentKind()
+            val result = HexGen.generate(
+                currentArch(),
+                kind,
+                genBinding.etValue.text.toString(),
+                genBinding.rbTrue.isChecked,
+            )
+            genBinding.tvResult.text = result ?: "Invalid value"
+            genBinding.tvResult.tag = result
+        }
+
+        fun applyKindVisibility() {
+            val kind = currentKind()
+            when (kind) {
+                HexGen.Kind.BOOL -> {
+                    genBinding.etValue.visibility = View.GONE
+                    genBinding.rgBool.visibility = View.VISIBLE
+                    genBinding.btnGenerate.visibility = View.VISIBLE
+                }
+                HexGen.Kind.NOP, HexGen.Kind.RET -> {
+                    genBinding.etValue.visibility = View.GONE
+                    genBinding.rgBool.visibility = View.GONE
+                    genBinding.btnGenerate.visibility = View.GONE
+                    runGenerate()
+                }
+                else -> {
+                    genBinding.etValue.visibility = View.VISIBLE
+                    genBinding.rgBool.visibility = View.GONE
+                    genBinding.btnGenerate.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        genBinding.spKind.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                applyKindVisibility()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        genBinding.rgArch.setOnCheckedChangeListener { _, _ ->
+            if (currentKind() == HexGen.Kind.NOP || currentKind() == HexGen.Kind.RET) runGenerate()
+        }
+        genBinding.btnGenerate.setOnClickListener { runGenerate() }
+        genBinding.btnGenCopy.setOnClickListener {
+            val result = genBinding.tvResult.tag as? String
+            if (result.isNullOrEmpty()) {
+                Toast.makeText(this, "Nothing to copy - generate first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("hex", result))
+            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+        }
+        genBinding.btnGenClose.setOnClickListener { dialog.dismiss() }
+
+        applyKindVisibility()
+        dialog.show()
     }
 
     private fun showPasteMenu() {
