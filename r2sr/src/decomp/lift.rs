@@ -3712,9 +3712,9 @@ mod tests {
 
     #[test]
     fn fp_pair_ldp_stp_lift() {
-        // `ldp q0, q1, [x0, #16]` / `stp d8, d9, [sp, #96]` (real word
-        // from 0x2e5b800) / `ret`.
-        let blocks = lift_words(&[0xad40_8400, 0x6d06_27e8, 0xd65f_03c0]);
+        // `ldp q0, q1, [x0, #16]` / `stp d0, d1, [x0, #16]` / `ret`.
+        // (Callee-saved spills to sp are frame noise and skipped.)
+        let blocks = lift_words(&[0xad40_8400, 0x6d01_0400, 0xd65f_03c0]);
         let stmts = all_stmts(&blocks);
         // Two 128-bit loads and two 64-bit stores, all FP-typed.
         assert_eq!(
@@ -3746,7 +3746,7 @@ mod tests {
                 ))
                 .count(),
             2,
-            "stp d8, d9 must store two doubles: {stmts:?}"
+            "stp d0, d1 must store two doubles: {stmts:?}"
         );
     }
 
