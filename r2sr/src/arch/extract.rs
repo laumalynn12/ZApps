@@ -36,7 +36,7 @@ pub(super) fn extract_decoded(
     let operands_raw = insn.op_str().unwrap_or("").to_string();
     // Capstone spells r11 as `fp`; LLVM spells it `r11`. Display only:
     // `parse_arm_reg` maps both spellings to the same IR register.
-    let operands = if matches!(arch, Arch::Arm32) {
+    let operands = if matches!(arch, Arch::Arm) {
         arm_fp_to_r11(&operands_raw)
     } else {
         operands_raw
