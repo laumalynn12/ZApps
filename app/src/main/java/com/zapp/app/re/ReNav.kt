@@ -41,7 +41,7 @@ class NavController(
         hideKeyboard()
         removeSearchCallbacks()
         saveScrollCb()
-        val sameTarget = ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.ReStudioStore.xrefTargetVa == targetVa
+        val sameTarget = ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.xrefTargetVa == targetVa
         ReStudioStore.xrefTargetVa = targetVa
         ReStudioStore.xrefTargetLabel = label
         incQueryGeneration()
