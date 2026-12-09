@@ -109,7 +109,7 @@ class ListTabController(
                 )
                 ReStudioStore.tabListCache[tabSnapshot] = entry
                 if (tabSnapshot == Tab.XREFS && xTargetSnapshot != 0L) {
-                    xrefHistoryCache[xTargetSnapshot] = entry
+                    ReStudioStore.xrefHistoryCache[xTargetSnapshot] = entry
                 }
             }
         }
@@ -139,8 +139,8 @@ class ListTabController(
                     ReStudioStore.tabListCache[tabSnapshot]?.let { cached ->
                         cached.rows.addAll(moreRows)
                         cached.loadedCount = ReStudioStore.loadedCount
-                        if (tabSnapshot == Tab.XREFS && cached.ReStudioStore.xrefTargetVa != 0L) {
-                            xrefHistoryCache[cached.ReStudioStore.xrefTargetVa] = cached
+                        if (tabSnapshot == Tab.XREFS && cached.xrefTargetVa != 0L) {
+                            ReStudioStore.xrefHistoryCache[cached.xrefTargetVa] = cached
                         }
                     }
                 }
@@ -172,7 +172,7 @@ class ListTabController(
                     tag = if (isExec) TAG_EXEC_SECTION else TAG_DATA_SECTION,
                 )
             }
-            res.ReStudioStore.totalCount to rows
+            res.totalCount to rows
         }
         Tab.STRINGS -> {
             val res = activeSession.queryStrings(query, offset, LIST_CHUNK_SIZE)
@@ -187,7 +187,7 @@ class ListTabController(
                     tag = TAG_STRING,
                 )
             }
-            res.ReStudioStore.totalCount to rows
+            res.totalCount to rows
         }
         Tab.FUNCTIONS -> {
             val res = activeSession.queryFunctions(query, fFilter, offset, LIST_CHUNK_SIZE)
@@ -202,7 +202,7 @@ class ListTabController(
                     tag = TAG_FUNCTION,
                 )
             }
-            res.ReStudioStore.totalCount to rows
+            res.totalCount to rows
         }
         Tab.SYMBOLS -> {
             val res = activeSession.querySymbols(query, sFilter, offset, LIST_CHUNK_SIZE)
@@ -221,7 +221,7 @@ class ListTabController(
                     tag = if (sym.kind == "Export") TAG_EXPORT_SYMBOL else TAG_IMPORT_SYMBOL,
                 )
             }
-            res.ReStudioStore.totalCount to rows
+            res.totalCount to rows
         }
         Tab.XREFS -> {
             val res = activeSession.findXrefsTo(xTarget)
@@ -236,7 +236,7 @@ class ListTabController(
                     tag = TAG_XREF,
                 )
             }
-            res.ReStudioStore.totalCount to rows
+            res.totalCount to rows
         }
         Tab.DISASM -> 0 to emptyList()
     }

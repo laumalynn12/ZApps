@@ -1478,7 +1478,6 @@ class ReStudioFragment : Fragment() {
         tab == Tab.STRINGS || tab == Tab.FUNCTIONS || tab == Tab.SYMBOLS
 
     companion object {
-        private const val LIST_CHUNK_SIZE = 200
 
         private const val STATE_CACHED_PATH = "re_cached_path"
         private const val STATE_DISPLAY_NAME = "re_display_name"

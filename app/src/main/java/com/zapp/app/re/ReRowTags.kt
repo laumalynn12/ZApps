@@ -1,5 +1,6 @@
 package com.zapp.app.re
 
+internal const val LIST_CHUNK_SIZE = 200
 internal const val DISASM_CHUNK_INSNS = 160
 internal const val SCROLL_PREFETCH_THRESHOLD = 30
 
