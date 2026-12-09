@@ -379,6 +379,7 @@ where
     // calls (`blr`/`br` through the object's own vptr). `None` when the
     // function has no class (free function / `sub_XXX`).
     let this_vtable = vtable_va_for_this(data, elf, &cfg.func_name);
+    let arg_vtables = arg_vtables_for_function(data, elf, &cfg.func_name, this_vtable);
 
     while let Some(bid) = queue.pop_front() {
         if visits[bid] >= max_visits_per_block {
@@ -406,6 +407,7 @@ where
                 &get_sym,
                 &mut access_map,
                 this_vtable,
+                &arg_vtables,
                 is_switch_br,
             );
             if let Some(cs) = calls_here {
@@ -493,6 +495,78 @@ fn vtable_va_for_this(data: &[u8], elf: &ElfBinary, func_name: &str) -> Option<u
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Vtable VA per argument register, for resolving virtual calls on
+/// non-`this` parameters (`a2->TakeDamage(...)`) whose class is known
+/// from the demangled signature (`ActorEnteredVolume(AActor*)`).
+/// Slot 0 is the `this` vtable already computed by the caller; for
+/// free functions parameters map directly onto argument registers.
+fn arg_vtables_for_function(
+    data: &[u8],
+    elf: &ElfBinary,
+    func_name: &str,
+    this_vtable: Option<u64>,
+) -> Vec<Option<u64>> {
+    let mut out = vec![None; 8];
+    out[0] = this_vtable;
+    let Some(open) = func_name.find('(') else {
+        return out;
+    };
+    let Some(close) = func_name.rfind(')') else {
+        return out;
+    };
+    if close <= open {
+        return out;
+    }
+    let params_str = &func_name[open + 1..close];
+    if params_str.trim().is_empty() || params_str.trim() == "void" {
+        return out;
+    }
+    // Split on top-level commas (angle/paren aware for templates).
+    let mut params: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in params_str.char_indices() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                params.push(params_str[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    params.push(params_str[start..].trim().to_string());
+    let is_method = func_name[..open].contains("::");
+    for (i, p) in params.iter().enumerate() {
+        let arg = if is_method { i + 1 } else { i };
+        if arg == 0 || arg >= out.len() {
+            continue;
+        }
+        let ty = p
+            .trim()
+            .trim_start_matches("const ")
+            .trim_end_matches(['*', '&'])
+            .trim()
+            .trim_start_matches("const ")
+            .trim_end_matches(['*', '&'])
+            .trim();
+        // Try the full type text, then strip namespace prefixes.
+        let mut cand = ty;
+        loop {
+            if let Some(z) = elf.vtable_va_for_class(data, cand) {
+                out[arg] = Some(z);
+                break;
+            }
+            match cand.rfind("::") {
+                Some(pos) => cand = &cand[pos + 2..],
+                None => break,
+            }
+        }
+    }
+    out
+}
+
 fn step_instruction<'a, FStr, FSym>(
     data: &[u8],
     elf: &ElfBinary,
@@ -504,6 +578,7 @@ fn step_instruction<'a, FStr, FSym>(
     get_sym: &FSym,
     access_map: &mut BTreeMap<u64, StructAccess>,
     this_vtable: Option<u64>,
+    arg_vtables: &[Option<u64>],
     is_switch_br: bool,
 ) -> Option<CallSiteAnalysis>
 where
@@ -540,6 +615,7 @@ where
             get_str,
             get_sym,
             this_vtable,
+            arg_vtables,
         );
         if insn.is_call {
             match elf.arch {
@@ -981,6 +1057,7 @@ fn build_call_site<'a, FStr, FSym>(
     get_str: &FStr,
     get_sym: &FSym,
     this_vtable: Option<u64>,
+    arg_vtables: &[Option<u64>],
 ) -> CallSiteAnalysis
 where
     FStr: Fn(u64) -> Option<&'a StringEntry>,
@@ -1038,23 +1115,30 @@ where
                 vptr_off,
                 slot_off,
             } => {
-                // A virtual call through `this`'s own vptr: the object's
-                // static type is the containing class, so the vptr is that
-                // class's `_ZTV` and the slot resolves through the
-                // RELATIVE relocations (whose addends are the only copy of
-                // the values — the raw `.data.rel.ro` qwords are 0).
-                let resolved = if base_arg == 0 && vptr_off == 0 {
-                    this_vtable.and_then(|zvt| {
-                        // `_ZTV` symbols point at the vtable header
-                        // (offset-to-top + RTTI, 0x10 bytes); object
-                        // vptrs address the first function slot, and
-                        // `slot_off` is measured from the vptr.
-                        let slot_va = zvt.wrapping_add(slot_off as u64).wrapping_add(0x10);
-                        elf.relocs(data).relocated_value(slot_va)
-                    })
+                // A virtual call through an object's own vptr: the
+                // object's static type is either the containing class
+                // (`this`) or a parameter class from the demangled
+                // signature, so the vptr is that class's `_ZTV` and the
+                // slot resolves through the RELATIVE relocations (whose
+                // addends are the only copy of the values — the raw
+                // `.data.rel.ro` qwords are 0).
+                let zvt = if vptr_off == 0 {
+                    if base_arg == 0 {
+                        this_vtable
+                    } else {
+                        arg_vtables.get(base_arg as usize).copied().flatten()
+                    }
                 } else {
                     None
                 };
+                let resolved = zvt.and_then(|zvt| {
+                    // `_ZTV` symbols point at the vtable header
+                    // (offset-to-top + RTTI, 0x10 bytes); object
+                    // vptrs address the first function slot, and
+                    // `slot_off` is measured from the vptr.
+                    let slot_va = zvt.wrapping_add(slot_off as u64).wrapping_add(0x10);
+                    elf.relocs(data).relocated_value(slot_va)
+                });
                 if let Some(target) = resolved {
                     let lbl = resolve_va_name(data, elf, funcs, get_str, get_sym, target)
                         .unwrap_or_else(|| format!("0x{target:X}"));

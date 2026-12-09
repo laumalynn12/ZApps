@@ -164,7 +164,7 @@ jobs:
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
             if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x0 0x8 0x10 0x18 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
-            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable"; do
+            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume"; do
               set -- $spec
               "$PSEUDO_BIN" "$BENCH_SO" --va "$1" > "chk_$2.txt" 2>/dev/null || true
               echo "--- pseudo $2 $1 ---" >> report.md
@@ -177,6 +177,7 @@ jobs:
             grep -q "raw: (arg0+0x3B0)" chk_playanim1p.txt && echo "CHECK: FAIL playanim1p raw owner arg" >> report.md || echo "CHECK: playanim1p raw owner absent" >> report.md
             grep -qF 'asm("scvtf' chk_tick.txt && echo "CHECK: FAIL tick scvtf asm fallback" >> report.md || echo "CHECK: tick scvtf lifted" >> report.md
             grep -q "cond_ne" chk_transitionwritable.txt && echo "CHECK: FAIL transition cond_ne raw" >> report.md || echo "CHECK: transition cond_ne absent" >> report.md
+            grep -q "goto \*(" chk_killzvolume.txt && echo "CHECK: FAIL killz goto star" >> report.md || echo "CHECK: killz goto star absent" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
