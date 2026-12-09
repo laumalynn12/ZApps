@@ -66,7 +66,7 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
     s = s.lower()
     s = re.sub(r"<[^>]*>", "", s)
     s = s.split(";")[0].split(" @ ")[0].split(" //")[0]
-    s = re.sub(r"\s+#\s+-?(?:0x[0-9a-f]+|\d+)\s*$", "", s)  # rip-relative target annotation
+    s = re.sub(r"\s+#\s+.*$", "", s)  # trailing target/shuffle annotation
     s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)  # segment overrides
     s = s.replace("%", "")
     if mips:
@@ -85,6 +85,13 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
         return str(v - 4294967296) if 2147483648 <= v < 4294967296 else m.group(0)
 
     s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed32, s)
+    if mnem in ("cmp", "add", "sub", "and", "or", "xor"):
+
+        def signed8(m):
+            v = int(m.group(1))
+            return str(v - 256) if 128 <= v < 256 else m.group(0)
+
+        s = re.sub(r"(?<=, )(\d+)(?![0-9a-z_])", signed8, s)
     s = re.sub(r"\s*,\s*", ", ", s)
     s = re.sub(r"\s+", " ", s).strip()
     if mips_hex and mnem in (
