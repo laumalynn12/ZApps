@@ -82,20 +82,24 @@ object HexGen {
         return out
     }
 
-    private fun buildA64(kind: Kind, text: String, boolValue: Boolean): List<Int>? = when (kind) {
-        Kind.INT -> movChunks32(0, parseDecimalLong(text).toInt()) + A64_RET
-        Kind.LONG -> movChunks64(0, parseDecimalLong(text)) + A64_RET
-        Kind.BOOL -> movChunks64(0, if (boolValue) 1L else 0L) + A64_RET
-        Kind.FLOAT -> {
-            val bits = text.toFloat().toBits()
-            movChunks32(8, bits) + (0x1E270000 or (8 shl 5)) + A64_RET
+    private fun buildA64(kind: Kind, text: String, boolValue: Boolean): List<Int>? {
+        val boolLong: Long = if (boolValue) 1L else 0L
+        val out: List<Int> = when (kind) {
+            Kind.INT -> movChunks32(0, parseDecimalLong(text).toInt()) + A64_RET
+            Kind.LONG -> movChunks64(0, parseDecimalLong(text)) + A64_RET
+            Kind.BOOL -> movChunks64(0, boolLong) + A64_RET
+            Kind.FLOAT -> {
+                val bits = text.toFloat().toBits()
+                movChunks32(8, bits) + (0x1E270000 or (8 shl 5)) + A64_RET
+            }
+            Kind.DOUBLE -> {
+                val bits = text.toDouble().toBits()
+                movChunks64(8, bits) + (0x9E670000.toInt() or (8 shl 5)) + A64_RET
+            }
+            Kind.NOP -> listOf(A64_NOP)
+            Kind.RET -> listOf(A64_RET)
         }
-        Kind.DOUBLE -> {
-            val bits = text.toDouble().toBits()
-            movChunks64(8, bits) + (0x9E670000.toInt() or (8 shl 5)) + A64_RET
-        }
-        Kind.NOP -> listOf(A64_NOP)
-        Kind.RET -> listOf(A64_RET)
+        return out
     }
 
     // ---- ARMv7 (ARM mode) ----
