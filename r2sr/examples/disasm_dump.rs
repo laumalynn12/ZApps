@@ -1,5 +1,5 @@
 use r2sr::analysis::session::AnalysisSession;
-use r2sr::arch::decode_instruction_ex;
+use r2sr::arch::scan_instructions;
 use std::env;
 
 fn main() {
@@ -34,25 +34,25 @@ fn main() {
         for (reg_va, s_off, e_off, is_thumb) in
             session.elf.code_regions(sec.addr, start_off, end_off)
         {
-            let mut pos = s_off;
-            while pos < e_off {
-                let va = reg_va.wrapping_add((pos - s_off) as u64);
-                let dec = decode_instruction_ex(
-                    session.elf.arch,
-                    va,
-                    &session.mmap[pos..e_off],
-                    session.elf.is_le,
-                    is_thumb,
-                );
-                println!(
-                    "0x{:x}\t{}\t{}\t{}",
-                    dec.va,
-                    dec.len,
-                    dec.display_mnemonic(),
-                    dec.operands
-                );
-                pos += dec.len.max(1) as usize;
-            }
+            // Streaming scan (same path as the session) so Thumb IT-block
+            // conditions are tracked between instructions.
+            scan_instructions(
+                session.elf.arch,
+                session.elf.is_le,
+                is_thumb,
+                &session.mmap[s_off..e_off],
+                reg_va,
+                |dec| {
+                    println!(
+                        "0x{:x}\t{}\t{}\t{}",
+                        dec.va,
+                        dec.len,
+                        dec.display_mnemonic(),
+                        dec.operands
+                    );
+                    true
+                },
+            );
         }
     }
 }

@@ -14,7 +14,7 @@
 //!   re-added (it is already in the table); every other candidate IS added
 //!   again even if an identical string is already present (no dedup —
 //!   `c++filt` re-adds duplicate prefixes, e.g. `_Z1fN1N1AEN1N1BES2_`).
-//! * Builtin types, `Dn` (`decltype(nullptr)`) and bare substitutions used as
+//! * Builtin types, `Dn` (`std::nullptr_t`) and bare substitutions used as
 //!   a type are NOT candidates.
 
 const MAX_OUTPUT_BYTES: usize = 4096;

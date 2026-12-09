@@ -58,7 +58,7 @@ def frac(num, den):
     return (num / den) if den else 0.0
 
 
-def norm_ops(s, mips=False):
+def norm_ops(s, mips=False, mnem="", mips_hex=False):
     """Presentational operand normalization only: annotation comments,
     <symbol> targets, whitespace, '#'/'$' immediate markers, AT&T '%'
     register prefixes, and numeral radix (0x4 vs 4 vs #4), plus 32-bit
@@ -82,7 +82,20 @@ def norm_ops(s, mips=False):
 
     s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed32, s)
     s = re.sub(r"\s*,\s*", ", ", s)
-    return re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    if mips_hex and mnem in (
+        "b", "beq", "bne", "beqz", "bnez", "bal", "jal", "j", "bgez", "bgtz",
+        "blez", "bltz", "bgezal", "bltzal", "bc1t", "bc1f", "bc1tl", "bc1fl",
+    ):
+        # GNU objdump prints MIPS branch targets as bare hex (324, 2e0);
+        # capstone prints decimal. Last operand of a branch is the target.
+        # Oracle side only: the bare token is ambiguous on its own.
+        parts = s.rsplit(", ", 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{2,}", parts[1]):
+            s = parts[0] + ", " + str(int(parts[1], 16))
+        elif re.fullmatch(r"[0-9a-f]{2,}", s):
+            s = str(int(s, 16))
+    return s
 
 
 def norm_dem(s):
@@ -331,9 +344,16 @@ def main():
         got_names = {strip_at(r[1]) for r in dump_relocs.get("GOT", []) if len(r) >= 2 and r[1]}
         plt_names = {strip_at(r[1]) for r in dump_relocs.get("PLT", []) if len(r) >= 2 and r[1]}
         if not oracle_offs:
-            hdr_lines = [ln.strip()[:160] for ln in rel_out.splitlines() if "Relocation" in ln][:3]
-            if hdr_lines:
-                report.append(f"- reloc oracle empty ({label}): " + " ;; ".join(hdr_lines))
+            rl = rel_out.splitlines()
+            sample = []
+            for idx, ln in enumerate(rl):
+                if "Relocation section" in ln:
+                    sample.append(ln.strip()[:160])
+                    sample += [x.strip()[:160] for x in rl[idx + 1:idx + 6] if x.strip()]
+                    if len(sample) >= 6:
+                        break
+            if sample:
+                report.append(f"- reloc oracle empty ({label}): " + " ;; ".join(sample[:6]))
         M.put(label, "relocs", "oracle_count", len(oracle_offs))
         M.put(label, "relocs", "r2sr_count", len(r2_slots))
         miss_offs = sorted(oracle_offs - r2_slots)[:6]
@@ -461,7 +481,7 @@ def main():
                         continue
                     if toks[i] in (".word", ".hword", ".byte", ".short", ".long"):
                         continue  # data directives, not instructions
-                    ops = norm_ops(" ".join(toks[i + 1:]), mips=("mips" in label))
+                    ops = norm_ops(" ".join(toks[i + 1:]), mips=("mips" in label), mnem=toks[i], mips_hex=("mips" in label))
                     if toks[i] in ("rep", "repz", "repe", "repne", "lock") and not ops:
                         continue  # bare prefix continuation line, not an instruction
                     insns[addr] = canon_insn(toks[i], ops)
@@ -500,7 +520,7 @@ def main():
                     except ValueError:
                         continue
                     if start <= va < stop:
-                        r2_insns[va] = canon_insn(p[2], norm_ops(p[3], mips=("mips" in label)))
+                        r2_insns[va] = canon_insn(p[2], norm_ops(p[3], mips=("mips" in label), mnem=p[2]))
             common = set(ora_insns) & set(r2_insns)
             M.put(label, "disasm", "boundary_agree", frac(len(common), len(ora_insns)))
             M.put(label, "disasm", "oracle_count", len(ora_insns))

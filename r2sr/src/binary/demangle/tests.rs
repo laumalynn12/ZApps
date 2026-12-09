@@ -80,7 +80,7 @@
         );
         assert_eq!(
             demangle_symbol("_ZneI6AActor14FWeakObjectPtrEbRK14TWeakObjectPtrIT_T0_EDn"),
-            "bool operator!=<AActor, FWeakObjectPtr>(TWeakObjectPtr<AActor, FWeakObjectPtr> const&, decltype(nullptr))"
+            "bool operator!=<AActor, FWeakObjectPtr>(TWeakObjectPtr<AActor, FWeakObjectPtr> const&, std::nullptr_t)"
         );
     }
 

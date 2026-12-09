@@ -183,6 +183,9 @@ impl DecodedInsn {
             Some(cc) if (cc as usize) < SUFFIX.len()
                 && !self.mnemonic.contains('.')
                 && !self.mnemonic.starts_with('.')
+                // Capstone already suffixes most ARM32 mnemonics (`bmi`);
+                // appending again would double the condition (`bmimi`).
+                && !self.mnemonic.ends_with(SUFFIX[cc as usize])
                 // AArch64 conditional data instructions (csel & friends)
                 // already spell the condition as the last operand.
                 && !self

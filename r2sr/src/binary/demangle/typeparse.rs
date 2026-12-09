@@ -233,8 +233,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                     }
                     b'n' => {
                         self.pos += 1;
-                        // `Dn` is not a substitution candidate.
-                        "decltype(nullptr)".to_string()
+                        // `Dn` is not a substitution candidate. llvm-cxxfilt
+                        // spells it `std::nullptr_t`.
+                        "std::nullptr_t".to_string()
                     }
                     b'a' => {
                         self.pos += 1;
