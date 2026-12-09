@@ -62,7 +62,7 @@ def parse_readelf_sections(out):
         m = re.match(r"\s*\[\s*\d+\]\s+(\S*)\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+(\S*)", line)
         if m:
             name, typ, addr, off, size, es, flg = m.groups()
-            if name:
+            if name and not (typ == "NULL" and addr == "0" and size == "0"):
                 secs[name] = {
                     "type": typ,
                     "addr": int(addr, 16),
@@ -253,13 +253,18 @@ def main():
                 oracle_dem = []
             ok = 0
             tot = 0
+            dem_samples = []
             for raw, od in zip(mangled, oracle_dem):
                 if od.strip() == raw:
                     continue  # oracle cannot demangle; not counted against r2sr
                 tot += 1
                 if dem_map.get(raw, "").strip() == od.strip():
                     ok += 1
+                elif len(dem_samples) < 5:
+                    dem_samples.append(f"{raw} | oracle={od.strip()} | r2sr={dem_map.get(raw, '').strip()}")
             M.put(label, "demangle", "accuracy", frac(ok, tot))
+            for smp in dem_samples:
+                report.append(f"- demangle mismatch ({label}): {smp[:220]}")
             M.put(label, "demangle", "oracle_demangleable", tot)
 
         # ---- Relocations / GOT / PLT ----
@@ -389,11 +394,23 @@ def main():
                         r2_insns[va] = (p[2], re.sub(r"\s+", " ", p[3].strip()))
             common = set(ora_insns) & set(r2_insns)
             M.put(label, "disasm", "boundary_agree", frac(len(common), len(ora_insns)))
+            M.put(label, "disasm", "oracle_count", len(ora_insns))
+            M.put(label, "disasm", "r2sr_count", len(r2_insns))
             if common:
                 mnem_ok = sum(1 for a in common if ora_insns[a][0] == r2_insns[a][0])
                 ops_ok = sum(1 for a in common if ora_insns[a][0] == r2_insns[a][0] and ora_insns[a][1] == r2_insns[a][1])
                 M.put(label, "disasm", "mnemonic_agree", frac(mnem_ok, len(common)))
                 M.put(label, "disasm", "operand_agree", frac(ops_ok, len(common)))
+                shown = 0
+                for a in sorted(common):
+                    if ora_insns[a][0] != r2_insns[a][0] and shown < 4:
+                        report.append(f"- disasm mnemonic mismatch ({label}) @{a:#x}: oracle={ora_insns[a]} r2sr={r2_insns[a]}")
+                        shown += 1
+                shown = 0
+                for a in sorted(common):
+                    if ora_insns[a][0] == r2_insns[a][0] and ora_insns[a][1] != r2_insns[a][1] and shown < 4:
+                        report.append(f"- disasm operand mismatch ({label}) @{a:#x}: oracle={ora_insns[a]} r2sr={r2_insns[a]}")
+                        shown += 1
 
         # ---- Pseudo-code on -g C fixtures: asm fallback + source structure ----
         is_g_fixture = ("_O0" in label or "_O2" in label or "libspec" in label) and "stripped" not in label
