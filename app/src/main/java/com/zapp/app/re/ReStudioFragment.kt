@@ -225,6 +225,59 @@ class ReStudioFragment : Fragment() {
         )
     }
 
+    private val listDialogController: ReListDialogController by lazy {
+        ReListDialogController(this)
+    }
+
+    private val flowDrawerController: FlowDrawerController by lazy {
+        FlowDrawerController(
+            fragment = this,
+            worker = worker,
+            mainHandler = mainHandler,
+            getBinding = { _binding },
+            getSession = { session },
+            getFlowAdapter = { flowAdapter },
+            setLoading = { setLoading(it) },
+        )
+    }
+
+    private val gotoController: GotoDialogController by lazy {
+        GotoDialogController(
+            fragment = this,
+            worker = worker,
+            mainHandler = mainHandler,
+            getSession = { session },
+            navigate = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
+        )
+    }
+
+    private val contextActionsController: ContextActionsController by lazy {
+        ContextActionsController(
+            listDialog = listDialogController,
+            navigate = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
+            openPseudo = { va, lbl -> openPseudoFor(va, lbl) },
+            openXrefs = { va, lbl -> openXrefsForTarget(va, lbl) },
+            copy = { text, label -> copyToClipboard(text, label) },
+            openInHex = { off -> openInHex(off) },
+        )
+    }
+
+    private fun toggleFlowDrawer(kind: FlowKind) = flowDrawerController.toggle(kind)
+
+    private fun showGotoDialog() = gotoController.show()
+
+    private fun showRowContextActions(row: ReRowUi) = contextActionsController.showRow(row)
+
+    private fun showDisasmContextActions(row: DisasmRow) = contextActionsController.showDisasm(row)
+
+    private fun showCustomListDialog(
+        title: String,
+        subtitle: String,
+        options: List<ReDialogOption>,
+        onCancel: (() -> Unit)? = null,
+        onSelect: (Int) -> Unit,
+    ) = listDialogController.showCustomListDialog(title, subtitle, options, onCancel, onSelect)
+
     private var lastOpenedCachedPath: String
         get() = ReStudioStore.lastOpenedCachedPath
         set(value) { ReStudioStore.lastOpenedCachedPath = value }
@@ -1694,396 +1747,9 @@ class ReStudioFragment : Fragment() {
         }
     }
 
-    private fun toggleFlowDrawer(kind: FlowKind) {
-        if (activeFlowDrawer == kind && binding.flowDrawer.visibility == View.VISIBLE) {
-            activeFlowDrawer = null
-            binding.flowDrawer.visibility = View.GONE
-            return
-        }
-        activeFlowDrawer = kind
-        populateFlowDrawer(kind)
-    }
-
-    private fun populateFlowDrawer(kind: FlowKind) {
-        val flow = currentFlow
-        val rows = when (kind) {
-            FlowKind.CALLERS -> {
-                binding.tvFlowDrawerTitle.text = "Called By (${currentCallers.size})"
-                currentCallers.map { xr ->
-                    ReRowUi(
-                        primary = xr.label,
-                        meta = xr.kindAndOp,
-                        rightVa = xr.siteVaHex,
-                        rightSub = "caller",
-                        va = xr.siteVa,
-                        tag = TAG_FLOW_CALLER,
-                    )
-                }
-            }
-            FlowKind.CALLEES -> {
-                val list = flow?.callees.orEmpty()
-                binding.tvFlowDrawerTitle.text = "Calls To (${list.size})"
-                list.map { c ->
-                    ReRowUi(
-                        primary = c.label,
-                        meta = "${c.op} @ ${c.siteVaHex}",
-                        rightVa = c.targetVaHex,
-                        rightSub = "callee",
-                        va = c.targetVa,
-                        tag = TAG_FLOW_CALLEE,
-                    )
-                }
-            }
-            FlowKind.DATA_REFS -> {
-                val list = flow?.dataRefs.orEmpty()
-                binding.tvFlowDrawerTitle.text = "Data & String Refs (${list.size})"
-                list.map { d ->
-                    ReRowUi(
-                        primary = d.label,
-                        meta = "${d.op} @ ${d.siteVaHex}",
-                        rightVa = d.targetVaHex,
-                        rightSub = "data xrefs",
-                        va = d.siteVa,
-                        secondaryVa = d.targetVa,
-                        tag = TAG_FLOW_DATA,
-                    )
-                }
-            }
-            FlowKind.CFG_BLOCKS -> {
-                val funcKey = flow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
-                val cachedCfg = cfgInfoCache[funcKey]
-                if (cachedCfg != null) {
-                    renderCfgDrawer(cachedCfg)
-                } else {
-                    binding.tvFlowDrawerTitle.text = "CFG Blocks (loading…)"
-                    flowAdapter.submitList(emptyList())
-                    binding.flowDrawer.visibility = View.VISIBLE
-                    loadCfgForDrawer(funcKey)
-                }
-                return
-            }
-            FlowKind.DEEP_CALLS -> {
-                val funcKey = flow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
-                val cachedDf = dataflowInfoCache[funcKey]
-                if (cachedDf != null) {
-                    renderDataflowDrawer(cachedDf)
-                } else {
-                    binding.tvFlowDrawerTitle.text = "Deep Calls & Args (analyzing…)"
-                    flowAdapter.submitList(emptyList())
-                    binding.flowDrawer.visibility = View.VISIBLE
-                    loadDataflowForDrawer(funcKey)
-                }
-                return
-            }
-        }
-        flowAdapter.submitList(rows)
-        binding.flowDrawer.visibility = View.VISIBLE
-    }
-
-    private fun loadCfgForDrawer(funcKey: Long) {
-        val activeSession = session ?: return
-        if (funcKey == 0L) return
-        setLoading(true)
-        worker.execute {
-            val cfg = activeSession.inspectCfg(funcKey)
-            mainHandler.post {
-                if (!isAdded || _binding == null || session !== activeSession) return@post
-                setLoading(false)
-                if (cfg != null) {
-                    cfgInfoCache[funcKey] = cfg
-                    if (activeFlowDrawer == FlowKind.CFG_BLOCKS) {
-                        val curKey = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
-                        if (curKey == funcKey) {
-                            renderCfgDrawer(cfg)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun renderCfgDrawer(cfg: FunctionCfgInfo) {
-        val edgesByBlock = cfg.edges.groupBy { it.fromBlock }
-        val truncTag = if (cfg.truncated) " (trunc)" else ""
-        val swTag = if (cfg.switchTables > 0) " • ${cfg.switchTables} switch" else ""
-        binding.tvFlowDrawerTitle.text =
-            "CFG: ${cfg.blockCount} blocks, ${cfg.edgeCount} edges$swTag$truncTag"
-        val rows = cfg.blocks.map { blk ->
-            val outs = edgesByBlock[blk.id].orEmpty()
-            val edgeDesc = if (outs.isEmpty()) {
-                blk.tailKind
-            } else {
-                outs.take(3).joinToString(", ") { e ->
-                    if (e.toBlock >= 0) "${e.kind}->B${e.toBlock}" else "${e.kind}->${e.toVaHex}"
-                } + if (outs.size > 3) " +${outs.size - 3}" else ""
-            }
-            ReRowUi(
-                primary = "B${blk.id}  ${blk.summary}",
-                meta = "${blk.insnCount} insns • ${blk.tailKind} • $edgeDesc",
-                rightVa = blk.startVaHex,
-                rightSub = blk.endVaHex,
-                va = blk.startVa,
-                tag = TAG_FLOW_BLOCK,
-            )
-        }
-        flowAdapter.submitList(rows)
-        binding.flowDrawer.visibility = View.VISIBLE
-    }
-
-    private fun loadDataflowForDrawer(funcKey: Long) {
-        val activeSession = session ?: return
-        if (funcKey == 0L) return
-        setLoading(true)
-        worker.execute {
-            val df = activeSession.inspectDataflow(funcKey)
-            mainHandler.post {
-                if (!isAdded || _binding == null || session !== activeSession) return@post
-                setLoading(false)
-                if (df != null) {
-                    dataflowInfoCache[funcKey] = df
-                    if (activeFlowDrawer == FlowKind.DEEP_CALLS) {
-                        val curKey = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
-                        if (curKey == funcKey) {
-                            renderDataflowDrawer(df)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun renderDataflowDrawer(df: FunctionDataflowInfo) {
-        binding.tvFlowDrawerTitle.text =
-            "Deep Flow: ${df.callSites.size} calls, ${df.structAccesses.size} field accesses"
-        val rows = ArrayList<ReRowUi>(df.callSites.size + df.structAccesses.size + 1)
-        if (df.returnVal.isNotBlank()) {
-            rows.add(
-                ReRowUi(
-                    primary = "Return: ${df.returnVal}",
-                    meta = "Recovered return expression (tap to copy)",
-                    rightVa = df.returnVal,
-                    rightSub = "RET",
-                    va = df.startVa,
-                    tag = TAG_FLOW_INFO,
-                )
-            )
-        }
-        for (c in df.callSites) {
-            val tagStr = if (c.isIndirect) "${c.mnemonic.uppercase()} [${c.confidence}]" else c.mnemonic.uppercase()
-            val argSuffix = if (c.args.isNotBlank()) " • ${c.args}" else ""
-            rows.add(
-                ReRowUi(
-                    primary = c.targetLabel,
-                    meta = "$tagStr$argSuffix",
-                    rightVa = c.siteVaHex,
-                    rightSub = if (c.targetVa != 0L) c.targetVaHex else "indirect",
-                    va = c.siteVa,
-                    secondaryVa = c.targetVa,
-                    tag = TAG_FLOW_DEEP_CALL,
-                )
-            )
-        }
-        for (a in df.structAccesses) {
-            rows.add(
-                ReRowUi(
-                    primary = "${a.baseArg}${a.offsetLabel} (${a.widthBytes}B ${a.mode})",
-                    meta = "Struct/pointer ${if (a.mode == "W") "write" else "read"}",
-                    rightVa = a.siteVaHex,
-                    rightSub = a.offsetLabel,
-                    va = a.siteVa,
-                    tag = TAG_FLOW_STRUCT_ACCESS,
-                )
-            )
-        }
-        flowAdapter.submitList(rows)
-        binding.flowDrawer.visibility = View.VISIBLE
-    }
-
     private fun updateNavButtonsUi() {
         binding.btnNavBack.alpha = if (navIndex > 0) 1f else 0.35f
         binding.btnNavForward.alpha = if (navIndex + 1 < navHistory.size) 1f else 0.35f
-    }
-
-    private fun showCustomListDialog(
-        title: String,
-        subtitle: String,
-        options: List<ReDialogOption>,
-        onCancel: (() -> Unit)? = null,
-        onSelect: (Int) -> Unit,
-    ) {
-        val ctx = context ?: return
-        val dialogView = LayoutInflater.from(ctx).inflate(R.layout.dialog_re_list, null)
-        val tvTitle = dialogView.findViewById<TextView>(R.id.tvDialogTitle)
-        val tvSub = dialogView.findViewById<TextView>(R.id.tvDialogSubtitle)
-        val rv = dialogView.findViewById<RecyclerView>(R.id.rvDialogOptions)
-        val btnCancel = dialogView.findViewById<TextView>(R.id.btnDialogCancel)
-
-        tvTitle.text = title
-        if (subtitle.isNotBlank()) {
-            tvSub.text = subtitle
-            tvSub.visibility = View.VISIBLE
-        }
-
-        val dialog = AlertDialog.Builder(ctx)
-            .setView(dialogView)
-            .create()
-
-        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-
-        rv.layoutManager = LinearLayoutManager(ctx)
-        rv.adapter = ReDialogOptionAdapter(options) { index ->
-            dialog.dismiss()
-            onSelect(index)
-        }
-        btnCancel.setOnClickListener {
-            dialog.dismiss()
-            onCancel?.invoke()
-        }
-        dialog.setOnCancelListener { onCancel?.invoke() }
-        dialog.show()
-    }
-
-    private fun showGotoDialog() {
-        val ctx = context ?: return
-        val view = LayoutInflater.from(ctx).inflate(R.layout.dialog_re_goto, null)
-        val etInput = view.findViewById<EditText>(R.id.etGotoInput)
-        val btnCancel = view.findViewById<TextView>(R.id.btnGotoCancel)
-        val btnJump = view.findViewById<TextView>(R.id.btnGotoJump)
-
-        etInput.setText(ReTsvParser.formatHex(disasmStartVa))
-        etInput.setSelection(etInput.text.length)
-
-        val dialog = AlertDialog.Builder(ctx)
-            .setView(view)
-            .create()
-        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-
-        val submitAddress = {
-            val raw = etInput.text.toString().trim()
-            val activeSession = session
-            if (activeSession != null) {
-                if (raw.startsWith("file:", ignoreCase = true) || raw.startsWith("+")) {
-                    val hexPart = raw.removePrefix("file:").removePrefix("FILE:").removePrefix("+")
-                    val off = ReTsvParser.parseHexAddress(hexPart)
-                    if (off == null) {
-                        Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
-                    } else {
-                        dialog.dismiss()
-                        worker.execute {
-                            val mappedVa = activeSession.offsetToVa(off)
-                            mainHandler.post {
-                                if (!isAdded) return@post
-                                if (mappedVa == null) {
-                                    Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
-                                } else {
-                                    navigateToDisasm(mappedVa, mappedVa, ReTsvParser.formatHex(mappedVa), true)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    val va = ReTsvParser.parseHexAddress(raw)
-                    if (va == null) {
-                        Toast.makeText(ctx, R.string.re_invalid_address, Toast.LENGTH_SHORT).show()
-                    } else {
-                        dialog.dismiss()
-                        navigateToDisasm(va, va, ReTsvParser.formatHex(va), true)
-                    }
-                }
-            }
-        }
-
-        etInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                submitAddress()
-                true
-            } else false
-        }
-        btnJump.setOnClickListener { submitAddress() }
-        btnCancel.setOnClickListener { dialog.dismiss() }
-        dialog.show()
-    }
-
-    private fun showRowContextActions(row: ReRowUi) {
-        val options = mutableListOf(
-            ReDialogOption("Open in Disassembly", row.rightVa, "ASM", R.color.teal),
-            ReDialogOption("Decompile (Pseudo-C)", row.rightVa, "PSEUDO", R.color.magenta),
-            ReDialogOption("Find Xrefs To", "Cross-references targeting ${row.rightVa}", "XREF", R.color.pink),
-            ReDialogOption("Copy Name / Value", row.primary.take(64), "COPY", R.color.orange),
-            ReDialogOption("Copy VA Address", row.rightVa, "HEX", R.color.violet),
-        )
-        if (row.fileOffset >= 0L) {
-            options.add(
-                ReDialogOption(
-                    "Open in Hex Editor", ReTsvParser.formatHex(row.fileOffset),
-                    "HEX", R.color.orange
-                )
-            )
-        }
-        showCustomListDialog(
-            title = row.primary.take(44),
-            subtitle = "${row.meta} • ${row.rightVa}",
-            options = options,
-        ) { which ->
-            when (which) {
-                0 -> if (row.va != 0L) navigateToDisasm(row.va, row.va, row.primary, true)
-                1 -> if (row.va != 0L) openPseudoFor(row.va, row.primary)
-                2 -> {
-                    val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
-                    if (target != 0L) openXrefsForTarget(target, row.primary)
-                }
-                3 -> copyToClipboard(row.primary, "value")
-                4 -> copyToClipboard(row.rightVa, "VA")
-                5 -> openInHex(row.fileOffset)
-            }
-        }
-    }
-
-    private fun showDisasmContextActions(row: DisasmRow) {
-        val options = ArrayList<ReDialogOption>()
-        val actions = ArrayList<() -> Unit>()
-
-        if (row.targetVa != 0L) {
-            options.add(ReDialogOption("Follow Target", row.comment.ifBlank { row.targetVaHex }, row.targetVaHex, R.color.teal))
-            actions.add {
-                val lbl = row.comment.ifBlank { row.targetVaHex }
-                navigateToDisasm(row.targetVa, row.targetVa, lbl, true)
-            }
-            options.add(ReDialogOption("Find Xrefs To Target", row.comment.ifBlank { row.targetVaHex }, "XREF", R.color.pink))
-            actions.add {
-                openXrefsForTarget(row.targetVa, row.comment.ifBlank { row.targetVaHex })
-            }
-        }
-
-        options.add(ReDialogOption("Decompile Function (Pseudo-C)", row.vaHex, "PSEUDO", R.color.magenta))
-        actions.add { openPseudoFor(row.va, "${row.mnemonic} @ ${row.vaHex}") }
-
-        options.add(ReDialogOption("Find Xrefs To This Instruction", row.vaHex, "XREF", R.color.pink))
-        actions.add { openXrefsForTarget(row.va, "${row.mnemonic} @ ${row.vaHex}") }
-
-        val fullInsn = "${row.mnemonic} ${row.operands}".trim()
-        options.add(ReDialogOption("Copy Instruction", fullInsn, "ASM", R.color.orange))
-        actions.add { copyToClipboard(fullInsn, "instruction") }
-
-        options.add(ReDialogOption("Copy VA Address", row.vaHex, "VA", R.color.violet))
-        actions.add { copyToClipboard(row.vaHex, "VA") }
-
-        options.add(ReDialogOption("Copy File Offset", row.fileOffsetHex, "OFF", R.color.text_secondary))
-        actions.add { copyToClipboard(row.fileOffsetHex, "offset") }
-
-        val disasmOffset = ReTsvParser.parseHexAddress(row.fileOffsetHex) ?: -1L
-        if (disasmOffset >= 0L) {
-            options.add(ReDialogOption("Open in Hex Editor", row.fileOffsetHex, "HEX", R.color.orange))
-            actions.add { openInHex(disasmOffset) }
-        }
-
-        showCustomListDialog(
-            title = "${row.vaHex}  ${row.mnemonic}",
-            subtitle = row.operands + if (row.comment.isNotEmpty()) "  ; ${row.comment}" else "",
-            options = options,
-        ) { idx ->
-            actions[idx]()
-        }
     }
 
     fun requestOpen(uri: Uri) {
@@ -2294,21 +1960,6 @@ class ReStudioFragment : Fragment() {
         private const val LIST_CHUNK_SIZE = 200
         private const val DISASM_CHUNK_INSNS = 160
         private const val SCROLL_PREFETCH_THRESHOLD = 30
-
-        private const val TAG_EXEC_SECTION = 1
-        private const val TAG_DATA_SECTION = 2
-        private const val TAG_STRING = 3
-        private const val TAG_FUNCTION = 4
-        private const val TAG_EXPORT_SYMBOL = 5
-        private const val TAG_IMPORT_SYMBOL = 6
-        private const val TAG_XREF = 7
-        private const val TAG_FLOW_CALLER = 8
-        private const val TAG_FLOW_CALLEE = 9
-        private const val TAG_FLOW_DATA = 10
-        private const val TAG_FLOW_BLOCK = 11
-        private const val TAG_FLOW_DEEP_CALL = 12
-        private const val TAG_FLOW_STRUCT_ACCESS = 13
-        private const val TAG_FLOW_INFO = 14
 
         private const val STATE_CACHED_PATH = "re_cached_path"
         private const val STATE_DISPLAY_NAME = "re_display_name"
