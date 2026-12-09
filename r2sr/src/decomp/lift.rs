@@ -1425,6 +1425,77 @@ where
 
         clear_adrp_mask(adrp_pages, insn.a64_regs_written);
 
+        // NEON vector arithmetic/logic/immediates on full 128-bit
+        // registers (`sub v4.2s, v3.2s, v2.2s`, `movi v8.2s, #1`).
+        // Lane semantics are not modelled; whole-register values flow
+        // through the FP versioning machinery.
+        if let Some(dst) = ops.first().and_then(|t| parse_a64_simd_reg(t)) {
+            if mn == "movi" {
+                if let Some(imm) = ops.get(1).and_then(|t| parse_imm_u64(t)) {
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, dst, ValType::from_fp_width(16)),
+                        src: Expr::Raw(movi_pattern_hex(ops[0], imm)),
+                        ty: ValType::from_fp_width(16),
+                    });
+                    return;
+                }
+            }
+            if matches!(
+                mn.as_str(),
+                "add" | "sub" | "mul" | "fadd" | "fsub" | "fmul" | "fdiv" | "and" | "orr"
+                    | "eor" | "bic"
+            ) {
+                if let (Some(a), Some(b)) = (
+                    simd_operand_expr(fp_versions, ops[1]),
+                    ops.get(2).and_then(|t| simd_operand_expr(fp_versions, t)),
+                ) {
+                    let expr = match mn.as_str() {
+                        "add" | "fadd" => Expr::Binary(BinOp::Add, Box::new(a), Box::new(b)),
+                        "sub" | "fsub" => Expr::Binary(BinOp::Sub, Box::new(a), Box::new(b)),
+                        "mul" | "fmul" => Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b)),
+                        "fdiv" => Expr::Binary(BinOp::SDiv, Box::new(a), Box::new(b)),
+                        "and" => Expr::Binary(BinOp::And, Box::new(a), Box::new(b)),
+                        "orr" => Expr::Binary(BinOp::Or, Box::new(a), Box::new(b)),
+                        "bic" => Expr::Binary(
+                            BinOp::And,
+                            Box::new(a),
+                            Box::new(Expr::Unary(UnaryOp::BitNot, Box::new(b))),
+                        ),
+                        _ => Expr::Binary(BinOp::Xor, Box::new(a), Box::new(b)),
+                    };
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, dst, ValType::from_fp_width(16)),
+                        src: expr,
+                        ty: ValType::from_fp_width(16),
+                    });
+                    return;
+                }
+            }
+            if matches!(
+                mn.as_str(),
+                "cmeq" | "cmgt" | "cmlt" | "cmge" | "cmle" | "fmax" | "fmin" | "fmaxnm" | "fminnm"
+            ) {
+                if let (Some(a), Some(b)) = (
+                    simd_operand_expr(fp_versions, ops[1]),
+                    ops.get(2).and_then(|t| simd_operand_expr(fp_versions, t)),
+                ) {
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, dst, ValType::from_fp_width(16)),
+                        src: Expr::Call {
+                            target_va: None,
+                            target: mn.clone(),
+                            args: vec![a, b],
+                        },
+                        ty: ValType::from_fp_width(16),
+                    });
+                    return;
+                }
+            }
+        }
+
         match mn.as_str() {
             "nop" | "hint" | "bti" | "autiasp" | "paciasp" | "clrex" => return,
             "cmp" if ops.len() >= 2 => {
@@ -2964,6 +3035,52 @@ fn operand_to_expr(tok: &str) -> Option<Expr> {
         return Some(Expr::Imm(imm));
     }
     None
+}
+
+/// Whole-register SIMD operand as an FP-versioned read.
+fn simd_operand_expr(fp_versions: &[Option<u32>; 32], tok: &str) -> Option<Expr> {
+    parse_a64_simd_reg(tok).map(|r| fp_read_expr(fp_versions, r, 128))
+}
+
+/// `movi v8.2s, #1` immediate pattern: the 8-bit immediate replicated
+/// across every lane of the arrangement, as a hex literal.
+fn movi_pattern_hex(dst_tok: &str, imm: u64) -> String {
+    let pat = imm & 0xFF;
+    let (esize, lanes): (u32, u32) = if dst_tok.contains(".16b") {
+        (8, 16)
+    } else if dst_tok.contains(".8b") {
+        (8, 8)
+    } else if dst_tok.contains(".8h") {
+        (16, 8)
+    } else if dst_tok.contains(".4h") {
+        (16, 4)
+    } else if dst_tok.contains(".4s") {
+        (32, 4)
+    } else if dst_tok.contains(".2s") {
+        (32, 2)
+    } else if dst_tok.contains(".2d") {
+        (64, 2)
+    } else if dst_tok.contains(".1d") {
+        (64, 1)
+    } else {
+        (32, 4)
+    };
+    let elem_mask: u64 = if esize >= 64 { u64::MAX } else { (1u64 << esize) - 1 };
+    let elem = pat & elem_mask;
+    let (mut lo, mut hi) = (0u64, 0u64);
+    for i in 0..lanes {
+        let bit = i * esize;
+        if bit < 64 {
+            lo |= elem << bit;
+        } else {
+            hi |= elem << (bit - 64);
+        }
+    }
+    if hi == 0 {
+        format!("0x{lo:x}")
+    } else {
+        format!("0x{hi:x}{lo:016x}")
+    }
 }
 
 /// SIMD register number for `v0` / `v0.16b` / `v8.8h` spellings.

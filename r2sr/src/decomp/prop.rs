@@ -284,8 +284,17 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
             match st {
                 Stmt::Assign {
                     dst: LVal::Reg { reg: 0, .. },
+                    src,
                     ..
-                } => kind = X0Def::NonCall,
+                } => {
+                    // `mov x0, x19` restoring `this` for a following
+                    // call is argument setup, not a computed return —
+                    // unless the block returns with nothing between.
+                    let this_restore = matches!(src, Expr::Reg { reg: 19, .. });
+                    if !this_restore || matches!(b.term, BlockTerm::Return { .. }) {
+                        kind = X0Def::NonCall;
+                    }
+                }
                 Stmt::Call {
                     ret_reg: Some(0), ..
                 } => kind = X0Def::Call,
