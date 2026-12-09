@@ -622,10 +622,10 @@ fn compute_block_fp_use_def(blk: &LiftedBlock) -> (u32, u32, [ValType; 32], [u8;
                     note_fp_read_expr(a, def_mask, &mut use_mask);
                     note_raw_bits(a, &mut raw_bits);
                 }
-                // A call clobbers the caller-saved FP registers
-                // (`s0`–`s15` / `d0`–`d15`); the callee-saved half
-                // (`s16`–`s31`) survives.
-                def_mask |= 0x0000_FFFF;
+                // A call clobbers only the caller-saved FP registers
+                // (AAPCS64: `v0`–`v7`); `v8`–`v15` are callee-saved
+                // and their values survive across the call.
+                def_mask |= 0x0000_00FF;
             }
             Stmt::Return { value: Some(v), .. } => {
                 note_fp_read_expr(v, def_mask, &mut use_mask);

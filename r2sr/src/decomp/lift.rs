@@ -2267,10 +2267,15 @@ where
                     (parse_a64_fp_reg(ops[0]), operand_to_expr(ops[1]))
                 {
                     let fp_ty = ValType::from_fp_width(fb / 8);
+                    let uop = if fb >= 64 {
+                        UnaryOp::Scvtf64
+                    } else {
+                        UnaryOp::Scvtf32
+                    };
                     stmts.push(Stmt::Assign {
                         va: insn.va,
                         dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
-                        src,
+                        src: Expr::Unary(uop, Box::new(src)),
                         ty: fp_ty,
                     });
                     return;
@@ -2286,17 +2291,40 @@ where
                 ) {
                     if rd < 31 {
                         let signed = mn.ends_with('s');
+                        // Keep the float->int truncation explicit so
+                        // later substitution cannot widen it back into
+                        // a float comparison.
+                        let uop = match (signed, rd_bits) {
+                            (true, 32) => UnaryOp::Fcvtzs32,
+                            (true, _) => UnaryOp::Fcvtzs64,
+                            (false, 32) => UnaryOp::Fcvtzu32,
+                            (false, _) => UnaryOp::Fcvtzu64,
+                        };
                         stmts.push(Stmt::Assign {
                             va: insn.va,
                             dst: LVal::Reg {
                                 reg: rd,
                                 bits: rd_bits,
                             },
-                            src,
+                            src: Expr::Unary(uop, Box::new(src)),
                             ty: ValType::from_bits(rd_bits, signed),
                         });
                         return;
                     }
+                }
+            }
+            "fsqrt" if ops.len() >= 2 => {
+                if let (Some((fd, fb)), Some(src)) =
+                    (parse_a64_fp_reg(ops[0]), fp_operand_expr(fp_versions, ops[1]))
+                {
+                    let fp_ty = ValType::from_fp_width(fb / 8);
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                        src: Expr::Unary(UnaryOp::Fsqrt, Box::new(src)),
+                        ty: fp_ty,
+                    });
+                    return;
                 }
             }
             "fneg" if ops.len() >= 2 => {
@@ -2412,6 +2440,22 @@ where
             }
             BlockTailKind::NoreturnCall => BlockTerm::NoreturnCall { va: last_va },
             BlockTailKind::IndirectJump => {
+                // Dataflow may have resolved this indirect branch as a
+                // tail call through a vtable/GOT slot; its verdict wins
+                // over the CFG builder's conservative IndirectJump.
+                if let Some(insn) = blk.insns.last() {
+                    if let Some(cs) = self.call_by_va.get(&insn.va) {
+                        if cs.is_indirect && cs.target_va.is_some() {
+                            let (_tva, tname, args) = self.resolve_call_info(insn);
+                            return BlockTerm::TailCall {
+                                va: insn.va,
+                                target_va: cs.target_va,
+                                target: tname,
+                                args,
+                            };
+                        }
+                    }
+                }
                 let target = blk
                     .insns
                     .last()
@@ -2576,6 +2620,7 @@ where
         if let Some(cs) = self.call_by_va.get(&insn.va) {
             let name = format_func_ident(&cs.target_label, cs.target_va.unwrap_or(insn.va));
             let mut slot_exprs: Vec<Option<Expr>> = Vec::new();
+            let mut fp_args: Vec<Expr> = Vec::new();
             for entry in &cs.args {
                 if let Some((reg_lbl, val_str)) = entry.split_once('=') {
                     if let Some(slot) = parse_arg_slot_label(reg_lbl) {
@@ -2583,10 +2628,19 @@ where
                             slot_exprs.push(None);
                         }
                         slot_exprs[slot] = Some(parse_df_arg(slot as u8, val_str));
+                    } else if let Some((freg, fbits)) = parse_fp_slot_label(reg_lbl) {
+                        // FP register placeholder: the raw register
+                        // name lets propagation substitute the version
+                        // actually written into the register.
+                        let e = parse_df_arg(freg, val_str);
+                        fp_args.push(match e {
+                            Expr::Reg { .. } => Expr::Raw(fp_reg_name(freg, fbits)),
+                            other => other,
+                        });
                     }
                 }
             }
-            let args: Vec<Expr> = slot_exprs
+            let mut args: Vec<Expr> = slot_exprs
                 .into_iter()
                 .enumerate()
                 .map(|(i, opt)| {
@@ -2596,6 +2650,7 @@ where
                     })
                 })
                 .collect();
+            args.extend(fp_args);
             return (cs.target_va, name, args);
         }
         if let Some(tva) = insn.branch_target {
@@ -3086,7 +3141,53 @@ fn is_frame_noise(insn: &DecodedInsn) -> bool {
             }
         }
     }
+    // Callee-saved spill stores at entry (`str x21, [sp, #0x38]`,
+    // `stp d9, d8, [sp, #0x28]`): frame setup, not program logic.
+    // Skipping them keeps pseudo-code free of uninitialized spill
+    // values; a later reload still reads the same stack slot.
+    if matches!(mn, "stp" | "str") {
+        if let Some(mem) = insn.mem_op {
+            if mem.is_write && mem.base == REG_SP {
+                let reg_ops: Vec<&str> = split_operands(&insn.operands)
+                    .into_iter()
+                    .take_while(|t| !t.contains('['))
+                    .collect();
+                if !reg_ops.is_empty() {
+                    let all_callee = if parse_a64_fp_reg(reg_ops[0]).is_some() {
+                        reg_ops
+                            .iter()
+                            .all(|t| matches!(parse_a64_fp_reg(t), Some((r, _)) if (8..=15).contains(&r)))
+                    } else {
+                        reg_ops
+                            .iter()
+                            .all(|t| matches!(parse_a64_reg_bits(t), Some((r, _)) if (19..=28).contains(&r)))
+                    };
+                    if all_callee {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     false
+}
+
+/// FP-slot label (`s0`/`d0`/`v0`) to (register, bits); GP labels are
+/// handled by `parse_arg_slot_label`.
+fn parse_fp_slot_label(label: &str) -> Option<(u8, u8)> {
+    let t = label.trim().to_ascii_lowercase();
+    let (prefix, bits) = match t.chars().next()? {
+        's' => ('s', 32u8),
+        'd' => ('d', 64u8),
+        'v' => ('v', 128u8),
+        _ => return None,
+    };
+    let rest = t.strip_prefix(prefix)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u8 = rest.parse().ok()?;
+    (n <= 31).then_some((n, bits))
 }
 
 fn parse_arg_slot_label(label: &str) -> Option<usize> {
@@ -3113,6 +3214,19 @@ fn parse_df_arg(idx: u8, s: &str) -> Expr {
         if let Ok(n) = rest.parse::<u8>() {
             return Expr::Arg { index: n, bits: 64 };
         }
+    }
+    // Dataflow pseudo-address descriptors (`(arg0+0x4BC)`, `[arg0]`,
+    // `vt(arg0+0x4C0)[0x0]`, `[sp-128]`, `page(0x..)`, `got[0x..]`) are
+    // not expressions; emit the register placeholder so versioning
+    // substitutes the value actually computed into the register.
+    if t.starts_with("(arg")
+        || t.starts_with("[arg")
+        || t.starts_with("vt(arg")
+        || t.starts_with("[sp")
+        || t.starts_with("page(")
+        || t.starts_with("got[")
+    {
+        return Expr::Reg { reg: idx, bits: 64 };
     }
     if !t.is_empty()
         && (t.starts_with('&')

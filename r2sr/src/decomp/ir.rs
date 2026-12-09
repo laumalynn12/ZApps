@@ -177,6 +177,13 @@ pub enum UnaryOp {
     Zxt32,
     Clz,
     Clz32,
+    Fsqrt,
+    Fcvtzs32,
+    Fcvtzs64,
+    Fcvtzu32,
+    Fcvtzu64,
+    Scvtf32,
+    Scvtf64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

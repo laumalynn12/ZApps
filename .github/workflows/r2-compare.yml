@@ -59,9 +59,10 @@ jobs:
 
       - name: Build r2sr dump examples
         run: |
-          (cd r2sr && cargo build --release --example disasm_dump --example pseudo_dump)
+          (cd r2sr && cargo build --release --example disasm_dump --example pseudo_dump --example slot_check)
           echo "DISASM_BIN=$PWD/r2sr/target/release/examples/disasm_dump" >> "$GITHUB_ENV"
           echo "PSEUDO_BIN=$PWD/r2sr/target/release/examples/pseudo_dump" >> "$GITHUB_ENV"
+          echo "SLOT_BIN=$PWD/r2sr/target/release/examples/slot_check" >> "$GITHUB_ENV"
 
       - name: Download bench asset
         if: ${{ inputs.run_bench_asset }}
@@ -154,6 +155,21 @@ jobs:
             grep -q "field_0x618" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x618 present" >> report.md || echo "FIRECHECK: field_0x618 absent" >> report.md
             grep -q "field_0x610" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x610 present" >> report.md || echo "FIRECHECK: field_0x610 absent" >> report.md
             grep -q "PlayWeaponAnimation3p(a1," fire_pseudo.txt && echo "FIRECHECK: anim3p montage arg present" >> report.md || echo "FIRECHECK: FAIL anim3p montage arg missing" >> report.md
+            echo "=== vtable slot check ===" >> report.md
+            "$SLOT_BIN" "$BENCH_SO" AGPWeapon 0x148 0x998 0x6B0 >> report.md 2>&1 || true
+            "$SLOT_BIN" "$BENCH_SO" AWeapon 0x6C8 >> report.md 2>&1 || true
+            echo "=== extra pseudo dumps ===" >> report.md
+            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p"; do
+              set -- $spec
+              "$PSEUDO_BIN" "$BENCH_SO" --va "$1" > "chk_$2.txt" 2>/dev/null || true
+              echo "--- pseudo $2 $1 ---" >> report.md
+              cat "chk_$2.txt" >> report.md
+            done
+            grep -q "raw: (arg0+0x4BC)" chk_fullammo.txt && echo "CHECK: FAIL fullammo raw arg present" >> report.md || echo "CHECK: fullammo raw arg absent" >> report.md
+            grep -q "AActor_Rename" chk_serverfire.txt && echo "CHECK: FAIL Rename label present" >> report.md || echo "CHECK: Rename label absent" >> report.md
+            grep -q "InitWeapon" chk_checkreload.txt && echo "CHECK: InitWeapon tailcall present" >> report.md || echo "CHECK: FAIL InitWeapon missing" >> report.md
+            grep -qF 'asm("fsqrt' chk_checkcanhitman.txt && echo "CHECK: FAIL fsqrt asm fallback" >> report.md || echo "CHECK: fsqrt lifted" >> report.md
+            grep -q "raw: (arg0+0x3B0)" chk_playanim1p.txt && echo "CHECK: FAIL playanim1p raw owner arg" >> report.md || echo "CHECK: playanim1p raw owner absent" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 

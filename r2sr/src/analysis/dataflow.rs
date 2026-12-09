@@ -93,6 +93,8 @@ struct AbsState {
     /// call-site recording can emit a placeholder slot for arguments
     /// whose exact value the analysis could not determine.
     written_gpr: u32,
+    /// FP analogue of `written_gpr`.
+    written_fp: u32,
     stack: [(i64, AbsVal); ABS_STACK_SLOTS],
     stack_used: usize,
     /// Set when a `stack_store` had to evict the oldest slot (more than
@@ -111,6 +113,7 @@ impl AbsState {
             prepared_gpr: 0,
             prepared_fp: 0,
             written_gpr: 0,
+            written_fp: 0,
             stack: [(0, AbsVal::Unknown); ABS_STACK_SLOTS],
             stack_used: 0,
             stack_evicted: false,
@@ -173,6 +176,7 @@ impl AbsState {
             return;
         }
         self.fp_regs[idx] = val;
+        self.written_fp |= 1u32 << idx;
         if val == AbsVal::Unknown {
             self.prepared_fp &= !(1u32 << idx);
         } else {
@@ -187,6 +191,7 @@ impl AbsState {
         }
         self.fp_regs[idx] = AbsVal::Unknown;
         self.prepared_fp &= !(1u32 << idx);
+        self.written_fp &= !(1u32 << idx);
     }
 
     fn is_prepared(&self, idx: usize) -> bool {
@@ -226,6 +231,11 @@ impl AbsState {
         let written = self.written_gpr & other.written_gpr;
         if written != self.written_gpr {
             self.written_gpr = written;
+            changed = true;
+        }
+        let written_fp = self.written_fp & other.written_fp;
+        if written_fp != self.written_fp {
+            self.written_fp = written_fp;
             changed = true;
         }
         if other.stack_evicted && !self.stack_evicted {
@@ -1086,6 +1096,11 @@ where
     let mut args = Vec::new();
     let mut args_prepared = Vec::new();
     for (slot_i, &r) in arg_regs.iter().enumerate() {
+        // The register holding an indirect call target is the callee
+        // address, not an argument.
+        if insn.indirect_reg == Some(r) {
+            continue;
+        }
         let val = state.regs[r as usize];
         if val != AbsVal::Unknown {
             let txt = format_abs_val(data, elf, funcs, get_str, get_sym, val);
@@ -1114,6 +1129,11 @@ where
                 };
                 args.push(format!("{rname}={txt}"));
                 args_prepared.push(state.is_fp_prepared(i as usize));
+            } else if state.written_fp & (1u32 << i) != 0 {
+                // Written by this function but not statically known:
+                // emit a placeholder slot (see the GPR analogue).
+                args.push(format!("v{i}=?"));
+                args_prepared.push(true);
             }
         }
     }
