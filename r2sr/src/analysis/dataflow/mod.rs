@@ -12,8 +12,6 @@ use crate::binary::elf::{demangle_raw_with_scratch, read_u32, read_u64, Arch, El
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-
 mod callsite;
 mod format;
 mod fp;

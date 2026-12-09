@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confidence {
     Exact,
     Resolved,
@@ -89,7 +90,7 @@ pub(super) struct AbsState {
     /// incomplete past that point, and the analysis is reported as
     /// `truncated`.
     pub(super) stack_evicted: bool,
-    arm_lo16: [Option<u16>; 16],
+    pub(super) arm_lo16: [Option<u16>; 16],
 }
 
 impl AbsState {
