@@ -52,6 +52,11 @@ jobs:
           test -f "$so" || { echo "No extracted binary found"; exit 1; }
           echo "BENCH_SO=$so" >> "$GITHUB_ENV"
 
+      - name: Install MIPS cross compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mipsel-linux-gnu gcc-mips-linux-gnu gcc-mips64el-linux-gnuabi64
+
       - name: Generate fixture matrix
         run: |
           set -euo pipefail
@@ -133,9 +138,9 @@ jobs:
               "$clang" --target=i686-linux-android24 -g3 -$opt -fPIC -shared -o "$F/lib_x86_$opt.so" "$F/t.c"
               "$clang" --target=x86_64-linux-android24 -g3 -$opt -fPIC -shared -o "$F/lib_x86_64_clang_$opt.so" "$F/t.c"
             done
-            "$clang" --target=mipsel-linux-gnu -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mipsel_O0.so" "$F/t.c"
-            "$clang" --target=mips-linux-gnu -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips_O0.so" "$F/t.c"
-            "$clang" --target=mips64el-linux-gnuabi64 -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips64_O0.so" "$F/t.c"
+            mipsel-linux-gnu-gcc -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mipsel_O0.so" "$F/t.c"
+            mips-linux-gnu-gcc -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips_O0.so" "$F/t.c"
+            mips64el-linux-gnuabi64-gcc -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips64_O0.so" "$F/t.c"
           fi
           if [ -x "$clangxx" ]; then
             "$clangxx" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -nostdlib -o "$F/libspec_aarch64.so" "$F/t2.cpp"
