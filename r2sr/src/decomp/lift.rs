@@ -857,6 +857,32 @@ where
                 }
             }
         }
+        // Precompute the memory operand address/load for both the
+        // load/store handling below and ALU fallbacks in the match.
+        let mut mem_pm: Option<ParsedMem> = None;
+        let mut mem_load: Option<Expr> = None;
+        let mem_width: u8 = insn.mem_op.map(|m| m.width_bytes).unwrap_or(8);
+        if let Some(mem) = insn.mem_op {
+            if mem.base == 31 {
+                mem_load = insn.literal_va.map(|lit| Expr::Load {
+                    addr: Box::new(Expr::Imm(lit)),
+                    width: mem.width_bytes,
+                    signed: false,
+                });
+            } else {
+                let ir = |d: u8| if d == 4 { REG_SP } else { d };
+                let pm = ParsedMem {
+                    base_reg: ir(mem.base),
+                    index: mem.index.map(|i| (ir(i), 32)),
+                    disp: mem.disp,
+                    scale: 1u64 << mem.shift.min(6),
+                    extend: None,
+                };
+                mem_pm = Some(pm);
+                mem_load = Some(self.make_load_expr(insn.va, pm, mem.width_bytes, false));
+            }
+        }
+
         // Loads/stores via the decoder's structured mem_op.
         if let Some(mem) = insn.mem_op {
             let fp_move = mn.starts_with("movss")
@@ -867,13 +893,54 @@ where
                 || mn.starts_with("movdqu");
             let load_store = matches!(
                 mn.as_str(),
-                "mov" | "movzx" | "movsx" | "movsxd" | "lea" | "cmp" | "test"
+                "mov" | "movzx" | "movsx" | "movsxd" | "lea" | "cmp" | "test" | "add" | "adc"
+                    | "sub" | "sbb" | "and" | "or" | "xor" | "inc" | "dec" | "neg" | "not"
             );
             if load_store && !fp_move {
                 let ir = |d: u8| if d == 4 { REG_SP } else { d };
                 if mem.base == 31 {
                     // RIP-relative (literal_va set) or absolute.
-                    if !mem.is_write && insn.literal_va.is_some() && mn != "lea" {
+                    if mn == "cmp" || mn == "test" {
+                        if let Some(load) = mem_load.clone() {
+                            let (lhs, rhs) = if ops[0].contains('[') {
+                                (
+                                    Some(load),
+                                    ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)),
+                                )
+                            } else {
+                                (
+                                    ops.first().and_then(|t| x86_operand_expr(t, regs_read)),
+                                    Some(load),
+                                )
+                            };
+                            if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                                *last_cmp = Some(CmpFlags::plain(lhs, rhs, mn == "test"));
+                                return;
+                            }
+                        }
+                        asm_fallback(stmts);
+                        return;
+                    }
+                    if mem.is_write {
+                        if let (Some(lit), Some(src)) = (
+                            insn.literal_va,
+                            ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)),
+                        ) {
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: LVal::Mem {
+                                    addr: Box::new(Expr::Imm(lit)),
+                                    width: mem.width_bytes,
+                                },
+                                src,
+                                ty: ValType::from_load(mem.width_bytes, false),
+                            });
+                            return;
+                        }
+                        asm_fallback(stmts);
+                        return;
+                    }
+                    if insn.literal_va.is_some() && mn != "lea" {
                         if let Some(lit) = insn.literal_va {
                             if let Some((dst, dbits)) =
                                 ops.first().and_then(|t| parse_x86_reg(t))
@@ -894,21 +961,72 @@ where
                     asm_fallback(stmts);
                     return;
                 }
-                let pm = ParsedMem {
-                    base_reg: ir(mem.base),
-                    index: mem.index.map(|i| (ir(i), 32)),
-                    disp: mem.disp,
-                    scale: 1u64 << mem.shift.min(6),
-                    extend: None,
-                };
+                let pm = mem_pm.unwrap();
                 *regs_read |= 1u32 << pm.base_reg;
                 if let Some((idx_r, _)) = pm.index {
                     *regs_read |= 1u32 << idx_r;
                 }
                 if mn == "cmp" || mn == "test" {
-                    let load = self.make_load_expr(insn.va, pm, mem.width_bytes, false);
-                    if let Some(rhs) = ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)) {
-                        *last_cmp = Some(CmpFlags::plain(load, rhs, mn == "test"));
+                    let load = mem_load
+                        .clone()
+                        .unwrap_or_else(|| self.make_load_expr(insn.va, pm, mem.width_bytes, false));
+                    let (lhs, rhs) = if ops[0].contains('[') {
+                        (
+                            Some(load),
+                            ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)),
+                        )
+                    } else {
+                        (
+                            ops.first().and_then(|t| x86_operand_expr(t, regs_read)),
+                            Some(load),
+                        )
+                    };
+                    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                        *last_cmp = Some(CmpFlags::plain(lhs, rhs, mn == "test"));
+                        return;
+                    }
+                } else if matches!(mn.as_str(), "add" | "adc" | "sub" | "sbb" | "and" | "or" | "xor")
+                    && mem.is_write
+                {
+                    // Read-modify-write on memory (`add [rax], rcx`).
+                    if let (Some(load), Some(rhs)) = (
+                        mem_load.clone(),
+                        ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)),
+                    ) {
+                        let binop = match mn.as_str() {
+                            "add" | "adc" => BinOp::Add,
+                            "sub" | "sbb" => BinOp::Sub,
+                            "and" => BinOp::And,
+                            "or" => BinOp::Or,
+                            _ => BinOp::Xor,
+                        };
+                        let expr = Expr::Binary(binop, Box::new(load), Box::new(rhs));
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: self.make_store_lval(insn.va, pm, mem.width_bytes),
+                            src: expr.clone(),
+                            ty: ValType::from_load(mem.width_bytes, false),
+                        });
+                        *last_cmp = Some(CmpFlags::plain(expr, Expr::Imm(0), false));
+                        return;
+                    }
+                } else if matches!(mn.as_str(), "inc" | "dec" | "neg" | "not") && mem.is_write {
+                    if let Some(load) = mem_load.clone() {
+                        let expr = match mn.as_str() {
+                            "inc" => Expr::Binary(BinOp::Add, Box::new(load), Box::new(Expr::Imm(1))),
+                            "dec" => Expr::Binary(BinOp::Sub, Box::new(load), Box::new(Expr::Imm(1))),
+                            "neg" => Expr::Unary(UnaryOp::Neg, Box::new(load)),
+                            _ => Expr::Unary(UnaryOp::BitNot, Box::new(load)),
+                        };
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: self.make_store_lval(insn.va, pm, mem.width_bytes),
+                            src: expr.clone(),
+                            ty: ValType::from_load(mem.width_bytes, false),
+                        });
+                        if mn != "not" {
+                            *last_cmp = Some(CmpFlags::plain(expr, Expr::Imm(0), false));
+                        }
                         return;
                     }
                 } else if mn == "lea" {
@@ -938,7 +1056,7 @@ where
                         ty: ValType::from_load(mem.width_bytes, false),
                     });
                     return;
-                } else {
+                } else if matches!(mn.as_str(), "mov" | "movzx" | "movsx" | "movsxd") {
                     let signed = matches!(mn.as_str(), "movsx" | "movsxd");
                     if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
                         let src = self.make_load_expr(insn.va, pm, mem.width_bytes, signed);
@@ -957,7 +1075,7 @@ where
         }
 
         match mn.as_str() {
-            "mov" if ops.len() >= 2 => {
+            "mov" | "movabs" if ops.len() >= 2 => {
                 if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
                     if let Some(src) = x86_operand_expr(ops[1], regs_read) {
                         push_assign_bits(
@@ -1004,10 +1122,11 @@ where
                     } else {
                         (ops[0], ops[1])
                     };
-                    if let (Some(lhs), Some(rhs)) = (
-                        x86_operand_expr(lhs_tok, regs_read),
-                        x86_operand_expr(rhs_tok, regs_read),
-                    ) {
+                    let lhs = x86_operand_expr(lhs_tok, regs_read)
+                        .or_else(|| if lhs_tok.contains('[') { mem_load.clone() } else { None });
+                    let rhs = x86_operand_expr(rhs_tok, regs_read)
+                        .or_else(|| if rhs_tok.contains('[') { mem_load.clone() } else { None });
+                    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
                         let (binop, signed) = match mn.as_str() {
                             "add" | "adc" => (BinOp::Add, true),
                             "sub" | "sbb" => (BinOp::Sub, true),
@@ -1062,10 +1181,9 @@ where
                 }
             }
             "cmp" | "test" if ops.len() >= 2 => {
-                if let (Some(lhs), Some(rhs)) = (
-                    x86_operand_expr(ops[0], regs_read),
-                    x86_operand_expr(ops[1], regs_read),
-                ) {
+                let rhs = x86_operand_expr(ops[1], regs_read)
+                    .or_else(|| if ops[1].contains('[') { mem_load.clone() } else { None });
+                if let (Some(lhs), Some(rhs)) = (x86_operand_expr(ops[0], regs_read), rhs) {
                     *last_cmp = Some(CmpFlags::plain(lhs, rhs, mn == "test"));
                     return;
                 }
@@ -1134,7 +1252,9 @@ where
                 }
             }
             "push" if ops.len() >= 1 => {
-                if let Some(src) = x86_operand_expr(ops[0], regs_read) {
+                let src = x86_operand_expr(ops[0], regs_read)
+                    .or_else(|| if ops[0].contains('[') { mem_load.clone() } else { None });
+                if let Some(src) = src {
                     let pm = ParsedMem {
                         base_reg: REG_SP,
                         index: None,
