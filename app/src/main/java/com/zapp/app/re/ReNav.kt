@@ -4,7 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.widget.Toast
-import androidx.core.content.toUri
+import androidx.core.net.toUri
+import com.zapp.app.hex.ui.editor.HexEditorActivity
 import java.util.Locale
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.FragmentReStudioBinding
