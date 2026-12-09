@@ -156,14 +156,13 @@ jobs:
             grep -q "field_0x610" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x610 present" >> report.md || echo "FIRECHECK: field_0x610 absent" >> report.md
             grep -q "PlayWeaponAnimation3p(a1," fire_pseudo.txt && echo "FIRECHECK: anim3p montage arg present" >> report.md || echo "FIRECHECK: FAIL anim3p montage arg missing" >> report.md
             echo "=== vtable slot check ===" >> report.md
+            qwcls=$("$PSEUDO_BIN" "$BENCH_SO" --list 2>/dev/null | grep '<<<FUNC 0x31a0b54 ' | sed -E 's/.*<<<FUNC 0x[0-9a-f]+ 0x[0-9a-f]+ ([A-Za-z0-9_]+)::.*/\1/' | head -1) || qwcls=""
+            echo "QueueWork containing class: ${qwcls:-unknown}" >> report.md
             "$SLOT_BIN" "$BENCH_SO" AGPWeapon 0x140 0x148 0x150 0x998 0x6B0 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AWeapon 0x6C8 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AMan 0x200 0x208 0x210 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
             if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x0 0x8 0x10 0x18 >> report.md 2>&1 || true; fi
-            qwcls=$("$PSEUDO_BIN" "$BENCH_SO" --list 2>/dev/null | grep '<<<FUNC 0x31a0b54 ' | sed -E 's/.*<<<FUNC 0x[0-9a-f]+ 0x[0-9a-f]+ ([A-Za-z0-9_]+)::.*/\1/' | head -1)
-            echo "QueueWork containing class: ${qwcls:-unknown}" >> report.md
-            if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x10 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
             for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p"; do
               set -- $spec
