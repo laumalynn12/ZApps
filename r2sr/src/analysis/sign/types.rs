@@ -91,7 +91,7 @@ pub struct SignOptions {
 }
 
 impl Default for SignOptions {
-    pub(super) fn default() -> Self {
+    fn default() -> Self {
         SignOptions {
             min_size: 16,
             named_only: true,

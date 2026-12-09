@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone)]
 pub struct CmpFlags {
     pub lhs: Expr,
     pub rhs: Expr,
