@@ -170,7 +170,6 @@ impl<'a> StructCtx<'a> {
         LoopForm::Plain
     }
 }
-}
 
 pub(super) fn collect_natural_loop(
     header: usize,
