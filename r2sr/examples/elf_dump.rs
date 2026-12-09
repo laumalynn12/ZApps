@@ -82,7 +82,12 @@ fn main() {
         "strings" => {
             for entry in scan_strings(data, elf) {
                 let text = entry.read_preview(data, 1 << 20);
-                println!("STR\t0x{:x}\t{}", entry.va, clean(&text));
+                println!(
+                    "STR\t0x{:x}\t{}\t{}",
+                    entry.va,
+                    entry.encoding.label(),
+                    clean(&text)
+                );
             }
         }
         "functions" => {
@@ -97,6 +102,17 @@ fn main() {
             for u in &elf.unwind_funcs {
                 println!("UNWIND\t0x{:x}\t0x{:x}", u.va, u.va.wrapping_add(u.size));
             }
+        }
+        "xrefcount" => {
+            let va = u64::from_str_radix(
+                args.get(3)
+                    .map(|s| s.trim_start_matches("0x"))
+                    .unwrap_or("0"),
+                16,
+            )
+            .unwrap_or(0);
+            let tsv = session.find_xrefs_to_tsv(va);
+            println!("{}", tsv.lines().next().unwrap_or("0"));
         }
         other => {
             eprintln!("unknown mode: {other}");

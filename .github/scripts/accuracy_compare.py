@@ -67,7 +67,12 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
     s = re.sub(r"<[^>]*>", "", s)
     s = s.split(";")[0].split(" @ ")[0].split(" //")[0]
     s = re.sub(r"\s+#\s+.*$", "", s)  # trailing target/shuffle annotation
-    s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)  # segment overrides
+    if mnem in ("movsb", "movsw", "movsl", "movsq", "stosb", "stosw", "stosl", "stosq",
+                "lodsb", "lodsw", "lodsl", "lodsq", "scasb", "scasw", "scasl", "scasq",
+                "cmpsb", "cmpsw", "cmpsl", "cmpsq"):
+        # Implicit/default segment on string ops is presentational only;
+        # explicit segment overrides elsewhere are semantic and kept.
+        s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)
     s = s.replace("%", "")
     if mips:
         s = re.sub(r"\$([a-z0-9])", r"\1", s)
@@ -235,6 +240,7 @@ def main():
     ap.add_argument("--out", default="accuracy-report.md")
     ap.add_argument("--metrics-out", default="accuracy-metrics.json")
     ap.add_argument("--bench-so", default="")
+    ap.add_argument("--demangle-out", default="")
     ap.add_argument("--disasm-window", type=int, default=0x100000)
     args = ap.parse_args()
 
@@ -249,6 +255,7 @@ def main():
         fixtures.append(args.bench_so)
 
     M = Metrics()
+    dem_all = []
     report = ["# r2sr accuracy vs LLVM oracles", ""]
 
     for path in fixtures:
@@ -351,8 +358,10 @@ def main():
                 tot += 1
                 if norm_dem(dem_map.get(raw, "")) == norm_dem(od):
                     ok += 1
-                elif len(dem_samples) < 5:
-                    dem_samples.append(f"{raw} | oracle={od.strip()} | r2sr={dem_map.get(raw, '').strip()}")
+                else:
+                    dem_all.append((label, raw, od.strip(), dem_map.get(raw, "").strip()))
+                    if len(dem_samples) < 5:
+                        dem_samples.append(f"{raw} | oracle={od.strip()} | r2sr={dem_map.get(raw, '').strip()}")
             M.put(label, "demangle", "accuracy", frac(ok, tot))
             for smp in dem_samples:
                 report.append(f"- demangle mismatch ({label}): {smp[:800]}")
@@ -426,13 +435,17 @@ def main():
             if text and any(a <= off < b for a, b in scan_ranges):
                 ora_strs.add(text)
         dump_strs = parse_r2sr_dump(run([args.elf_dump, path, "strings"]))
-        r2_strs = {clean(r[1]) for r in dump_strs.get("STR", []) if len(r) >= 2 and clean(r[1])}
+        # ASCII-only comparison (llvm-strings semantics); UTF-16 entries
+        # are an r2sr extra, reported separately and not gated.
+        r2_strs = {clean(r[2]) for r in dump_strs.get("STR", []) if len(r) >= 3 and r[1] == "ASCII" and clean(r[2])}
+        utf16_count = sum(1 for r in dump_strs.get("STR", []) if len(r) >= 2 and r[1] == "UTF-16")
         if ora_strs:
             M.put(label, "strings", "recall", frac(len(ora_strs & r2_strs), len(ora_strs)))
         if r2_strs:
             M.put(label, "strings", "precision", frac(len(ora_strs & r2_strs), len(r2_strs)))
         if not ora_strs:
-            report.append(f"- strings oracle empty ({label}): scan_ranges={len(scan_ranges)} r2sr={len(r2_strs)}")
+            report.append(f"- strings oracle empty ({label}): scan_ranges={len(scan_ranges)} r2sr_ascii={len(r2_strs)}")
+        report.append(f"- strings utf16_extra ({label}): {utf16_count}")
         miss_strs = sorted(ora_strs - r2_strs)[:5]
         if miss_strs:
             report.append(f"- strings oracle-only ({label}): " + " | ".join(s[:60] for s in miss_strs))
@@ -441,6 +454,7 @@ def main():
             report.append(f"- strings r2sr-only ({label}): " + " | ".join(s[:60] for s in extra_strs))
 
         # ---- DWARF ----
+        r2_subs = {}
         dd = run([args.dwarfdump, "--debug-info", path])
         if "DW_TAG_compile_unit" in dd or "DW_TAG_partial_unit" in dd or "DW_TAG_subprogram" in dd:
             oracle_subs = {}
@@ -496,8 +510,18 @@ def main():
         r2_funcs = {hx(r[0]) for r in fdump.get("FUNC", []) if r}
         oracle_funcs = {va_norm(s["va"]) for s in oracle_syms if s["type"] == "FUNC" and s["va"] != 0 and s["ndx"] != "UND"}
         M.put(label, "functions", "symbol_recall", frac(len(oracle_funcs & r2_funcs), len(oracle_funcs)))
+        unwind_starts = {va_norm(hx(r[0])) for r in fdump.get("UNWIND", []) if r}
+        r2_func_starts = {va_norm(v) for v in r2_funcs}
+        if unwind_starts:
+            M.put(label, "functions", "ehframe_covered_by_discovery", frac(len(unwind_starts & r2_func_starts), len(unwind_starts)))
+        if oracle_funcs and unwind_starts:
+            M.put(label, "functions", "symbol_starts_in_ehframe", frac(len(oracle_funcs & unwind_starts), len(oracle_funcs)))
+        if r2_subs:
+            M.put(label, "functions", "dwarf_starts_discovered", frac(sum(1 for v in r2_subs if va_norm(v) in r2_func_starts), len(r2_subs)))
 
         # ---- Disassembly vs llvm-objdump (first window of first exec section) ----
+        ora_insns = {}
+        start = stop = 0
         first_exec = None
         for name, o in oracle_secs.items():
             if "X" in o["flags"] and o["size"] > 0:
@@ -604,6 +628,24 @@ def main():
                         report.append(f"- disasm operand mismatch ({label}) @{a:#x}: oracle={ora_insns[a]} r2sr={r2_insns[a]}")
                         shown += 1
 
+        # ---- Xrefs vs llvm-objdump (small fixtures only: per-target scan) ----
+        if ora_insns and oracle_funcs:
+            win_funcs = sorted(v for v in oracle_funcs if start <= v < stop)
+            if 0 < len(win_funcs) <= 64:
+                targets = set()
+                for mn2, ops2 in ora_insns.values():
+                    if mn2.startswith(("call", "b", "j")):
+                        last = ops2.rsplit(", ", 1)[-1].strip()
+                        if last.isdigit():
+                            targets.add(int(last))
+                agree = 0
+                for v in win_funcs:
+                    out = run([args.elf_dump, path, "xrefcount", f"{v:#x}"], timeout=300)
+                    first = out.splitlines()[0].strip() if out.splitlines() else "0"
+                    if (first not in ("0", "")) == (v in targets):
+                        agree += 1
+                M.put(label, "xrefs", "agree", frac(agree, len(win_funcs)))
+
         # ---- Pseudo-code on -g C fixtures: asm fallback + source structure ----
         is_g_fixture = ("_O0" in label or "_O2" in label or "libspec" in label) and "stripped" not in label
         pseudo_out = run([args.pseudo_bin, path, "--limit", "200"], timeout=900)
@@ -626,6 +668,39 @@ def main():
                 body = run([args.pseudo_bin, path, "--va", f"{loop_vas[0]:#x}"], timeout=300)
                 M.put(label, "pseudo", "loop_structured", 1.0 if ("for (" in body or "while (" in body) else 0.0)
 
+            def body_for(sym_name):
+                vas = [va_norm(s["va"]) for s in oracle_syms if s["name"] == sym_name]
+                if not vas:
+                    return None
+                return run([args.pseudo_bin, path, "--va", f"{vas[0]:#x}"], timeout=300)
+
+            # Source-derived structure checks from t.c: helper_calc has an
+            # if/else with two returns and a multiply; entry_func returns
+            # one of two string literals; fp_mix does float arithmetic.
+            for fn_name, min_ret, need_branch in (
+                ("helper_calc", 2, True),
+                ("entry_func", 1, True),
+                ("fp_mix", 1, False),
+                ("sum_loop", 1, True),
+            ):
+                fbody = body_for(fn_name)
+                if fbody is None:
+                    continue
+                M.put(label, "pseudo", f"{fn_name}_no_asm", 1.0 if 'asm("' not in fbody else 0.0)
+                M.put(label, "pseudo", f"{fn_name}_returns_ok", 1.0 if fbody.count("return") >= min_ret else 0.0)
+                if need_branch:
+                    M.put(label, "pseudo", f"{fn_name}_branches", 1.0 if ("if (" in fbody or "for (" in fbody or "while (" in fbody) else 0.0)
+            eb = body_for("entry_func")
+            if eb is not None:
+                M.put(label, "pseudo", "entry_refs_second_string", 1.0 if "SecondTargetString" in eb else 0.0)
+                M.put(label, "pseudo", "entry_refs_banner_string", 1.0 if "ZAppsDwarfBanner" in eb else 0.0)
+            fb = body_for("fp_mix")
+            if fb is not None:
+                M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)
+            hb = body_for("helper_calc")
+            if hb is not None:
+                M.put(label, "pseudo", "helper_has_mul3", 1.0 if ("* 3" in hb or "*3" in hb) else 0.0)
+
         summary_bits = []
         for k in sorted(M.d.keys()):
             if k.startswith(label + "/"):
@@ -633,6 +708,10 @@ def main():
         report.append("- " + ", ".join(summary_bits))
         report.append("")
 
+    if args.demangle_out:
+        with open(args.demangle_out, "w") as f:
+            for lbl, raw, od, r2 in dem_all:
+                f.write(f"{lbl}\t{raw}\t{od}\t{r2}\n")
     with open(args.metrics_out, "w") as f:
         json.dump(M.d, f, indent=1, sort_keys=True)
     with open(args.out, "w") as f:

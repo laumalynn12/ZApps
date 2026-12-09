@@ -201,6 +201,7 @@ jobs:
             --strings "$L/llvm-strings" \
             --baseline .github/baselines/accuracy.json \
             --out accuracy-report.md \
+            --demangle-out demangle-mismatches.tsv \
             --metrics-out accuracy-metrics.json
           cat accuracy-report.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -212,4 +213,5 @@ jobs:
           path: |
             accuracy-report.md
             accuracy-metrics.json
+            demangle-mismatches.tsv
           if-no-files-found: warn
