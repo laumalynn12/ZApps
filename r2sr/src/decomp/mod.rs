@@ -145,6 +145,7 @@ pub fn decompile(
     }
 
     let structured = structure_cfg(&cfg, &lifted);
+    print::set_print_arm(s.elf.arch == crate::binary::elf::Arch::Arm);
     let code = render_function(
         func_va,
         &display_name,

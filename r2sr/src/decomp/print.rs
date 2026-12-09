@@ -9,6 +9,18 @@ use crate::decomp::structure::{StructuredFunc, StructuredItem};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+thread_local! {
+    /// Set per decompile call: ARM32 register names (`r0`/`pc`) instead
+    /// of AArch64 (`x0`/...). Thread-local because the printer's many
+    /// recursive helpers take no context parameter.
+    static PRINT_ARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Select register naming for the next `render_function` on this thread.
+pub fn set_print_arm(arm: bool) {
+    PRINT_ARM.with(|c| c.set(arm));
+}
+
 const MAX_PRINT_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -787,7 +799,15 @@ fn write_reg(out: &mut String, r: u8) {
         REG_SP => out.push_str("sp"),
         REG_ZERO => out.push('0'),
         _ => {
-            let _ = write!(out, "x{r}");
+            if PRINT_ARM.with(|c| c.get()) {
+                if r == 15 {
+                    out.push_str("pc");
+                } else {
+                    let _ = write!(out, "r{r}");
+                }
+            } else {
+                let _ = write!(out, "x{r}");
+            }
         }
     }
 }
