@@ -408,6 +408,46 @@ class ReStudioFragment : Fragment() {
 
     private fun resetSessionViewState() = libraryOpenController.resetSessionViewState()
 
+    private val setupController: SetupController by lazy {
+        SetupController(
+            fragment = this,
+            mainHandler = mainHandler,
+            getBinding = { _binding },
+            switchTabCb = { switchTab(it) },
+            toggleDrawerCb = { toggleFlowDrawer(it) },
+            showGotoCb = { showGotoDialog() },
+            loadMoreListCb = { loadMoreListChunk() },
+            loadMoreDisasmCb = { loadMoreDisasmChunk() },
+            invalidateCacheCb = { invalidateTabCache(it) },
+            getSearchQuery = { currentSearchQuery(it) },
+            getTabFilter = { currentTabFilter(it) },
+            restoreDisasmCb = { va, hl, gen, scroll -> restoreOrLoadDisasm(va, hl, gen, scroll) },
+            applyChromeCb = { applyTabChrome() },
+            updateScopeCb = { updateDisasmScopeUi() },
+            hideKeyboard = { hideSearchKeyboard() },
+            loadPseudo = { va, title -> pseudoController.loadOrRestore(va, title) },
+            getSession = { session },
+            getSearchRunnable = { searchRunnable },
+            getQueryGeneration = { queryGeneration },
+            incQueryGeneration = { queryGeneration++ },
+            getIsFetchingMore = { isFetchingMore },
+            supportsPagedCb = { supportsPagedScroll(it) },
+            launchPicker = { pickFileLauncher.launch(arrayOf("*/*")) },
+            navigateCb = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
+            showMcpDialog = { mcpController.showMcpServerDialog() },
+        )
+    }
+
+    private fun setupInfiniteScroll(lm: LinearLayoutManager) = setupController.setupInfiniteScroll(lm)
+
+    private fun setupTopControls() = setupController.setupTopControls()
+
+    private fun setupTabs() = setupController.setupTabs()
+
+    private fun setupSearchAndFilters() = setupController.setupSearchAndFilters()
+
+    private fun setupXrefAndDisasmBars() = setupController.setupXrefAndDisasmBars()
+
     private fun toggleFlowDrawer(kind: FlowKind) = flowDrawerController.toggle(kind)
 
     private fun populateFlowDrawer(kind: FlowKind) = flowDrawerController.populateFlowDrawer(kind)
@@ -581,184 +621,6 @@ class ReStudioFragment : Fragment() {
         super.onDestroy()
         // Keep ReStudioStore.session and ReMcpController alive across Fragment/Activity recreation.
         pseudoController.shutdown()
-    }
-
-    private fun setupInfiniteScroll(lm: LinearLayoutManager) {
-        binding.rvContent.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                if (dy <= 0 || isFetchingMore) return
-                val totalVisible = lm.itemCount
-                val lastVisible = lm.findLastVisibleItemPosition()
-                if (totalVisible == 0 || lastVisible < totalVisible - SCROLL_PREFETCH_THRESHOLD) return
-
-                if (currentTab == Tab.DISASM) {
-                    if (hasMoreDisasm) loadMoreDisasmChunk()
-                } else if (supportsPagedScroll(currentTab) && loadedCount < totalCount) {
-                    loadMoreListChunk()
-                }
-            }
-        })
-    }
-
-    private fun setupTopControls() {
-        binding.btnPickLibrary.setOnClickListener {
-            pickFileLauncher.launch(arrayOf("*/*"))
-        }
-        binding.btnMcpToggle.setOnClickListener {
-            mcpController.showMcpServerDialog()
-        }
-        binding.btnMcpToggle.setOnLongClickListener {
-            mcpController.toggleMcpQuick()
-            true
-        }
-    }
-
-    private fun setupTabs() {
-        val tabPairs = listOf(
-            binding.btnTabSections to Tab.SECTIONS,
-            binding.btnTabStrings to Tab.STRINGS,
-            binding.btnTabFunctions to Tab.FUNCTIONS,
-            binding.btnTabSymbols to Tab.SYMBOLS,
-            binding.btnTabXrefs to Tab.XREFS,
-            binding.btnTabDisasm to Tab.DISASM,
-        )
-        for ((btn, tab) in tabPairs) {
-            btn.setOnClickListener { switchTab(tab) }
-        }
-    }
-
-    private fun setupSearchAndFilters() {
-        binding.etSearch.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                val nextQuery = s?.toString().orEmpty()
-                binding.btnClearSearch.visibility = if (nextQuery.isEmpty()) View.GONE else View.VISIBLE
-                if (isUpdatingSearchText) return
-                if (nextQuery == currentSearchQuery()) return
-                tabQueries[currentTab] = nextQuery
-                mainHandler.removeCallbacks(searchRunnable)
-                mainHandler.postDelayed(searchRunnable, 220L)
-            }
-        })
-        binding.etSearch.setOnEditorActionListener { _, actionId, event ->
-            val isSubmitAction = actionId == EditorInfo.IME_ACTION_SEARCH ||
-                actionId == EditorInfo.IME_ACTION_DONE ||
-                actionId == EditorInfo.IME_ACTION_GO ||
-                actionId == EditorInfo.IME_ACTION_SEND ||
-                (actionId == EditorInfo.IME_NULL && event?.keyCode == KeyEvent.KEYCODE_ENTER)
-            if (isSubmitAction || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
-                if (event == null || event.action == KeyEvent.ACTION_DOWN) {
-                    mainHandler.removeCallbacks(searchRunnable)
-                    val q = binding.etSearch.text?.toString().orEmpty()
-                    val needsRefresh = q != currentSearchQuery() || tabListCache[currentTab]?.query != q
-                    if (needsRefresh) {
-                        tabQueries[currentTab] = q
-                        invalidateTabCache(currentTab)
-                        refreshActiveTab()
-                    }
-                    hideSearchKeyboard()
-                }
-                true
-            } else {
-                false
-            }
-        }
-        binding.etSearch.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_UP) {
-                hideSearchKeyboard()
-                true
-            } else {
-                false
-            }
-        }
-        binding.btnClearSearch.setOnClickListener {
-            binding.etSearch.setText("")
-        }
-
-        val selectFilter = { idx: Int ->
-            val changed = when (currentTab) {
-                Tab.FUNCTIONS -> (functionFilter != idx).also { functionFilter = idx }
-                Tab.SYMBOLS -> (symbolFilter != idx).also { symbolFilter = idx }
-                else -> false
-            }
-            if (changed) {
-                updateFilterButtons()
-                invalidateTabCache(currentTab)
-                refreshActiveTab()
-            }
-        }
-        binding.btnFilter0.setOnClickListener { selectFilter(0) }
-        binding.btnFilter1.setOnClickListener { selectFilter(1) }
-        binding.btnFilter2.setOnClickListener { selectFilter(2) }
-    }
-
-    private fun setupXrefAndDisasmBars() {
-        binding.btnJumpXrefTarget.setOnClickListener {
-            if (xrefTargetVa != 0L) {
-                navigateToDisasm(xrefTargetVa, xrefTargetVa, xrefTargetLabel, pushHistory = true)
-            }
-        }
-        binding.btnNavBack.setOnClickListener {
-            if (navIndex > 0) {
-                navIndex--
-                val spot = navHistory[navIndex]
-                navigateToDisasm(spot.va, spot.highlightVa, spot.label, pushHistory = false)
-            }
-        }
-        binding.btnNavForward.setOnClickListener {
-            if (navIndex + 1 < navHistory.size) {
-                navIndex++
-                val spot = navHistory[navIndex]
-                navigateToDisasm(spot.va, spot.highlightVa, spot.label, pushHistory = false)
-            }
-        }
-        binding.btnGotoVa.setOnClickListener { showGotoDialog() }
-        binding.btnDisasmScope.setOnClickListener {
-            saveActiveTabScrollState()
-            if (isDisasmPseudoMode) {
-                isDisasmPseudoMode = false
-                applyTabChrome()
-            } else {
-                disasmScopeFunc = !disasmScopeFunc
-                updateDisasmScopeUi()
-            }
-            if (currentTab == Tab.DISASM && disasmStartVa != 0L) {
-                queryGeneration++
-                restoreOrLoadDisasm(disasmStartVa, disasmHighlightVa, queryGeneration, restoreCachedScroll = false)
-            }
-        }
-
-        binding.btnFlowCallers.setOnClickListener { toggleFlowDrawer(FlowKind.CALLERS) }
-        binding.btnFlowCallees.setOnClickListener { toggleFlowDrawer(FlowKind.CALLEES) }
-        binding.btnFlowData.setOnClickListener { toggleFlowDrawer(FlowKind.DATA_REFS) }
-        binding.btnFlowCfg.setOnClickListener { toggleFlowDrawer(FlowKind.CFG_BLOCKS) }
-        binding.btnFlowDeep.setOnClickListener { toggleFlowDrawer(FlowKind.DEEP_CALLS) }
-        binding.btnFlowPseudo.setOnClickListener {
-            if (session == null) return@setOnClickListener
-            saveActiveTabScrollState()
-            isDisasmPseudoMode = !isDisasmPseudoMode
-            applyTabChrome()
-            if (isDisasmPseudoMode) {
-                val target = currentFlow?.startVa?.takeIf { it != 0L }
-                    ?: disasmStartVa.takeIf { it != 0L }
-                    ?: (summary?.entryVa ?: 0L)
-                val title = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
-                pseudoController.loadOrRestore(target, title)
-            } else {
-                val target = disasmStartVa.takeIf { it != 0L } ?: (summary?.entryVa ?: 0L)
-                restoreOrLoadDisasm(target, disasmHighlightVa, queryGeneration, restoreCachedScroll = true)
-            }
-        }
-        binding.btnFlowAllXrefs.setOnClickListener {
-            val target = currentFlow?.startVa?.takeIf { it != 0L } ?: disasmStartVa
-            val name = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
-            openXrefsForTarget(target, name)
-        }
-        binding.btnCloseFlowDrawer.setOnClickListener {
-            activeFlowDrawer = null
-            binding.flowDrawer.visibility = View.GONE
-        }
     }
 
     private fun startLoadTimer(displayName: String) {
