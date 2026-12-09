@@ -47,7 +47,23 @@ fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: Arch) {
     let mut param_set = [false; 8];
     {
         let mut usage = [ArgUsage::default(); 8];
-        let collect = |e: &Expr, usage: &mut [ArgUsage; 8]| e.collect_arg_usage(usage);
+        // Pre-versioning reads are still `Expr::Reg`, so mark those
+        // too (by argument slot): without this, functions whose entry
+        // reads never took Arg form (e.g. x86 stores of edi) computed
+        // an empty parameter set and trimming was skipped entirely.
+        let collect = |e: &Expr, usage: &mut [ArgUsage; 8]| {
+            e.collect_arg_usage(usage);
+            let _ = e.clone().rewrite_regs(&mut |r, bits| {
+                if let Some(slot) = arg_slot_of(arch, r) {
+                    if bits == 32 {
+                        usage[slot as usize].read_32 = true;
+                    } else {
+                        usage[slot as usize].read_64 = true;
+                    }
+                }
+                Expr::Reg { reg: r, bits }
+            });
+        };
         for blk in blocks.iter() {
             for st in &blk.stmts {
                 match st {
