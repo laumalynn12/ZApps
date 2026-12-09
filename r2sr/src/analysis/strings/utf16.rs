@@ -63,6 +63,7 @@ pub(super) fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> U16Run 
     let mut i = start;
     let mut units = 0usize;
     let mut printable = 0usize;
+    let mut both_ascii = 0usize;
     // Cap the run at u32::MAX bytes (the old u16::MAX cap
     // truncated any UTF-16 run over 64 KiB, matching the old u16 byte_len).
     while (i - start) < u32::MAX as usize {
@@ -72,12 +73,28 @@ pub(super) fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> U16Run 
                 if is_printable {
                     printable += step / 2;
                 }
+                // Both bytes printable ASCII: the signature of plain
+                // ASCII text misread at the wrong parity, not UTF-16.
+                if (0x20..=0x7E).contains(&data[i]) && (0x20..=0x7E).contains(&data[i + 1]) {
+                    both_ascii += 1;
+                }
                 i += step;
             }
             None => break,
         }
     }
     if units < MIN_STRING_CHARS {
+        return U16Run {
+            accepted: None,
+            fail_pos: i,
+            no_terminator: false,
+        };
+    }
+    // Misaligned-ASCII guard: a run whose units are nearly all
+    // printable-ASCII byte pairs is plain ASCII text read at the wrong
+    // parity (genuine UTF-16 almost always has a zero or non-ASCII high
+    // byte, or a non-printable low byte).
+    if both_ascii * 5 > units * 4 {
         return U16Run {
             accepted: None,
             fail_pos: i,
