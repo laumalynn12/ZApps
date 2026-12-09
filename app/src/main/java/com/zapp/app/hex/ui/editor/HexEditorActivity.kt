@@ -21,6 +21,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -65,6 +67,7 @@ class HexEditorActivity : AppCompatActivity() {
     private var libraryChosen = false
     private var apkEntryPath: String? = null
     private var tempSoFile: File? = null
+    private var apkOverlay: View? = null
     private var pendingInstallApk: File? = null
     private var pendingInstallPkg: String? = null
     private var packageReceiverRegistered = false
@@ -90,6 +93,15 @@ class HexEditorActivity : AppCompatActivity() {
         if (uri == null) {
             finish()
             return
+        }
+        // APKs go through the library picker first; cover the editor until
+        // the user picks a library so raw APK bytes are never shown/editable.
+        val openedName = displayName(uri)
+        val uriPath = uri.path ?: ""
+        if (openedName.endsWith(".apk", ignoreCase = true) ||
+            uriPath.endsWith(".apk", ignoreCase = true)
+        ) {
+            showApkOverlay("Reading APK libraries...")
         }
         if (!openDocument(uri)) {
             toast("Cannot open file")
@@ -385,6 +397,37 @@ class HexEditorActivity : AppCompatActivity() {
 
     // ---- APK container mode ----
 
+    private fun showApkOverlay(text: String) {
+        hideApkOverlay()
+        val container = FrameLayout(this)
+        container.setBackgroundColor(ContextCompat.getColor(this, R.color.grid_bg))
+        val label = TextView(this)
+        label.text = text
+        label.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        label.gravity = Gravity.CENTER
+        container.addView(
+            label,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        (window.decorView as? ViewGroup)?.addView(
+            container,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        apkOverlay = container
+    }
+
+    private fun hideApkOverlay() {
+        apkOverlay?.let { overlay -> (overlay.parent as? ViewGroup)?.removeView(overlay) }
+        apkOverlay = null
+    }
+
     private fun maybeEnterApkMode(uri: Uri, displayName: String) {
         val pathName = uri.path ?: ""
         val isApk = displayName.endsWith(".apk", ignoreCase = true) ||
@@ -393,7 +436,10 @@ class HexEditorActivity : AppCompatActivity() {
         Thread {
             val apkFile = resolveApkFile(uri)
             if (apkFile == null) {
-                runOnUiThread { toast("Cannot read APK") }
+                runOnUiThread {
+                    hideApkOverlay()
+                    toast("Cannot read APK")
+                }
                 return@Thread
             }
             val libs = try {
@@ -402,6 +448,7 @@ class HexEditorActivity : AppCompatActivity() {
                 emptyList()
             }
             runOnUiThread {
+                hideApkOverlay()
                 if (libs.isEmpty()) {
                     toast("No native libraries in this APK")
                     return@runOnUiThread
@@ -440,47 +487,82 @@ class HexEditorActivity : AppCompatActivity() {
         val container = LinearLayout(this)
         container.orientation = LinearLayout.VERTICAL
         container.setBackgroundResource(R.drawable.bg_dialog)
-        container.setPadding(dp(12), dp(14), dp(12), dp(10))
+        container.setPadding(dp(16), dp(18), dp(16), dp(12))
+
         val titleView = TextView(this)
         titleView.text = "Select a library"
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
         titleView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
         titleView.setTypeface(titleView.typeface, android.graphics.Typeface.BOLD)
-        titleView.setPadding(dp(6), dp(2), dp(6), dp(10))
         container.addView(titleView)
+
+        val subView = TextView(this)
+        subView.text = apkContainerFile?.name ?: ""
+        subView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        subView.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+        subView.setPadding(0, dp(2), 0, dp(6))
+        container.addView(subView)
+
         val scroller = ScrollView(this)
         val listLayout = LinearLayout(this)
         listLayout.orientation = LinearLayout.VERTICAL
         scroller.addView(listLayout)
-        if (libs.size > 8) {
-            scroller.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(340),
-            )
-        }
+        scroller.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.55).toInt(),
+        )
         container.addView(scroller)
+
         val dialog = AlertDialog.Builder(this).setView(container).create()
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setOnDismissListener {
             if (!libraryChosen && tempSoFile == null) finish()
         }
+
+        var lastAbi: String? = null
         for (lib in libs) {
+            if (lib.abi != lastAbi) {
+                lastAbi = lib.abi
+                val header = TextView(this)
+                header.text = lib.abi
+                header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                header.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                header.setTypeface(header.typeface, android.graphics.Typeface.BOLD)
+                header.setPadding(dp(4), dp(12), dp(4), dp(4))
+                listLayout.addView(header)
+            }
             val row = LinearLayout(this)
-            row.orientation = LinearLayout.VERTICAL
-            row.setPadding(dp(10), dp(9), dp(10), dp(9))
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(8), dp(10), dp(8), dp(10))
             val out = TypedValue()
             theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
             row.background = ContextCompat.getDrawable(this, out.resourceId)
+
+            val texts = LinearLayout(this)
+            texts.orientation = LinearLayout.VERTICAL
+            texts.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             val nameView = TextView(this)
             nameView.text = lib.name
-            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             nameView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             nameView.typeface = android.graphics.Typeface.MONOSPACE
+            nameView.maxLines = 1
+            nameView.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             val metaView = TextView(this)
-            metaView.text = "${lib.abi} · ${SplitSelector.formatSize(lib.size)}"
+            metaView.text = SplitSelector.formatSize(lib.size)
             metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             metaView.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            row.addView(nameView)
-            row.addView(metaView)
+            texts.addView(nameView)
+            texts.addView(metaView)
+            row.addView(texts)
+
+            val chevron = TextView(this)
+            chevron.text = "›"
+            chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            chevron.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            row.addView(chevron)
+
             row.setOnClickListener {
                 if (document?.dirty == true) {
                     toast("Unsaved changes - save first")
@@ -492,17 +574,27 @@ class HexEditorActivity : AppCompatActivity() {
                 openLibraryEntry(lib)
             }
             listLayout.addView(row)
+
+            val divider = View(this)
+            divider.setBackgroundColor(ContextCompat.getColor(this, R.color.divider))
+            divider.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
+            )
+            listLayout.addView(divider)
         }
         dialog.show()
+        dialog.window?.attributes = dialog.window?.attributes?.apply { dimAmount = 0.65f }
     }
 
     private fun openLibraryEntry(lib: ApkLibScanner.LibEntry) {
         val apk = apkContainerFile ?: return
+        showApkOverlay("Extracting ${lib.name}...")
         Thread {
             try {
                 val tmp = File(cacheDir, "hex_lib_${System.currentTimeMillis()}.so")
                 ApkLibScanner.extract(apk, lib.path, tmp)
                 runOnUiThread {
+                    hideApkOverlay()
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     tempSoFile?.delete()
                     tempSoFile = tmp
@@ -517,7 +609,10 @@ class HexEditorActivity : AppCompatActivity() {
                     updateUndoRedo()
                 }
             } catch (_: Exception) {
-                runOnUiThread { toast("Cannot extract library") }
+                runOnUiThread {
+                    hideApkOverlay()
+                    toast("Cannot extract library")
+                }
             }
         }.start()
     }
@@ -1017,6 +1112,7 @@ class HexEditorActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        hideApkOverlay()
         unregisterPackageReceiver()
         document?.close()
         tempSoFile?.delete()

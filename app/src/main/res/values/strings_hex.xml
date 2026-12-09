@@ -5,5 +5,5 @@
     <string name="hex_logo_text">{ 7F }</string>
     <string name="hex_tagline">View and edit binary files byte by byte</string>
     <string name="hex_select_file">SELECT FILE</string>
-    <string name="hex_hint">Pick a .so or any other binary file</string>
+    <string name="hex_hint">Pick a .so, an .apk (choose a library to edit), or any binary file</string>
 </resources>
