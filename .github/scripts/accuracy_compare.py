@@ -411,6 +411,8 @@ def main():
         # writable only when SHF_STRINGS ('S').
         scan_ranges = []
         for sname, o in oracle_secs.items():
+            if sname.startswith(".eh_frame") or sname.startswith(".note") or sname.startswith(".ARM.ex") or sname == ".gcc_except_table":
+                continue  # binary tables r2sr deliberately does not scan
             flg = o["flags"]
             if o["type"] == "PROGBITS" and "A" in flg and "X" not in flg and ("W" not in flg or "S" in flg) and o["size"] > 0:
                 scan_ranges.append((o["off"], o["off"] + o["size"]))
