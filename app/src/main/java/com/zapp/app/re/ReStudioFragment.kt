@@ -439,6 +439,8 @@ class ReStudioFragment : Fragment() {
             getUpdatingSearchText = { isUpdatingSearchText },
             refreshTabCb = { refreshActiveTab() },
             updateFilterCb = { updateFilterButtons() },
+            saveScrollCb = { saveActiveTabScrollState() },
+            getSummary = { summary },
         )
     }
 

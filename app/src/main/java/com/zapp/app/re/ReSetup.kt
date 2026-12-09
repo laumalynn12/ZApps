@@ -43,6 +43,8 @@ class SetupController(
     private val getUpdatingSearchText: () -> Boolean,
     private val refreshTabCb: () -> Unit,
     private val updateFilterCb: () -> Unit,
+    private val saveScrollCb: () -> Unit,
+    private val getSummary: () -> LibrarySummary?,
 ) {
     fun setupInfiniteScroll(lm: LinearLayoutManager) {
         val b = getBinding() ?: return
@@ -181,12 +183,12 @@ class SetupController(
         }
         b.btnGotoVa.setOnClickListener { showGotoCb() }
         b.btnDisasmScope.setOnClickListener {
-            saveActiveTabScrollState()
+            saveScrollCb()
             if (ReStudioStore.isDisasmPseudoMode) {
                 ReStudioStore.isDisasmPseudoMode = false
                 applyChromeCb()
             } else {
-                disasmScopeFunc = !disasmScopeFunc
+                ReStudioStore.disasmScopeFunc = !ReStudioStore.disasmScopeFunc
                 updateScopeCb()
             }
             if (ReStudioStore.currentTab == Tab.DISASM && ReStudioStore.disasmStartVa != 0L) {
@@ -202,23 +204,23 @@ class SetupController(
         b.btnFlowDeep.setOnClickListener { toggleDrawerCb(FlowKind.DEEP_CALLS) }
         b.btnFlowPseudo.setOnClickListener {
             if (getSession() == null) return@setOnClickListener
-            saveActiveTabScrollState()
+            saveScrollCb()
             ReStudioStore.isDisasmPseudoMode = !ReStudioStore.isDisasmPseudoMode
             applyChromeCb()
             if (ReStudioStore.isDisasmPseudoMode) {
-                val target = currentFlow?.startVa?.takeIf { it != 0L }
+                val target = ReStudioStore.currentFlow?.startVa?.takeIf { it != 0L }
                     ?: ReStudioStore.disasmStartVa.takeIf { it != 0L }
-                    ?: (summary?.entryVa ?: 0L)
-                val title = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
+                    ?: (getSummary()?.entryVa ?: 0L)
+                val title = ReStudioStore.currentFlow?.funcName ?: ReTsvParser.formatHex(target)
                 loadPseudo(target, title)
             } else {
-                val target = ReStudioStore.disasmStartVa.takeIf { it != 0L } ?: (summary?.entryVa ?: 0L)
+                val target = ReStudioStore.disasmStartVa.takeIf { it != 0L } ?: (getSummary()?.entryVa ?: 0L)
                 restoreDisasmCb(target, ReStudioStore.disasmHighlightVa, getQueryGeneration(), true)
             }
         }
         b.btnFlowAllXrefs.setOnClickListener {
-            val target = currentFlow?.startVa?.takeIf { it != 0L } ?: ReStudioStore.disasmStartVa
-            val name = currentFlow?.funcName ?: ReTsvParser.formatHex(target)
+            val target = ReStudioStore.currentFlow?.startVa?.takeIf { it != 0L } ?: ReStudioStore.disasmStartVa
+            val name = ReStudioStore.currentFlow?.funcName ?: ReTsvParser.formatHex(target)
             openXrefsForTarget(target, name)
         }
         b.btnCloseFlowDrawer.setOnClickListener {
