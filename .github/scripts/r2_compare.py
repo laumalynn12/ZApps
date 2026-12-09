@@ -180,7 +180,11 @@ def main():
         if a == b:
             return True
         # Capstone alias mov reg,#imm vs r2 raw orr reg,wzr,#imm: same encoding.
-        return a == "mov" and b == "orr" and ("wzr" in r2_insns[va][2] or "xzr" in r2_insns[va][2])
+        if a == "mov" and b == "orr" and ("wzr" in r2_insns[va][2] or "xzr" in r2_insns[va][2]):
+            return True
+        # ARM condition-suffix presentation: bxeq vs bx, popeq vs pop.
+        conds = ("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le")
+        return any(b == a + c or a == b + c for c in conds)
 
     mn_ok = sum(1 for va in both if mn_equal(va))
     mn_alias = sum(1 for va in both if r2sr_sampled[va][1] != r2_insns[va][1] and mn_equal(va))
@@ -198,6 +202,12 @@ def main():
         if ma and mb:
             disp = int(ma.group(2), 16) * (1 if ma.group(1) == "+" else -1)
             return va + a[0] + disp == int(mb.group(1), 16)
+        # ARM/Thumb PC-relative literal loads resolve to absolute too.
+        mp = re.search(r"\[pc,\s*#(-?0x[0-9a-f]+)\]", a[2].lower())
+        if mp and mb:
+            disp = int(mp.group(1), 16)
+            target = int(mb.group(1), 16)
+            return target in (va + 4 + disp, va + 8 + disp)
         return False
 
     op_ok = sum(
@@ -210,7 +220,7 @@ def main():
     lines.append(f"- sampled functions: {len(sampled)}")
     lines.append(f"- instructions: r2sr={len(r2sr_sampled)} radare2={len(r2_insns)} common={len(both)}")
     lines.append(f"- boundary agreement: {boundary:.2f}%")
-    lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}% (incl. {mn_alias} alias-only mov/orr)")
+    lines.append(f"- mnemonic agreement (common addrs): {mn_pct:.2f}% (incl. {mn_alias} alias-only)")
     lines.append(f"- operand agreement (normalized, common addrs): {op_pct:.2f}%")
     only_r2sr_all = set(r2sr_sampled) - set(r2_insns)
     only_r2_all = set(r2_insns) - set(r2sr_sampled)
