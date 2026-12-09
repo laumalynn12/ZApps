@@ -131,5 +131,3 @@ pub(super) fn write_reg(out: &mut String, r: u8, bits: u8) {
     }
 }
 
-/// Whether an `Expr::Raw` string may be printed verbatim: a numeric
-/// literal or an FP/SIMD register name. Anything else is an undefined

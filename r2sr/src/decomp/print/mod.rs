@@ -36,6 +36,7 @@ pub use archreg::set_print_arch;
 pub use render::render_function;
 
 use archreg::*;
+use expr::*;
 use exprs::*;
 use locals::*;
 use lval::*;
