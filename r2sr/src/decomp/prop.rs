@@ -178,6 +178,22 @@ fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
     }
 }
 
+/// Whether a demangled function name denotes a constructor or
+/// destructor (`Class::Class(...)`, `Class::~Class(...)`, including
+/// template classes). Those never return a value, whatever scratch
+/// writes x0 received along the way.
+fn is_ctor_or_dtor_name(name: &str) -> bool {
+    let Some(open) = name.find('(') else {
+        return false;
+    };
+    let head = &name[..open];
+    let Some((cls, meth)) = head.rsplit_once("::") else {
+        return false;
+    };
+    let cls_last = cls.rsplit("::").next().unwrap_or(cls);
+    meth.trim_start_matches('~') == cls_last
+}
+
 pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> PropResult {
     let n = blocks.len();
     if n == 0 {
@@ -342,6 +358,9 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
             returns_value = true;
             break;
         }
+    }
+    if is_ctor_or_dtor_name(&cfg.func_name) {
+        returns_value = false;
     }
 
     // Cross-block variables get reserved persistent IDs across blocks.
