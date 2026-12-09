@@ -20,6 +20,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use adrp::{step_adrp_state, ArmPicState};
 pub use find::{
     describe_data_target, describe_data_target_with, find_xrefs_to, inspect_function_flow,
     inspect_function_flow_with,
