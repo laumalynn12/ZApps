@@ -10,7 +10,7 @@ pub struct SignGraph {
 }
 
 impl SignGraph {
-    fn from_cfg(cfg: &FunctionCfg) -> Self {
+    pub(super) fn from_cfg(cfg: &FunctionCfg) -> Self {
         let nbbs = cfg.blocks.len() as i32;
         let edges = cfg.edges.len() as i32;
         let ebbs = cfg
@@ -32,7 +32,7 @@ impl SignGraph {
         }
     }
 
-    fn field_score(a: i64, b: i64) -> f64 {
+    pub(super) fn field_score(a: i64, b: i64) -> f64 {
         let max = a.max(b).max(1);
         1.0 - (a - b).abs() as f64 / max as f64
     }
@@ -91,7 +91,7 @@ pub struct SignOptions {
 }
 
 impl Default for SignOptions {
-    fn default() -> Self {
+    pub(super) fn default() -> Self {
         SignOptions {
             min_size: 16,
             named_only: true,

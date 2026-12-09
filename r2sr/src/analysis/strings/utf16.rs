@@ -53,10 +53,10 @@ pub(super) fn utf16_unit_step(data: &[u8], i: usize, end: usize) -> Option<(usiz
 /// too few units or a bad printable ratio are never skipped either, because
 /// a suffix of such a run could pass those checks while the terminator
 /// (present at `fail_pos` in those cases) lets it be accepted.
-struct U16Run {
-    accepted: Option<(usize, usize)>,
-    fail_pos: usize,
-    no_terminator: bool,
+pub(super) struct U16Run {
+    pub(super) accepted: Option<(usize, usize)>,
+    pub(super) fail_pos: usize,
+    pub(super) no_terminator: bool,
 }
 
 pub(super) fn scan_utf16le_run(data: &[u8], start: usize, end: usize) -> U16Run {
