@@ -171,3 +171,4 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
         val fn = if (loc.functionName.isNotEmpty()) " in ${loc.functionName}" else ""
         return "${ReTsvParser.formatHex(targetVa)} -> ${loc.file}:${loc.line}:${loc.column}$fn"
     }
+}
