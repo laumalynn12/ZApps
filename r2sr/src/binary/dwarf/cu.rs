@@ -33,7 +33,7 @@ pub(super) fn parse_one_cu(
     let abbrev = abbrev_cache
         .entry(abbrev_offset)
         .or_insert_with(|| {
-            parse_abbrev_table(secs.abbrev, abbrev_off_usize, le).unwrap_or_default()
+            parse_abbrev_table(&secs.abbrev, abbrev_off_usize, le).unwrap_or_default()
         })
         .clone();
 

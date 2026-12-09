@@ -37,8 +37,8 @@ impl<'a> FormCtx<'a> {
     pub(super) fn resolve_strx(&self, idx: u64) -> String {
         let esz: u64 = if self.dwarf64 { 8 } else { 4 };
         let byte_off = (self.str_offsets_base as u64).saturating_add(idx.saturating_mul(esz));
-        match read_at(self.secs.str_offsets, byte_off, esz as usize, self.le) {
-            Some(off) => self.resolve_str(self.secs.str_tab, off),
+        match read_at(&self.secs.str_offsets, byte_off, esz as usize, self.le) {
+            Some(off) => self.resolve_str(&self.secs.str_tab, off),
             None => String::new(),
         }
     }
@@ -46,7 +46,7 @@ impl<'a> FormCtx<'a> {
     pub(super) fn resolve_addrx(&self, idx: u64) -> Result<u64, String> {
         let byte_off = (self.addr_base as u64)
             .saturating_add(idx.saturating_mul(self.addr_size as u64));
-        read_at(self.secs.addr, byte_off, self.addr_size, self.le)
+        read_at(&self.secs.addr, byte_off, self.addr_size, self.le)
             .ok_or_else(|| "addrx oob".to_string())
     }
 }
@@ -87,7 +87,7 @@ pub(super) fn read_form(
         0x0d => Val::Data(r.sleb()? as u64),
         0x0e => {
             let off = read_offset(r, ctx.dwarf64)?;
-            Val::Str(ctx.resolve_str(ctx.secs.str_tab, off))
+            Val::Str(ctx.resolve_str(&ctx.secs.str_tab, off))
         }
         0x0f => Val::Data(r.uleb()?),
         0x10 => {
@@ -138,7 +138,7 @@ pub(super) fn read_form(
         }
         0x1f => {
             let off = read_offset(r, ctx.dwarf64)?;
-            Val::Str(ctx.resolve_str(ctx.secs.line_str, off))
+            Val::Str(ctx.resolve_str(&ctx.secs.line_str, off))
         }
         0x20 => {
             r.take(8)?;

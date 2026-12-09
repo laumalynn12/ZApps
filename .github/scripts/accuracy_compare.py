@@ -127,6 +127,16 @@ def canon_insn(mnem, ops):
         # GNU assembler alias: li rd, imm == addiu rd, zero, imm.
         rd, _, imm = ops.partition(", ")
         return ("addiu", f"{rd}, zero, {imm}")
+    if mnem == "mov":
+        # AArch64 MOVi alias: capstone prints `mov rd, imm`, llvm-objdump
+        # prints `orr rd, wzr/xzr, imm` (same encoding).
+        parts = ops.split(", ")
+        if len(parts) == 2 and re.fullmatch(r"-?\d+", parts[1]):
+            return ("orr", f"{parts[0]}, zr, {parts[1]}")
+    if mnem == "orr":
+        parts = ops.split(", ")
+        if len(parts) == 3 and parts[1] in ("zr", "wzr", "xzr"):
+            return ("orr", f"{parts[0]}, zr, {parts[2]}")
     return (mnem, ops)
 
 

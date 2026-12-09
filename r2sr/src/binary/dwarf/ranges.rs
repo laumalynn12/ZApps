@@ -65,11 +65,11 @@ pub(super) fn rnglist_offset(
 ) -> Option<usize> {
     let header_size = if dwarf64 { 20 } else { 12 };
     if let Some(hs) = base.checked_sub(header_size) {
-        if let Some(off) = rnglist_offset_in_contribution(secs.rnglists, hs, idx, le) {
+        if let Some(off) = rnglist_offset_in_contribution(&secs.rnglists, hs, idx, le) {
             return Some(off);
         }
     }
-    rnglist_offset_in_contribution(secs.rnglists, 0, idx, le)
+    rnglist_offset_in_contribution(&secs.rnglists, 0, idx, le)
 }
 
 pub(super) fn parse_rnglist_at(
@@ -87,7 +87,7 @@ pub(super) fn parse_rnglist_at(
     let mut base: u64 = 0;
     let resolve_x = |idx: u64| -> Option<u64> {
         let byte_off = (addr_base as u64).saturating_add(idx.saturating_mul(addr_size as u64));
-        read_at(secs.addr, byte_off, addr_size, le)
+        read_at(&secs.addr, byte_off, addr_size, le)
     };
     while r.remaining() > 0 {
         let Ok(code) = r.u8() else { break };
@@ -153,7 +153,7 @@ pub(super) fn resolve_ranges(
             if version >= 5 {
                 parse_rnglist_at(secs, off, addr_size, le, addr_base)
             } else {
-                parse_debug_ranges(secs.ranges, off as u64, addr_size, le)
+                parse_debug_ranges(&secs.ranges, off as u64, addr_size, le)
             }
         }
         (0x23, Val::Data(idx)) => {
