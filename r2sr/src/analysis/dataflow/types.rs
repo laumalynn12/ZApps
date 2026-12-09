@@ -42,7 +42,7 @@ pub enum AbsVal {
 }
 
 impl AbsVal {
-    fn join(self, other: AbsVal) -> AbsVal {
+    pub(super) fn join(self, other: AbsVal) -> AbsVal {
         if self == other {
             self
         } else {
@@ -93,7 +93,7 @@ pub(super) struct AbsState {
 }
 
 impl AbsState {
-    fn entry(arch: Arch) -> Self {
+    pub(super) fn entry(arch: Arch) -> Self {
         let mut s = Self {
             regs: [AbsVal::Unknown; 32],
             fp_regs: [AbsVal::Unknown; 32],
@@ -134,7 +134,7 @@ impl AbsState {
     /// Writes a GPR value and maintains its prepared bit: a known value
     /// counts as prepared, `Unknown` clears the bit (the register was
     /// overwritten with an unmodelled value).
-    fn set_reg(&mut self, idx: usize, val: AbsVal) {
+    pub(super) fn set_reg(&mut self, idx: usize, val: AbsVal) {
         if idx >= 32 {
             return;
         }
@@ -148,7 +148,7 @@ impl AbsState {
     }
 
     /// Overwrites a GPR with `Unknown` and clears its prepared bit.
-    fn clear_reg(&mut self, idx: usize) {
+    pub(super) fn clear_reg(&mut self, idx: usize) {
         if idx >= 32 {
             return;
         }
@@ -158,7 +158,7 @@ impl AbsState {
     }
 
     /// Writes an FP register value, maintaining its prepared bit.
-    fn set_fp(&mut self, idx: usize, val: AbsVal) {
+    pub(super) fn set_fp(&mut self, idx: usize, val: AbsVal) {
         if idx >= 32 {
             return;
         }
@@ -172,7 +172,7 @@ impl AbsState {
     }
 
     /// Overwrites an FP register with `Unknown` and clears its prepared bit.
-    fn clear_fp(&mut self, idx: usize) {
+    pub(super) fn clear_fp(&mut self, idx: usize) {
         if idx >= 32 {
             return;
         }
@@ -181,15 +181,15 @@ impl AbsState {
         self.written_fp &= !(1u32 << idx);
     }
 
-    fn is_prepared(&self, idx: usize) -> bool {
+    pub(super) fn is_prepared(&self, idx: usize) -> bool {
         idx < 32 && (self.prepared_gpr >> idx) & 1 == 1
     }
 
-    fn is_fp_prepared(&self, idx: usize) -> bool {
+    pub(super) fn is_fp_prepared(&self, idx: usize) -> bool {
         idx < 32 && (self.prepared_fp >> idx) & 1 == 1
     }
 
-    fn join_from(&mut self, other: &AbsState) -> bool {
+    pub(super) fn join_from(&mut self, other: &AbsState) -> bool {
         let mut changed = false;
         for i in 0..32 {
             let joined = self.regs[i].join(other.regs[i]);
@@ -247,7 +247,7 @@ impl AbsState {
         changed
     }
 
-    fn stack_store(&mut self, off: i64, val: AbsVal) {
+    pub(super) fn stack_store(&mut self, off: i64, val: AbsVal) {
         for i in 0..self.stack_used {
             if self.stack[i].0 == off {
                 self.stack[i].1 = val;
@@ -264,7 +264,7 @@ impl AbsState {
         }
     }
 
-    fn stack_load(&self, off: i64) -> AbsVal {
+    pub(super) fn stack_load(&self, off: i64) -> AbsVal {
         for &(o, v) in self.stack.iter().take(self.stack_used) {
             if o == off {
                 return v;
