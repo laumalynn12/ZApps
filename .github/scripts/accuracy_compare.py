@@ -464,7 +464,12 @@ def main():
             M.put(label, "dwarf", "subprogram_va_recall", frac(sub_va_hit, len(oracle_subs)))
             if oracle_subs and not r2_subs:
                 summ = next((ln.strip() for ln in dwarf_out.splitlines() if ln.startswith("SUMMARY")), "(no SUMMARY line)")
-                report.append(f"- dwarf r2sr parsed nothing ({label}): {summ[:200]}")
+                dbg_secs = ",".join(
+                    f"{n}({r2_secs[n]['type_num']},flags={r2_secs[n]['flags']:#x})"
+                    for n in sorted(r2_secs)
+                    if "debug" in n
+                )
+                report.append(f"- dwarf r2sr parsed nothing ({label}): {summ[:160]} sections: {dbg_secs[:300]}")
             dd_lines = run([args.dwarfdump, "--debug-line", path])
             ora_rows = len(re.findall(r"0x[0-9a-f]+\s+\d+\s+\d+\s+\d+\s+", dd_lines))
             if ora_rows:

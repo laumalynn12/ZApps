@@ -6,6 +6,12 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// argument lists onto the template-parameter scope. In type context
     /// (`name_ctx == false`) they do not.
     pub(super) fn parse_name(&mut self, name_ctx: bool) -> Option<NameInfo> {
+        // Local-name marker (`_ZL5cause`, `_ZN9libunwindL24...`): dropped.
+        if self.peek() == Some(b'L')
+            && self.buf.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            self.pos += 1;
+        }
         match self.peek()? {
             b'N' => self.parse_nested_name(name_ctx),
             b'S' => {
@@ -304,6 +310,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.pos += 1;
                 closed = true;
                 break;
+            }
+            if b == b'L'
+                && self.buf.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit())
+            {
+                self.pos += 1;
+                continue;
             }
             // Parse one component. `is_sub` marks components that are
             // themselves substitutions (never re-added as a prefix).

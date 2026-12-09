@@ -279,6 +279,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// Unqualified name for `sr` / `Dt` operands: source name (optionally
     /// with template arguments), substitution, or operator.
     pub(super) fn parse_unqualified_name(&mut self) -> Option<String> {
+        if self.peek() == Some(b'L')
+            && self.buf.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            self.pos += 1;
+        }
         match self.peek()? {
             _ if self.peek()?.is_ascii_digit() => {
                 let name = self.read_source_name()?;
@@ -383,7 +388,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             (disc - 1).to_string()
         };
-        Some(format!("'lambda{}({})'", num, inner))
+        Some(format!("'lambda{}'({})", num, inner))
     }
 
     pub(super) fn parse_substitution(&mut self) -> Option<(String, SubKind)> {

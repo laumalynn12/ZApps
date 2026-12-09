@@ -512,4 +512,14 @@
             demangle_symbol("_ZNSt6__ndk17codecvtIDsDu9mbstate_tED0Ev"),
             "std::__ndk1::codecvt<char16_t, char8_t, mbstate_t>::~codecvt()"
         );
+        // Local-name `L` markers are dropped (verified against llvm-cxxfilt).
+        assert_eq!(demangle_symbol("_ZL5cause"), "cause");
+        assert_eq!(
+            demangle_symbol("_ZL28demangling_terminate_handlerv"),
+            "demangling_terminate_handler()"
+        );
+        assert_eq!(
+            demangle_symbol("_ZN9libunwindL24findUnwindSectionsByPhdrEP12dl_phdr_infojPv"),
+            "libunwind::findUnwindSectionsByPhdr(dl_phdr_info*, unsigned int, void*)"
+        );
     }
