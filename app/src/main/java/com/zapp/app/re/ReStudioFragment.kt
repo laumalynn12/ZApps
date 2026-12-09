@@ -315,6 +315,66 @@ class ReStudioFragment : Fragment() {
 
     private fun loadMoreDisasmChunk() = disasmLoaderController.loadMoreDisasmChunk()
 
+    private val tabChromeController: TabChromeController by lazy {
+        TabChromeController(
+            fragment = this,
+            getBinding = { _binding },
+            getSession = { session },
+            getListAdapter = { listAdapter },
+            getDisasmAdapter = { disasmAdapter },
+            getPseudoAdapter = { pseudoController.adapter },
+            getQueryGeneration = { queryGeneration },
+            getUpdatingSearchText = { isUpdatingSearchText },
+            setUpdatingSearchText = { isUpdatingSearchText = it },
+            setIsFetchingMore = { isFetchingMore = it },
+            getSearchQuery = { tab -> currentSearchQuery(tab) },
+            getTabFilter = { tab -> currentTabFilter(tab) },
+            getSummary = { summary },
+            refreshTabCb = { refreshActiveTab() },
+            restoreDisasmCb = { va, hl, gen, scroll -> restoreOrLoadDisasm(va, hl, gen, scroll) },
+            renderEmpty = { renderEmptyState() },
+            updateStatus = { tab, total -> updateStatusLabel(tab, total) },
+            invalidateCache = { tab -> invalidateTabCache(tab) },
+            copyCb = { text, label -> copyToClipboard(text, label) },
+            hideKeyboard = { hideSearchKeyboard() },
+            removeSearchCallbacks = { mainHandler.removeCallbacks(searchRunnable) },
+        )
+    }
+
+    private val rowClickController: RowClickController by lazy {
+        RowClickController(
+            navigate = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
+            openPseudo = { va, lbl -> openPseudoFor(va, lbl) },
+            openXrefs = { va, lbl -> openXrefsForTarget(va, lbl) },
+            copyCb = { text, label -> copyToClipboard(text, label) },
+        )
+    }
+
+    private fun switchTab(tab: Tab) = tabChromeController.switchTab(tab)
+
+    private fun syncSearchInputForTab(tab: Tab) = tabChromeController.syncSearchInputForTab(tab)
+
+    private fun captureContentScroll(): Pair<Int, Int> = tabChromeController.captureContentScroll()
+
+    private fun restoreContentScroll(pos: Int, topOffset: Int) =
+        tabChromeController.restoreContentScroll(pos, topOffset)
+
+    private fun saveActiveTabScrollState() = tabChromeController.saveActiveTabScrollState()
+
+    private fun restoreOrRefreshActiveTab() = tabChromeController.restoreOrRefreshActiveTab()
+
+    private fun applyTabChrome() = tabChromeController.applyTabChrome()
+
+    private fun updateFilterButtons() = tabChromeController.updateFilterButtons()
+
+    private fun updateDisasmScopeUi() = tabChromeController.updateDisasmScopeUi()
+
+    private fun handleListRowClick(row: ReRowUi) = rowClickController.handleListRowClick(row)
+
+    private fun handleFlowRowClick(row: ReRowUi) = rowClickController.handleFlowRowClick(row)
+
+    private fun handleDisasmRowClick(row: DisasmRow) = rowClickController.handleDisasmRowClick(row)
+
     private fun toggleFlowDrawer(kind: FlowKind) = flowDrawerController.toggle(kind)
 
     private fun populateFlowDrawer(kind: FlowKind) = flowDrawerController.populateFlowDrawer(kind)
@@ -939,20 +999,6 @@ class ReStudioFragment : Fragment() {
         Toast.makeText(context, getString(R.string.re_pick_error, msg), Toast.LENGTH_LONG).show()
     }
 
-    private fun switchTab(tab: Tab) {
-        hideSearchKeyboard()
-        if (currentTab == tab) return
-        mainHandler.removeCallbacks(searchRunnable)
-        saveActiveTabScrollState()
-        queryGeneration++
-        isFetchingMore = false
-        setLoading(false)
-        currentTab = tab
-        syncSearchInputForTab(tab)
-        applyTabChrome()
-        restoreOrRefreshActiveTab()
-    }
-
     private fun currentSearchQuery(tab: Tab = currentTab): String = tabQueries[tab].orEmpty()
 
     private fun currentTabFilter(tab: Tab = currentTab): Int = when (tab) {
@@ -961,260 +1007,8 @@ class ReStudioFragment : Fragment() {
         else -> 0
     }
 
-    private fun syncSearchInputForTab(tab: Tab) {
-        val q = tabQueries[tab].orEmpty()
-        isUpdatingSearchText = true
-        if (binding.etSearch.text?.toString().orEmpty() != q) {
-            binding.etSearch.setText(q)
-            binding.etSearch.setSelection(q.length)
-        }
-        binding.btnClearSearch.visibility = if (q.isEmpty()) View.GONE else View.VISIBLE
-        isUpdatingSearchText = false
-    }
-
     private fun invalidateTabCache(tab: Tab) {
         tabListCache.remove(tab)
-    }
-
-    private fun captureContentScroll(): Pair<Int, Int> {
-        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return 0 to 0
-        val pos = lm.findFirstVisibleItemPosition()
-        if (pos == RecyclerView.NO_POSITION) return 0 to 0
-        val top = lm.findViewByPosition(pos)?.top ?: 0
-        return pos to top
-    }
-
-    private fun restoreContentScroll(pos: Int, topOffset: Int) {
-        val lm = _binding?.rvContent?.layoutManager as? LinearLayoutManager ?: return
-        val clamped = pos.coerceAtLeast(0)
-        binding.rvContent.post {
-            if (_binding == null) return@post
-            lm.scrollToPositionWithOffset(clamped, topOffset)
-        }
-    }
-
-    private fun saveActiveTabScrollState() {
-        val (pos, top) = captureContentScroll()
-        if (currentTab == Tab.DISASM) {
-            val key = DisasmCacheKey(disasmStartVa, disasmScopeFunc)
-            disasmCache[key]?.let {
-                it.scrollPos = pos
-                it.scrollOffset = top
-            }
-        } else {
-            tabListCache[currentTab]?.let {
-                it.scrollPos = pos
-                it.scrollOffset = top
-            }
-        }
-    }
-
-    private fun restoreOrRefreshActiveTab() {
-        val activeSession = session
-        if (activeSession == null || !activeSession.isOpen) {
-            renderEmptyState()
-            return
-        }
-
-        if (currentTab == Tab.DISASM) {
-            val target = if (disasmStartVa != 0L) disasmStartVa else (summary?.entryVa ?: 0L)
-            disasmStartVa = target
-            restoreOrLoadDisasm(target, disasmHighlightVa, queryGeneration, restoreCachedScroll = true)
-            return
-        }
-
-        val cached = if (currentTab == Tab.XREFS) {
-            xrefHistoryCache[xrefTargetVa]?.also { tabListCache[Tab.XREFS] = it }
-        } else {
-            tabListCache[currentTab]?.takeIf {
-                it.query == currentSearchQuery(currentTab) && it.filter == currentTabFilter(currentTab)
-            }
-        }
-
-        if (cached != null) {
-            loadedCount = cached.loadedCount
-            totalCount = cached.totalCount
-            isFetchingMore = false
-            listAdapter.submitList(cached.rows)
-            restoreContentScroll(cached.scrollPos, cached.scrollOffset)
-
-            if (currentTab == Tab.XREFS) {
-                binding.tvXrefTarget.text = "Xrefs to ${cached.xrefTargetLabel} (${ReTsvParser.formatHex(cached.xrefTargetVa)})"
-                binding.btnJumpXrefTarget.visibility = if (cached.xrefTargetVa != 0L) View.VISIBLE else View.GONE
-            }
-
-            updateStatusLabel(currentTab, cached.totalCount)
-            binding.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
-            if (cached.rows.isEmpty()) {
-                binding.tvEmptyState.text = cached.emptyText
-            }
-            return
-        }
-
-        refreshActiveTab()
-    }
-
-    private fun applyTabChrome() {
-        val ctx = context ?: return
-        val teal = ContextCompat.getColor(ctx, R.color.teal)
-        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
-
-        val tabs = listOf(
-            binding.btnTabSections to Tab.SECTIONS,
-            binding.btnTabStrings to Tab.STRINGS,
-            binding.btnTabFunctions to Tab.FUNCTIONS,
-            binding.btnTabSymbols to Tab.SYMBOLS,
-            binding.btnTabXrefs to Tab.XREFS,
-            binding.btnTabDisasm to Tab.DISASM,
-        )
-        for ((btn, t) in tabs) {
-            val active = t == currentTab
-            btn.setBackgroundResource(if (active) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive)
-            btn.setTextColor(if (active) teal else muted)
-        }
-
-        val showSearch = currentTab == Tab.STRINGS || currentTab == Tab.FUNCTIONS || currentTab == Tab.SYMBOLS
-        binding.rowSearch.visibility = if (showSearch) View.VISIBLE else View.GONE
-        binding.rowFilters.visibility =
-            if (currentTab == Tab.FUNCTIONS || currentTab == Tab.SYMBOLS) View.VISIBLE else View.GONE
-        binding.rowXrefHeader.visibility = if (currentTab == Tab.XREFS) View.VISIBLE else View.GONE
-        binding.panelDisasmHeader.visibility = if (currentTab == Tab.DISASM) View.VISIBLE else View.GONE
-        binding.panelPseudoHeader.visibility =
-            if (currentTab == Tab.DISASM && isDisasmPseudoMode) View.VISIBLE else View.GONE
-
-        val magenta = ContextCompat.getColor(ctx, R.color.magenta)
-        binding.btnFlowPseudo.setBackgroundResource(
-            if (isDisasmPseudoMode) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
-        )
-        binding.btnFlowPseudo.setTextColor(if (isDisasmPseudoMode) teal else magenta)
-
-        binding.etSearch.hint = when (currentTab) {
-            Tab.STRINGS -> getString(R.string.re_search_strings)
-            Tab.FUNCTIONS -> getString(R.string.re_search_functions)
-            Tab.SYMBOLS -> getString(R.string.re_search_symbols)
-            else -> ""
-        }
-
-        updateFilterButtons()
-        updateDisasmScopeUi()
-
-        val targetAdapter = if (currentTab == Tab.DISASM) {
-            if (isDisasmPseudoMode) pseudoController.adapter else disasmAdapter
-        } else {
-            listAdapter
-        }
-        if (binding.rvContent.adapter !== targetAdapter) {
-            binding.rvContent.adapter = targetAdapter
-        }
-    }
-
-    private fun updateFilterButtons() {
-        val ctx = context ?: return
-        val teal = ContextCompat.getColor(ctx, R.color.teal)
-        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
-
-        val selected = when (currentTab) {
-            Tab.FUNCTIONS -> functionFilter
-            Tab.SYMBOLS -> symbolFilter
-            else -> 0
-        }
-        val labels = when (currentTab) {
-            Tab.SYMBOLS -> listOf(R.string.re_filter_all, R.string.re_filter_imports, R.string.re_filter_exports)
-            else -> listOf(R.string.re_filter_all, R.string.re_filter_named, R.string.re_filter_sub)
-        }
-        val buttons = listOf(binding.btnFilter0, binding.btnFilter1, binding.btnFilter2)
-        buttons.forEachIndexed { idx, btn ->
-            btn.setText(labels[idx])
-            val active = idx == selected
-            btn.setBackgroundResource(if (active) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive)
-            btn.setTextColor(if (active) teal else muted)
-        }
-    }
-
-    private fun updateDisasmScopeUi() {
-        val ctx = context ?: return
-        val teal = ContextCompat.getColor(ctx, R.color.teal)
-        val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
-        binding.btnDisasmScope.setText(
-            if (disasmScopeFunc) R.string.re_disasm_mode_func else R.string.re_disasm_mode_linear
-        )
-        binding.btnDisasmScope.setBackgroundResource(
-            if (disasmScopeFunc) R.drawable.bg_re_tab_active else R.drawable.bg_re_tab_inactive
-        )
-        binding.btnDisasmScope.setTextColor(if (disasmScopeFunc) teal else muted)
-    }
-
-    private fun handleListRowClick(row: ReRowUi) {
-        hideSearchKeyboard()
-        when (row.tag) {
-            TAG_EXEC_SECTION -> if (row.va != 0L) {
-                disasmScopeFunc = false
-                navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-            }
-            TAG_DATA_SECTION -> if (row.va != 0L) {
-                openXrefsForTarget(row.va, row.primary)
-            }
-            TAG_STRING -> openXrefsForTarget(row.va, row.primary.take(40))
-            TAG_FUNCTION -> {
-                disasmScopeFunc = true
-                navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-            }
-            TAG_EXPORT_SYMBOL -> if (row.va != 0L) {
-                disasmScopeFunc = true
-                navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-            }
-            TAG_IMPORT_SYMBOL -> if (row.va != 0L) {
-                openXrefsForTarget(row.va, row.primary)
-            } else {
-                Toast.makeText(context, "External dynamic symbol has no local PLT stub", Toast.LENGTH_SHORT).show()
-            }
-            TAG_XREF -> navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-        }
-    }
-
-    private fun handleFlowRowClick(row: ReRowUi) {
-        when (row.tag) {
-            TAG_FLOW_CALLER, TAG_FLOW_CALLEE -> {
-                if (row.va != 0L) {
-                    navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-                }
-            }
-            TAG_FLOW_DATA -> {
-                if (row.secondaryVa != 0L) {
-                    openXrefsForTarget(row.secondaryVa, row.primary)
-                }
-            }
-            TAG_FLOW_BLOCK -> {
-                if (row.va != 0L) {
-                    navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-                }
-            }
-            TAG_FLOW_DEEP_CALL -> {
-                val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
-                if (target != 0L) {
-                    navigateToDisasm(target, target, row.primary, pushHistory = true)
-                }
-            }
-            TAG_FLOW_STRUCT_ACCESS -> {
-                if (row.va != 0L) {
-                    navigateToDisasm(row.va, row.va, row.primary, pushHistory = true)
-                }
-            }
-            TAG_FLOW_INFO -> {
-                copyToClipboard(row.rightVa, "value")
-            }
-        }
-    }
-
-    private fun handleDisasmRowClick(row: DisasmRow) {
-        if (!row.isFollowable) return
-        if (row.kind == 1 || row.kind == 3) {
-            val label = row.comment.ifBlank { row.targetVaHex }
-            navigateToDisasm(row.targetVa, row.targetVa, label, pushHistory = true)
-        } else if (row.kind == 4) {
-            val label = row.comment.ifBlank { row.targetVaHex }
-            openXrefsForTarget(row.targetVa, label)
-        }
     }
 
     private fun openPseudoFor(va: Long, label: String) {
