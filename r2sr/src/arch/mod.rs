@@ -182,7 +182,15 @@ impl DecodedInsn {
         match self.cond {
             Some(cc) if (cc as usize) < SUFFIX.len()
                 && !self.mnemonic.contains('.')
-                && !self.mnemonic.starts_with('.') =>
+                && !self.mnemonic.starts_with('.')
+                // AArch64 conditional data instructions (csel & friends)
+                // already spell the condition as the last operand.
+                && !self
+                    .operands
+                    .rsplit(',')
+                    .next()
+                    .map(str::trim)
+                    .is_some_and(|last| last == SUFFIX[cc as usize]) =>
                 format!("{}{}", self.mnemonic, SUFFIX[cc as usize]),
             _ => self.mnemonic.clone(),
         }

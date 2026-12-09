@@ -244,6 +244,18 @@ impl<'a, 'b> Parser<'a, 'b> {
                         self.pos += 1;
                         "decltype(auto)".to_string()
                     }
+                    b'u' => {
+                        self.pos += 1;
+                        "char8_t".to_string()
+                    }
+                    b'h' => {
+                        self.pos += 1;
+                        "half".to_string()
+                    }
+                    b'f' => {
+                        self.pos += 1;
+                        "_Float16".to_string()
+                    }
                     b'T' => {
                         self.pos += 1;
                         let (expr, _) = self.parse_expression()?;

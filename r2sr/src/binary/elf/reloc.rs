@@ -194,18 +194,37 @@ impl ElfBinary {
                 };
                 (ro, (info >> 8) as usize, info & 0xFF, add)
             };
-            self.record_reloc_item(
-                data,
-                dynsym_vals,
-                dynsym_name_offs,
-                r_offset,
-                sym_idx,
-                r_type,
-                is_rela,
-                r_addend,
-                out,
-                got_imports,
-            );
+            if matches!(self.arch, Arch::Mips64) && self.is_64 {
+                // MIPS64 packs up to three relocation types (bytes 0..2 of
+                // the low r_info word, byte 3 is r_ssym) into one entry.
+                for shift in [0, 8, 16] {
+                    self.record_reloc_item(
+                        data,
+                        dynsym_vals,
+                        dynsym_name_offs,
+                        r_offset,
+                        sym_idx,
+                        (r_type >> shift) & 0xFF,
+                        is_rela,
+                        r_addend,
+                        out,
+                        got_imports,
+                    );
+                }
+            } else {
+                self.record_reloc_item(
+                    data,
+                    dynsym_vals,
+                    dynsym_name_offs,
+                    r_offset,
+                    sym_idx,
+                    r_type,
+                    is_rela,
+                    r_addend,
+                    out,
+                    got_imports,
+                );
+            }
             off = off.saturating_add(stride);
         }
     }

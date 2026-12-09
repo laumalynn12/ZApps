@@ -58,19 +58,29 @@ def frac(num, den):
     return (num / den) if den else 0.0
 
 
-def norm_ops(s):
+def norm_ops(s, mips=False):
     """Presentational operand normalization only: annotation comments,
     <symbol> targets, whitespace, '#'/'$' immediate markers, AT&T '%'
-    register prefixes, and numeral radix (0x4 vs 4 vs #4)."""
+    register prefixes, and numeral radix (0x4 vs 4 vs #4), plus 32-bit
+    two's-complement rendering of immediates (2147483651 vs -2147483645)."""
     s = s.lower()
     s = re.sub(r"<[^>]*>", "", s)
     s = s.split(";")[0].split(" @ ")[0].split(" //")[0]
-    s = re.sub(r"\s+#\s+-?\d+\s*$", "", s)  # rip-relative target annotation
+    s = re.sub(r"\s+#\s+-?(?:0x[0-9a-f]+|\d+)\s*$", "", s)  # rip-relative target annotation
     s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)  # segment overrides
     s = s.replace("%", "")
+    if mips:
+        s = re.sub(r"\$([a-z0-9])", r"\1", s)
+        s = re.sub(r"\bfp\b", "s8", s)
     s = re.sub(r"[#$](-?0x[0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
     s = re.sub(r"[#$](-?\d+)", r"\1", s)
     s = re.sub(r"\b0x([0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
+
+    def signed32(m):
+        v = int(m.group(1))
+        return str(v - 4294967296) if 2147483648 <= v < 4294967296 else m.group(0)
+
+    s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed32, s)
     s = re.sub(r"\s*,\s*", ", ", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -156,7 +166,9 @@ def parse_readelf_relocs(out):
             continue
         m = re.match(r"\s*([0-9a-f]{8,16})\s+", line)
         if m and "R_" in line:
-            offs.append(int(m.group(1), 16))
+            v = int(m.group(1), 16)
+            if v != 0:  # offset 0 is ELF-header padding (e.g. R_MIPS_NONE)
+                offs.append(v)
     return offs
 
 
@@ -318,6 +330,10 @@ def main():
         undef_names = {strip_at(s["name"]) for s in oracle_syms if s["ndx"] == "UND" and s["name"]}
         got_names = {strip_at(r[1]) for r in dump_relocs.get("GOT", []) if len(r) >= 2 and r[1]}
         plt_names = {strip_at(r[1]) for r in dump_relocs.get("PLT", []) if len(r) >= 2 and r[1]}
+        if not oracle_offs:
+            hdr_lines = [ln.strip()[:160] for ln in rel_out.splitlines() if "Relocation" in ln][:3]
+            if hdr_lines:
+                report.append(f"- reloc oracle empty ({label}): " + " ;; ".join(hdr_lines))
         M.put(label, "relocs", "oracle_count", len(oracle_offs))
         M.put(label, "relocs", "r2sr_count", len(r2_slots))
         miss_offs = sorted(oracle_offs - r2_slots)[:6]
@@ -330,9 +346,12 @@ def main():
         # Denominator restricted to oracle strings inside the sections r2sr
         # scans (PROGBITS allocation sections that are string-bearing:
         # .rodata/.data/.text family), using oracle offsets from -t x.
+        # Mirror r2sr is_string_section scope: alloc, non-exec PROGBITS,
+        # writable only when SHF_STRINGS ('S').
         scan_ranges = []
         for sname, o in oracle_secs.items():
-            if o["type"] == "PROGBITS" and ("W" in o["flags"] or "A" in o["flags"]) and o["size"] > 0:
+            flg = o["flags"]
+            if o["type"] == "PROGBITS" and "A" in flg and "X" not in flg and ("W" not in flg or "S" in flg) and o["size"] > 0:
                 scan_ranges.append((o["off"], o["off"] + o["size"]))
         ora_strs = set()
         for line in run([args.strings, "-a", "-t", "x", "-n", "4", path]).splitlines():
@@ -350,6 +369,9 @@ def main():
         miss_strs = sorted(ora_strs - r2_strs)[:5]
         if miss_strs:
             report.append(f"- strings oracle-only ({label}): " + " | ".join(s[:60] for s in miss_strs))
+        extra_strs = sorted(r2_strs - ora_strs)[:5]
+        if extra_strs:
+            report.append(f"- strings r2sr-only ({label}): " + " | ".join(s[:60] for s in extra_strs))
 
         # ---- DWARF ----
         dd = run([args.dwarfdump, "--debug-info", path])
@@ -437,7 +459,12 @@ def main():
                                 i += 1
                     if i >= len(toks):
                         continue
-                    insns[addr] = canon_insn(toks[i], norm_ops(" ".join(toks[i + 1:])))
+                    if toks[i] in (".word", ".hword", ".byte", ".short", ".long"):
+                        continue  # data directives, not instructions
+                    ops = norm_ops(" ".join(toks[i + 1:]), mips=("mips" in label))
+                    if toks[i] in ("rep", "repz", "repe", "repne", "lock") and not ops:
+                        continue  # bare prefix continuation line, not an instruction
+                    insns[addr] = canon_insn(toks[i], ops)
                 return insns
 
             ora_insns = parse_objdump(od)
@@ -473,7 +500,7 @@ def main():
                     except ValueError:
                         continue
                     if start <= va < stop:
-                        r2_insns[va] = canon_insn(p[2], norm_ops(p[3]))
+                        r2_insns[va] = canon_insn(p[2], norm_ops(p[3], mips=("mips" in label)))
             common = set(ora_insns) & set(r2_insns)
             M.put(label, "disasm", "boundary_agree", frac(len(common), len(ora_insns)))
             M.put(label, "disasm", "oracle_count", len(ora_insns))

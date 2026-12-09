@@ -507,4 +507,9 @@
             "std::__ndk1::to_chars(char*, char*, long double, std::__ndk1::chars_format)"
         );
         assert_eq!(demangle_symbol("_Z1fngoz"), "f(__int128, __float128, unsigned __int128, ...)");
+        assert_eq!(demangle_symbol("_ZTSPDh"), "typeinfo name for half*");
+        assert_eq!(
+            demangle_symbol("_ZNSt6__ndk17codecvtIDsDu9mbstate_tED0Ev"),
+            "std::__ndk1::codecvt<char16_t, char8_t, mbstate_t>::~codecvt()"
+        );
     }
