@@ -206,7 +206,8 @@ def main():
             tok = mp.group(1)
             disp = int(tok, 16) if "0x" in tok else int(tok, 10)
             target = int(mb.group(1), 16)
-            return target in (va + 4 + disp, va + 8 + disp)
+            # Thumb: Align(PC, 4) with PC = va + 4. ARM: PC = va + 8.
+            return target in (((va + 4) & ~3) + disp, va + 8 + disp)
         return False
 
     op_ok = sum(
