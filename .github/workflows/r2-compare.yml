@@ -170,7 +170,7 @@ jobs:
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
             if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x0 0x8 0x10 0x18 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
-            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex" "0x48E81E0 resizegrow" "0x3788E70 gendtor" "0x3CC82F8 pollcontroller" "0x469EF8C scanprimary" "0x369168C helperctor" "0x4A36330 surfacelight" "0x4A40234 timeoutvalue" "0x459D664 shutdown"; do
+            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex" "0x48E81E0 resizegrow" "0x3788E70 gendtor" "0x3CC82F8 pollcontroller" "0x469EF8C scanprimary" "0x369168C helperctor" "0x4A36330 surfacelight" "0x4A40234 timeoutvalue" "0x459D664 shutdown" "0x477FF00 mouseover"; do
               set -- $spec
               "$PSEUDO_BIN" "$BENCH_SO" --va "$1" > "chk_$2.txt" 2>/dev/null || true
               echo "--- pseudo $2 $1 ---" >> report.md
