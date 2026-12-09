@@ -522,4 +522,12 @@
             demangle_symbol("_ZN9libunwindL24findUnwindSectionsByPhdrEP12dl_phdr_infojPv"),
             "libunwind::findUnwindSectionsByPhdr(dl_phdr_info*, unsigned int, void*)"
         );
+        assert_eq!(
+            demangle_symbol("_ZN10__cxxabiv112_GLOBAL__N_126throw_bad_array_new_lengthEv"),
+            "__cxxabiv1::(anonymous namespace)::throw_bad_array_new_length()"
+        );
+        assert_eq!(
+            demangle_symbol("_ZL5cause.llvm.12345"),
+            "cause (.llvm.12345)"
+        );
     }

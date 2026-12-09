@@ -135,7 +135,20 @@ where
         let mut mem_load: Option<Expr> = None;
         let mem_width: u8 = insn.mem_op.map(|m| m.width_bytes).unwrap_or(8);
         if let Some(mem) = insn.mem_op {
-            if mem.base == 31 {
+            if mem.base == 31 && mem.index.is_some() && insn.literal_va.is_none() {
+                // Index-only addressing (`lea eax, [edi*4 - 8]`): no base
+                // register, base term is the zero register.
+                let ir = |d: u8| if d == 4 { REG_SP } else { d };
+                let pm = ParsedMem {
+                    base_reg: REG_ZERO,
+                    index: mem.index.map(|i| (ir(i), 32)),
+                    disp: mem.disp,
+                    scale: 1u64 << mem.shift.min(6),
+                    extend: None,
+                };
+                mem_pm = Some(pm);
+                mem_load = Some(self.make_load_expr(insn.va, pm, mem.width_bytes, false));
+            } else if mem.base == 31 {
                 mem_load = insn.literal_va.map(|lit| Expr::Load {
                     addr: Box::new(Expr::Imm(lit)),
                     width: mem.width_bytes,
@@ -376,6 +389,23 @@ where
                             src,
                             ty: fp_ty,
                         });
+                        return;
+                    }
+                }
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    // `movd eax, xmm1`: GPR ← low bits of the FP register.
+                    let src = parse_x86_fp_reg(ops[1])
+                        .map(|(sr, sb)| fp_read_expr(fp_versions, sr, sb))
+                        .or_else(|| if ops[1].contains('[') { mem_load.clone() } else { None });
+                    if let Some(src) = src {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            src,
+                            ValType::from_bits(dbits, false),
+                        );
                         return;
                     }
                 }
@@ -824,7 +854,15 @@ where
             _ if mn.starts_with("cmov") => {
                 if let Some(cc) = mn.strip_prefix("cmov").and_then(x86_cond_code) {
                     if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
-                        if let Some(src) = ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)) {
+                        if let Some(src) = ops.get(1).and_then(|t| x86_operand_expr(t, regs_read))
+                            .or_else(|| {
+                                if ops[1].contains('[') {
+                                    mem_load.clone()
+                                } else {
+                                    None
+                                }
+                            })
+                        {
                             let cond = last_cmp
                                 .as_ref()
                                 .map(|c| c.to_cond_expr(cc))
@@ -846,21 +884,127 @@ where
                     }
                 }
             }
-            "movd" | "movq" if ops.len() >= 2 && parse_x86_reg(ops[0]).is_some() => {
-                let (dst, dbits) = parse_x86_reg(ops[0]).unwrap();
-                let src = parse_x86_fp_reg(ops[1])
-                    .map(|(sr, sb)| fp_read_expr(fp_versions, sr, sb))
-                    .or_else(|| if ops[1].contains('[') { mem_load.clone() } else { None });
-                if let Some(src) = src {
-                    push_assign_bits(
-                        stmts,
-                        insn.va,
-                        dst,
-                        dbits,
-                        src,
-                        ValType::from_bits(dbits, false),
-                    );
+            "bt" | "bts" | "btr" | "btc" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    if let Some(bit) =
+                        x86_operand_expr(ops[1], regs_read).or_else(|| {
+                            if ops[1].contains('[') {
+                                mem_load.clone()
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        let dst_expr = Expr::Reg { reg: dst, bits: dbits };
+                        let mask = Expr::Binary(
+                            BinOp::Shl,
+                            Box::new(Expr::Imm(1)),
+                            Box::new(bit),
+                        );
+                        match mn.as_str() {
+                            "bt" => {
+                                let shifted = Expr::Binary(
+                                    if dbits == 32 { BinOp::UShr32 } else { BinOp::UShr64 },
+                                    Box::new(dst_expr),
+                                    Box::new(match x86_operand_expr(ops[1], regs_read) {
+                                        Some(b) => b,
+                                        None => Expr::Imm(0),
+                                    }),
+                                );
+                                *last_cmp = Some(CmpFlags::plain(
+                                    Expr::Binary(
+                                        BinOp::And,
+                                        Box::new(shifted),
+                                        Box::new(Expr::Imm(1)),
+                                    ),
+                                    Expr::Imm(0),
+                                    false,
+                                ));
+                            }
+                            "bts" => push_assign_bits(
+                                stmts,
+                                insn.va,
+                                dst,
+                                dbits,
+                                Expr::Binary(BinOp::Or, Box::new(dst_expr), Box::new(mask)),
+                                ValType::from_bits(dbits, false),
+                            ),
+                            "btr" => push_assign_bits(
+                                stmts,
+                                insn.va,
+                                dst,
+                                dbits,
+                                Expr::Binary(
+                                    BinOp::And,
+                                    Box::new(dst_expr),
+                                    Box::new(Expr::Unary(UnaryOp::BitNot, Box::new(mask))),
+                                ),
+                                ValType::from_bits(dbits, false),
+                            ),
+                            _ => push_assign_bits(
+                                stmts,
+                                insn.va,
+                                dst,
+                                dbits,
+                                Expr::Binary(BinOp::Xor, Box::new(dst_expr), Box::new(mask)),
+                                ValType::from_bits(dbits, false),
+                            ),
+                        }
+                        return;
+                    }
+                }
+            }
+            "fld" | "fild" | "fstp" | "fistp" if ops.len() >= 1 => {
+                // x87 stack is not modelled; st(0) is tracked in fp slot
+                // 31. Register forms (`fld st(1)`) are approximated as
+                // no-ops beyond the tracked st(0).
+                const ST0: u8 = 31;
+                if ops[0].contains('[') {
+                    if mn == "fld" || mn == "fild" {
+                        if let Some(src) = mem_load.clone() {
+                            let w = mem_width;
+                            let ty = ValType::from_fp_width(w);
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: fp_write_lval(insn.va, fp_versions, ST0, ty),
+                                src,
+                                ty,
+                            });
+                            return;
+                        }
+                    } else if let Some(pm) = mem_pm {
+                        let src = fp_read_expr(fp_versions, ST0, mem_width * 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: self.make_store_lval(insn.va, pm, mem_width),
+                            src,
+                            ty: ValType::from_fp_width(mem_width),
+                        });
+                        return;
+                    }
+                } else {
                     return;
+                }
+            }
+            _ if mn.starts_with("pshuf") && ops.len() >= 3 => {
+                if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
+                    let lhs = fp_read_expr(fp_versions, fd, fb);
+                    let rhs = x86_fp_operand_expr(fp_versions, ops[1], &mem_load);
+                    let imm = x86_operand_expr(ops[2], regs_read);
+                    if let (Some(rhs), Some(imm)) = (rhs, imm) {
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: Expr::Call {
+                                target_va: None,
+                                target: mn.clone(),
+                                args: vec![lhs, rhs, imm],
+                            },
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
                 }
             }
             _ if ops.len() >= 2
@@ -875,6 +1019,7 @@ where
                     || mn.starts_with("mulp")
                     || mn.starts_with("divp")
                     || mn.starts_with("andp")
+                    || mn.starts_with("andnp")
                     || mn.starts_with("orps")
                     || mn.starts_with("orpd")
                     || mn.starts_with("xorp")) =>

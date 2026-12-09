@@ -34,6 +34,8 @@ pub fn demangle_symbol_with_scratch(name: &str, scratch: &mut DemangleScratch) -
         let suffix = &name[parser.pos..];
         if rest == b'@' {
             format!("{demangled}{suffix}")
+        } else if suffix.starts_with(".llvm.") {
+            format!("{demangled} ({suffix})")
         } else {
             format!("{demangled} [clone {suffix}]")
         }
@@ -92,6 +94,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             .ok()?
             .to_string();
         self.pos = end;
+        if s == "_GLOBAL__N_1" {
+            let mapped = "(anonymous namespace)".to_string();
+            self.last_name = Some(mapped.clone());
+            return Some(mapped);
+        }
         // A source name is the most recently parsed name (libiberty's
         // `di->last_name`); destructors/constructors after it take this name.
         self.last_name = Some(s.clone());
