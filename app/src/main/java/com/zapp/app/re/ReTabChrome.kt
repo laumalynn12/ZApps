@@ -118,18 +118,18 @@ class TabChromeController(
         }
 
         if (cached != null) {
-            ReStudioStore.loadedCount = cached.ReStudioStore.loadedCount
-            ReStudioStore.totalCount = cached.ReStudioStore.totalCount
+            ReStudioStore.loadedCount = cached.loadedCount
+            ReStudioStore.totalCount = cached.totalCount
             setIsFetchingMore(false)
             getListAdapter().submitList(cached.rows)
             restoreContentScroll(cached.scrollPos, cached.scrollOffset)
 
             if (ReStudioStore.currentTab == Tab.XREFS) {
-                b.tvXrefTarget.text = "Xrefs to ${cached.xrefTargetLabel} (${ReTsvParser.formatHex(cached.ReStudioStore.xrefTargetVa)})"
-                b.btnJumpXrefTarget.visibility = if (cached.ReStudioStore.xrefTargetVa != 0L) View.VISIBLE else View.GONE
+                b.tvXrefTarget.text = "Xrefs to ${cached.xrefTargetLabel} (${ReTsvParser.formatHex(cached.xrefTargetVa)})"
+                b.btnJumpXrefTarget.visibility = if (cached.xrefTargetVa != 0L) View.VISIBLE else View.GONE
             }
 
-            updateStatus(ReStudioStore.currentTab, cached.ReStudioStore.totalCount)
+            updateStatus(ReStudioStore.currentTab, cached.totalCount)
             b.tvEmptyState.visibility = if (cached.rows.isEmpty()) View.VISIBLE else View.GONE
             if (cached.rows.isEmpty()) {
                 b.tvEmptyState.text = cached.emptyText
@@ -176,9 +176,9 @@ class TabChromeController(
         b.btnFlowPseudo.setTextColor(if (ReStudioStore.isDisasmPseudoMode) teal else magenta)
 
         b.etSearch.hint = when (ReStudioStore.currentTab) {
-            Tab.STRINGS -> getString(R.string.re_search_strings)
-            Tab.FUNCTIONS -> getString(R.string.re_search_functions)
-            Tab.SYMBOLS -> getString(R.string.re_search_symbols)
+            Tab.STRINGS -> fragment.getString(R.string.re_search_strings)
+            Tab.FUNCTIONS -> fragment.getString(R.string.re_search_functions)
+            Tab.SYMBOLS -> fragment.getString(R.string.re_search_symbols)
             else -> ""
         }
 
