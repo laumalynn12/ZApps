@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone)]
 pub(super) enum Val {
     Addr(u64),
     Data(u64),

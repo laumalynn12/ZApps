@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
 pub(super) struct RawLineRow {
     pub(super) addr: u64,
     // 0-based index into the owning LineTable.files.

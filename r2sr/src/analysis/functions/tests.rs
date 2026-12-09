@@ -1,3 +1,4 @@
+    use super::*;
     use crate::binary::elf::{Arch, ElfBinary, RelocTable, SectionInfo};
     use std::collections::HashMap;
 

@@ -135,4 +135,3 @@ pub(super) fn default_bases(dwarf64: bool) -> (usize, usize) {
     }
 }
 
-#[derive(Debug, Clone)]

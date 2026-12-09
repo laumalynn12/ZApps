@@ -166,4 +166,3 @@ pub(super) fn resolve_ranges(
     }
 }
 
-#[derive(Debug, Clone, Copy)]

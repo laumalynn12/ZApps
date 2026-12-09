@@ -8,7 +8,6 @@
 use crate::binary::elf::ElfBinary;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default)]
 const AT_NAME: u16 = 0x03;
 const AT_LOW_PC: u16 = 0x11;
 const AT_HIGH_PC: u16 = 0x12;

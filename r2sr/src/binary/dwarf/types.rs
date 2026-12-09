@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone, Default)]
 pub struct CuInfo {
     pub name: String,
     pub comp_dir: String,
