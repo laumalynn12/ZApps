@@ -663,3 +663,4 @@ impl ElfBinary {
         }
         None
     }
+}
