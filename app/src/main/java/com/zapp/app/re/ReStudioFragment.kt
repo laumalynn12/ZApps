@@ -39,13 +39,6 @@ import com.zapp.app.hex.ui.editor.HexEditorActivity
 import java.io.File
 import java.util.Locale
 
-private typealias Tab = ReStudioStore.Tab
-private typealias FlowKind = ReStudioStore.FlowKind
-private typealias NavSpot = ReStudioStore.NavSpot
-private typealias TabListCache = ReStudioStore.TabListCache
-private typealias DisasmCacheKey = ReStudioStore.DisasmCacheKey
-private typealias CachedFlowBundle = ReStudioStore.CachedFlowBundle
-private typealias DisasmSpotCache = ReStudioStore.DisasmSpotCache
 
 /**
  * RE Studio: fast mmap-backed mini radare2 / Ghidra browser & disassembler.

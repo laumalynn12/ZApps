@@ -15,3 +15,10 @@ internal const val TAG_FLOW_DEEP_CALL = 12
 internal const val TAG_FLOW_STRUCT_ACCESS = 13
 internal const val TAG_FLOW_INFO = 14
 
+internal typealias Tab = ReStudioStore.Tab
+internal typealias FlowKind = ReStudioStore.FlowKind
+internal typealias NavSpot = ReStudioStore.NavSpot
+internal typealias TabListCache = ReStudioStore.TabListCache
+internal typealias DisasmCacheKey = ReStudioStore.DisasmCacheKey
+internal typealias CachedFlowBundle = ReStudioStore.CachedFlowBundle
+internal typealias DisasmSpotCache = ReStudioStore.DisasmSpotCache
