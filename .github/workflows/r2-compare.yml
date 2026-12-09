@@ -184,7 +184,7 @@ jobs:
             grep -qE "return v[0-9]+;" chk_gendtor.txt && echo "CHECK: FAIL gendtor junk return" >> report.md || echo "CHECK: gendtor junk return absent" >> report.md
             grep -qE 'asm\("(sub|movi) v' chk_pollcontroller.txt && echo "CHECK: FAIL pollcontroller neon asm" >> report.md || echo "CHECK: pollcontroller neon lifted" >> report.md
             grep -qF 'asm("movi' chk_scanprimary.txt && echo "CHECK: FAIL scanprimary movi asm" >> report.md || echo "CHECK: scanprimary movi lifted" >> report.md
-            grep -q "GetTransientPackage(a1)" chk_helperctor.txt && echo "CHECK: helperctor args capped" >> report.md || echo "CHECK: FAIL helperctor args uncapped" >> report.md
+            grep -q "GetTransientPackage()" chk_helperctor.txt && echo "CHECK: helperctor args capped" >> report.md || echo "CHECK: FAIL helperctor args uncapped" >> report.md
             grep -qF 'asm("frint' chk_surfacelight.txt && echo "CHECK: FAIL surfacelight frint asm" >> report.md || echo "CHECK: surfacelight frint lifted" >> report.md
             grep -qF 'asm("fccmp' chk_timeoutvalue.txt && echo "CHECK: FAIL timeoutvalue fccmp asm" >> report.md || echo "CHECK: timeoutvalue fccmp lifted" >> report.md
             grep -q "RemoveAll(FCoreDelegates::OnPreExit" chk_shutdown.txt && echo "CHECK: shutdown qualified raw verbatim" >> report.md || echo "CHECK: FAIL shutdown qualified raw" >> report.md
