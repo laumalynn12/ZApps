@@ -1,4 +1,6 @@
 
+    use super::*;
+
     fn render_expr(e: &Expr) -> String {
         let mut out = String::new();
         write_expr(&mut out, e, 0, NumStyle::Auto, false);
