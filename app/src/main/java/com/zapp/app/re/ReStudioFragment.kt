@@ -394,6 +394,8 @@ class ReStudioFragment : Fragment() {
             removeSearchCallbacks = { mainHandler.removeCallbacks(searchRunnable) },
             incQueryGeneration = { queryGeneration++ },
             setIsFetchingMore = { isFetchingMore = it },
+            onSessionChanged = { pseudoController.onSessionChanged() },
+            refreshTab = { refreshActiveTab() },
         )
     }
 

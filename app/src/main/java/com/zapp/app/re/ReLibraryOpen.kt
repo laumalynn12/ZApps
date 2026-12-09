@@ -2,6 +2,8 @@ package com.zapp.app.re
 
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
+import java.util.Locale
 import android.net.Uri
 import android.os.Handler
 import android.os.ParcelFileDescriptor
@@ -26,6 +28,8 @@ class LibraryOpenController(
     private val removeSearchCallbacks: () -> Unit,
     private val incQueryGeneration: () -> Unit,
     private val setIsFetchingMore: (Boolean) -> Unit,
+    private val onSessionChanged: () -> Unit,
+    private val refreshTab: () -> Unit,
 ) {
     fun onBinaryUriPicked(uri: Uri) {
         val b = getBinding() ?: return
@@ -214,8 +218,8 @@ class LibraryOpenController(
                 opened.onSuccess { sess ->
                     ReStudioStore.session = sess
                     ReStudioStore.summary = newSummary
-                    lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
-                    lastOpenedDisplayName = sess.displayName
+                    ReStudioStore.lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
+                    ReStudioStore.lastOpenedDisplayName = sess.displayName
                     ReStudioStore.lastSourceUri = sourceUri?.toString().orEmpty()
                     val apkEntry = fallbackApkEntry?.second
                     ReStudioStore.lastApkEntryPath = apkEntry?.zipEntryPath.orEmpty()
@@ -231,11 +235,11 @@ class LibraryOpenController(
                         parseMs,
                     )
                     resetSessionViewState()
-                    pseudoController.onSessionChanged()
+                    onSessionChanged()
                     if (fragment.isAdded && getBinding() != null) {
                         stopTimer()
                         updateLibInfoHeader(sess.displayName, newSummary, newDwarf)
-                        refreshActiveTab()
+                        refreshTab()
                     }
                 }.onFailure { err ->
                     if (fragment.isAdded && getBinding() != null) {
@@ -286,7 +290,7 @@ class LibraryOpenController(
         } else {
             updateLibInfoHeader(ReStudioStore.session?.displayName ?: "", ReStudioStore.summary)
         }
-        Toast.makeText(context, fragment.getString(R.string.re_pick_error, msg), Toast.LENGTH_LONG).show()
+        Toast.makeText(fragment.context, fragment.getString(R.string.re_pick_error, msg), Toast.LENGTH_LONG).show()
     }
 
 }
