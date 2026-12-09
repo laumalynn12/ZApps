@@ -139,7 +139,19 @@ fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
                     dst: LVal::Reg { reg, .. },
                     ..
                 } if *reg < 31 => defined |= 1u32 << *reg,
-                Stmt::Call { ret_reg, args, .. } => {
+                Stmt::Call {
+                    ret_reg,
+                    args,
+                    target,
+                    ..
+                } => {
+                    let dbg = std::env::var_os("ZAPP_DEBUG_TRIM").is_some()
+                        && target.contains("PlayWeaponAnimation3p");
+                    if dbg {
+                        eprintln!(
+                            "TRIMDBG pre target={target} args={args:?} defined={defined:#x} param_set={param_set:?}"
+                        );
+                    }
                     let mut keep = args.len();
                     while keep > 0 {
                         let last = &args[keep - 1];
@@ -165,6 +177,9 @@ fn trim_call_args(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) {
                         keep -= 1;
                     }
                     args.truncate(keep);
+                    if dbg {
+                        eprintln!("TRIMDBG post keep={keep} args={args:?}");
+                    }
                     if let Some(rr) = ret_reg {
                         if *rr < 31 {
                             defined |= 1u32 << *rr;

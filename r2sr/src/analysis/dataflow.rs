@@ -730,17 +730,10 @@ where
                         },
                     );
                 }
-                AbsVal::FieldPtr { base_arg, off } => {
-                    access_map.insert(
-                        insn.va,
-                        StructAccess {
-                            site_va: insn.va,
-                            base_arg,
-                            offset: off.wrapping_add(eff_disp),
-                            width_bytes: m.width_bytes,
-                            is_write: true,
-                        },
-                    );
+                AbsVal::FieldPtr { .. } => {
+                    // Chained pointer store: the pointed-to object is
+                    // not necessarily `arg` interior, so do not fold
+                    // this into a field access on the argument.
                 }
                 _ => {}
             }
@@ -801,17 +794,10 @@ where
                         }
                     } else {
                         // An ordinary nested field load: keep walking the
-                        // field chain instead of mistaking it for a vptr.
-                        access_map.insert(
-                            insn.va,
-                            StructAccess {
-                                site_va: insn.va,
-                                base_arg,
-                                offset: off.wrapping_add(eff_disp),
-                                width_bytes: m.width_bytes,
-                                is_write: false,
-                            },
-                        );
+                        // field chain (for later vtable resolution) but
+                        // do not record a StructAccess on the argument —
+                        // the loaded pointer usually denotes a different
+                        // object, so arg+off+disp would be a wrong field.
                         AbsVal::FieldPtr {
                             base_arg,
                             off: off.wrapping_add(eff_disp),

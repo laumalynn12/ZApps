@@ -858,6 +858,13 @@ where
                 src,
                 ty,
             });
+            if mn == "adds" {
+                *last_cmp = Some(CmpFlags::plain(
+                    Expr::Reg { reg: rd, bits: rd_bits },
+                    Expr::Imm(0),
+                    false,
+                ));
+            }
             return;
         }
 
@@ -899,6 +906,13 @@ where
                 src,
                 ty: ValType::from_bits(rd_bits, true),
             });
+            if mn == "subs" {
+                *last_cmp = Some(CmpFlags::plain(
+                    Expr::Reg { reg: rd, bits: rd_bits },
+                    Expr::Imm(0),
+                    false,
+                ));
+            }
             return;
         }
 

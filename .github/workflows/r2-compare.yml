@@ -147,6 +147,13 @@ jobs:
           if [ -n "${BENCH_SO:-}" ] && [ -f "${BENCH_SO:-}" ]; then
             echo "=== r2 compare bench asset $BENCH_SO ==="
             python3 .github/scripts/r2_compare.py --so "$BENCH_SO" --label "bench-libUE4" --r2-bin "$R2_BIN" --disasm-bin "$DISASM_BIN" --pseudo-bin "$PSEUDO_BIN" --max-functions "$MAX_FUNCTIONS" --out report.md || echo "COMPARE FAILED for bench asset (see log)"
+            echo "=== AGPWeapon::Fire pseudo check (0x32B2770) ===" >> report.md
+            ZAPP_DEBUG_TRIM=1 "$PSEUDO_BIN" "$BENCH_SO" --va 0x32B2770 > fire_pseudo.txt 2> fire_debug.txt || true
+            cat fire_pseudo.txt >> report.md
+            sed 's/^/TRIMDBG: /' fire_debug.txt >> report.md
+            grep -q "cond_lt" fire_pseudo.txt && echo "FIRECHECK: FAIL cond_lt present" >> report.md || echo "FIRECHECK: cond_lt absent" >> report.md
+            grep -q "field_0x618" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x618 present" >> report.md || echo "FIRECHECK: field_0x618 absent" >> report.md
+            grep -q "field_0x610" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x610 present" >> report.md || echo "FIRECHECK: field_0x610 absent" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
