@@ -350,6 +350,81 @@ def main():
         texts = sorted({m.group(0) for f in sampled for m in re.finditer(r'asm\("[^"]*"\)', f["text"])})
         for t in texts[:8]:
             lines.append(f"- asm sample: {t}")
+    def _demangled_params(name):
+        depth = 0
+        open_idx = None
+        for i, c in enumerate(name):
+            if c == "<":
+                depth += 1
+            elif c == ">":
+                depth -= 1
+            elif c == "(" and depth == 0:
+                open_idx = i
+                break
+        if open_idx is None:
+            return None
+        depth = 0
+        close_idx = None
+        for i in range(open_idx, len(name)):
+            c = name[i]
+            if c in "(<":
+                depth += 1
+            elif c in ")>":
+                depth -= 1
+                if depth == 0:
+                    close_idx = i
+                    break
+        if close_idx is None:
+            return None
+        inner = name[open_idx + 1:close_idx].strip()
+        count = 0
+        if inner and inner != "void":
+            count = 1
+            d = 0
+            for c in inner:
+                if c in "<(":
+                    d += 1
+                elif c in ">)":
+                    d -= 1
+                elif c == "," and d == 0:
+                    count += 1
+        if "::" in name[:open_idx]:
+            count += 1
+        return count
+
+    def _pseudo_params(text):
+        m = re.search(r"^[^\n/][^\n]*\(([^)]*)\)\s*\{", text, re.M)
+        if not m:
+            return None
+        inner = m.group(1).strip()
+        if not inner or inner == "void":
+            return 0
+        return len([p for p in inner.split(",") if p.strip()])
+
+    raw_occ = sum(f["text"].count("/* raw:") for f in sampled)
+    raw_fns = sum(1 for f in sampled if "/* raw:" in f["text"])
+    cond_occ = sum(
+        len(re.findall(r"cond_[a-z]+", re.sub(r"/\*.*?\*/", "", f["text"], flags=re.S)))
+        for f in sampled
+    )
+    goto_star = sum(f["text"].count("goto *(") for f in sampled)
+    vcall_unres = sum(f["text"].count("vcall(") for f in sampled)
+    fp_raw = sum(len(re.findall(r"[,(]\s*[qsd]\d{1,2}\s*[,)]", f["text"])) for f in sampled)
+    junk_ret = sum(len(re.findall(r"return v\d+;", f["text"])) for f in sampled)
+    param_mm = 0
+    param_checked = 0
+    for f in sampled:
+        exp = _demangled_params(f["name"])
+        got = _pseudo_params(f["text"])
+        if exp is not None and got is not None:
+            param_checked += 1
+            if abs(exp - got) >= 2:
+                param_mm += 1
+    lines.append(
+        f"- pseudo defects: raw={raw_occ} occ/{raw_fns} fns, cond={cond_occ}, "
+        f"goto*={goto_star}, vcall={vcall_unres}, fpRawArgs={fp_raw}, "
+        f"junkReturns={junk_ret}, paramMismatch={param_mm}/{param_checked}"
+    )
     lines.append(f"- radare2 pdc output: {r2_nonempty}/{len(sampled)} functions")
     for f in sampled[:2]:
         lines.append(f"#### {f['name']} @ {f['va']:#x} — r2sr")
