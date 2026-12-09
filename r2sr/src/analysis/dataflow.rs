@@ -1466,7 +1466,10 @@ mod tests {
     fn resolves_add_money_vtable_slot_to_real_function() {
         // AMan::AddMoney (0x334d700): `ldr x8, [x19]; ldr x20, [x8, #520];
         // bl FindFunctionChecked; blr x20` — the blr must resolve through
-        // this's vtable (class AMan) to 0x2fa4e28.
+        // this's vtable (class AMan) to ProcessEvent. `slot_off` is
+        // measured from the object vptr, i.e. _ZTV + 0x10 (header) + 520;
+        // in the bench libUE4 that slot holds AActor::ProcessEvent
+        // (0x45cda24), verified with the slot_check example.
         let Some(df) = analyze_fixture(0x334d700) else {
             return;
         };
@@ -1476,9 +1479,9 @@ mod tests {
             .find(|c| c.site_va == 0x334d738)
             .expect("blr x20 call site at 0x334d738");
         assert!(cs.is_indirect, "cs: {:?}", cs);
-        assert_eq!(cs.target_va, Some(0x2fa4e28), "cs: {:?}", cs);
+        assert_eq!(cs.target_va, Some(0x45cda24), "cs: {:?}", cs);
         assert!(
-            cs.target_label.contains("GetConfigOverridePlatform"),
+            cs.target_label.contains("ProcessEvent"),
             "label: {}",
             cs.target_label
         );
