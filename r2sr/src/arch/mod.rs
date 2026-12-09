@@ -1046,7 +1046,14 @@ fn extract_decoded(
             } else if matches!(out.mnemonic.as_str(), "mov" | "movz") && ops.len() >= 2 {
                 match (&ops[0].op_type, &ops[1].op_type) {
                     (Arm64OperandType::Reg(rd), Arm64OperandType::Reg(rn)) => {
-                        if let (Some(rd_i), Some(rn_i)) = (a64_gpr_index(*rd), a64_gpr_index(*rn)) {
+                        if let (Some(d_i), Some(s_i)) =
+                            (a64_fp_reg_index(*rd), a64_fp_reg_index(*rn))
+                        {
+                            // FP/SIMD copy (`mov v1.16b, v8.16b`).
+                            out.fp_mov_pair = Some((d_i, s_i));
+                        } else if let (Some(rd_i), Some(rn_i)) =
+                            (a64_gpr_index(*rd), a64_gpr_index(*rn))
+                        {
                             out.mov_pair = Some((rd_i, rn_i));
                         } else if let Some(rd_i) = a64_gpr_index(*rd) {
                             // `mov rd, wzr/xzr` (the zero idiom): the source

@@ -2159,6 +2159,18 @@ where
                         });
                         return;
                     }
+                } else if let Some(fd) = parse_a64_simd_reg(ops[0]) {
+                    // Vector immediate form (`fmov v0.4s, #1.0`).
+                    if let Some(src) = fp_operand_expr(fp_versions, ops[1]) {
+                        let fp_ty = ValType::from_fp_width(16);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src,
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
                 } else if let Some((rd, rd_bits)) = parse_a64_reg_bits(ops[0]) {
                     if rd < 31 {
                         if let Some(src) = fp_operand_expr(fp_versions, ops[1]) {
