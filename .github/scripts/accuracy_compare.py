@@ -90,6 +90,12 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
         return str(v - 4294967296) if 2147483648 <= v < 4294967296 else m.group(0)
 
     s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed32, s)
+
+    def signed64(m):
+        v = int(m.group(1))
+        return str(v - 18446744073709551616) if v >= 9223372036854775808 else m.group(0)
+
+    s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed64, s)
     if mnem in ("cmp", "add", "sub", "and", "or", "xor"):
 
         def signed8(m):
@@ -134,13 +140,14 @@ def canon_insn(mnem, ops):
         return ("addiu", f"{rd}, zero, {imm}")
     if mnem == "mov":
         # AArch64 MOVi alias: capstone prints `mov rd, imm`, llvm-objdump
-        # prints `orr rd, wzr/xzr, imm` (same encoding).
+        # prints `orr rd, wzr/xzr, imm` (same encoding). GPR-only so x86
+        # `mov mem, imm` / `mov rax, imm` are never rewritten.
         parts = ops.split(", ")
-        if len(parts) == 2 and re.fullmatch(r"-?\d+", parts[1]):
+        if len(parts) == 2 and re.fullmatch(r"[xw]\d+", parts[0]) and re.fullmatch(r"-?\d+", parts[1]):
             return ("orr", f"{parts[0]}, zr, {parts[1]}")
     if mnem == "orr":
         parts = ops.split(", ")
-        if len(parts) == 3 and parts[1] in ("zr", "wzr", "xzr"):
+        if len(parts) == 3 and re.fullmatch(r"[xw]\d+", parts[0]) and parts[1] in ("zr", "wzr", "xzr"):
             return ("orr", f"{parts[0]}, zr, {parts[2]}")
     return (mnem, ops)
 
@@ -639,12 +646,17 @@ def main():
                         if last.isdigit():
                             targets.add(int(last))
                 agree = 0
+                disagree = []
                 for v in win_funcs:
                     out = run([args.elf_dump, path, "xrefcount", f"{v:#x}"], timeout=300)
                     first = out.splitlines()[0].strip() if out.splitlines() else "0"
                     if (first not in ("0", "")) == (v in targets):
                         agree += 1
+                    elif len(disagree) < 6:
+                        disagree.append(f"{v:#x}(oracle={'Y' if v in targets else 'N'},r2sr={first})")
                 M.put(label, "xrefs", "agree", frac(agree, len(win_funcs)))
+                if disagree:
+                    report.append(f"- xref disagreements ({label}): " + ", ".join(disagree))
 
         # ---- Pseudo-code on -g C fixtures: asm fallback + source structure ----
         is_g_fixture = ("_O0" in label or "_O2" in label or "libspec" in label) and "stripped" not in label
@@ -694,6 +706,10 @@ def main():
             if eb is not None:
                 M.put(label, "pseudo", "entry_refs_second_string", 1.0 if "SecondTargetString" in eb else 0.0)
                 M.put(label, "pseudo", "entry_refs_banner_string", 1.0 if "ZAppsDwarfBanner" in eb else 0.0)
+                report.append(f"- pseudo entry_func body ({label}): " + " ".join(eb.split())[:300])
+            hb2 = body_for("helper_calc")
+            if hb2 is not None:
+                report.append(f"- pseudo helper_calc body ({label}): " + " ".join(hb2.split())[:300])
             fb = body_for("fp_mix")
             if fb is not None:
                 M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)
