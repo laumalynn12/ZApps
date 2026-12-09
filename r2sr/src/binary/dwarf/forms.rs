@@ -12,7 +12,7 @@ pub(super) enum Val {
 pub(super) struct FormCtx<'a> {
     pub(super) secs: &'a DwarfSections<'a>,
     pub(super) le: bool,
-    dwarf64: bool,
+    pub(super) dwarf64: bool,
     pub(super) addr_size: usize,
     pub(super) version: u16,
     pub(super) addr_base: usize,
