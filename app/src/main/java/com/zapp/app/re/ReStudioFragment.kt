@@ -476,6 +476,7 @@ class ReStudioFragment : Fragment() {
             startTimer = { startLoadTimer(it) },
             stopTimer = { stopLoadTimer() },
             updateHeaderCb = { name, s, dwarf -> updateLibInfoHeader(name, s, dwarf) },
+            resetViewCb = { resetSessionViewState() },
         )
     }
 

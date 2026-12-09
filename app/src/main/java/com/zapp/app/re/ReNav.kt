@@ -2,6 +2,7 @@ package com.zapp.app.re
 
 import android.net.Uri
 import android.os.Handler
+import java.util.Locale
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.FragmentReStudioBinding
 import java.util.concurrent.ExecutorService
@@ -27,6 +28,7 @@ class NavController(
     private val startTimer: (String) -> Unit,
     private val stopTimer: () -> Unit,
     private val updateHeaderCb: (String, LibrarySummary?, DwarfSummary?) -> Unit,
+    private val resetViewCb: () -> Unit,
 ) {
     fun openPseudoFor(va: Long, label: String) {
         if (va == 0L) return
@@ -38,9 +40,9 @@ class NavController(
         hideKeyboard()
         removeSearchCallbacks()
         saveScrollCb()
-        val sameTarget = ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.xrefTargetVa == targetVa
-        ReStudioStore.xrefTargetVa = targetVa
-        ReStudioStore.xrefTargetLabel = label
+        val sameTarget = ReStudioStore.ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.ReStudioStore.xrefTargetVa == targetVa
+        ReStudioStore.ReStudioStore.xrefTargetVa = targetVa
+        ReStudioStore.ReStudioStore.xrefTargetLabel = label
         incQueryGeneration()
         setIsFetchingMore(false)
         setLoadingCb(false)
@@ -70,13 +72,13 @@ class NavController(
                 ReStudioStore.navIndex = ReStudioStore.navHistory.lastIndex
             }
         }
-        ReStudioStore.disasmStartVa = startVa
-        ReStudioStore.disasmHighlightVa = highlightVa
+        ReStudioStore.ReStudioStore.disasmStartVa = startVa
+        ReStudioStore.ReStudioStore.disasmHighlightVa = highlightVa
         ReStudioStore.currentTab = Tab.DISASM
         applyChromeCb()
         updateNavButtonsUi()
         incQueryGeneration()
-        restoreDisasmCb(startVa, highlightVa, getQueryGeneration(), restoreCachedScroll = isBackForward)
+        restoreDisasmCb(startVa, highlightVa, getQueryGeneration(), isBackForward)
     }
 
     fun updateNavButtonsUi() {
@@ -151,23 +153,23 @@ class NavController(
                 opened.onSuccess { sess ->
                     ReStudioStore.session = sess
                     ReStudioStore.summary = newSummary
-                    lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
-                    lastOpenedDisplayName = sess.displayName
+                    ReStudioStore.lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
+                    ReStudioStore.lastOpenedDisplayName = sess.displayName
                     ReStudioStore.lastSourceUri = sourceUri
                     ReStudioStore.lastApkEntryPath = apkEntry?.zipEntryPath.orEmpty()
                     ReStudioStore.lastApkEntryLabel = apkEntry?.displayLabel.orEmpty()
                     ReStudioStore.lastApkEntrySize = apkEntry?.sizeBytes ?: 0L
                     ReStudioStore.lastApkEntryZipMethod = apkEntry?.zipMethod ?: -1
                     ReMcpController.attachSession(sess)
-                    lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
-                    resetSessionViewState()
+                    ReStudioStore.lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
+                    resetViewCb()
                     if (savedDisasmVa != 0L) {
-                        disasmStartVa = savedDisasmVa
-                        disasmHighlightVa = if (savedDisasmHl != 0L) savedDisasmHl else savedDisasmVa
+                        ReStudioStore.disasmStartVa = savedDisasmVa
+                        ReStudioStore.disasmHighlightVa = if (savedDisasmHl != 0L) savedDisasmHl else savedDisasmVa
                     }
-                    disasmScopeFunc = savedScope
-                    xrefTargetVa = savedXrefVa
-                    xrefTargetLabel = savedXrefLabel
+                    ReStudioStore.disasmScopeFunc = savedScope
+                    ReStudioStore.xrefTargetVa = savedXrefVa
+                    ReStudioStore.xrefTargetLabel = savedXrefLabel
                     ReStudioStore.currentTab = restoredTab
                     if (fragment.isAdded && getBinding() != null) {
                         stopTimer()
