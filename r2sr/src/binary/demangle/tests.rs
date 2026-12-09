@@ -96,7 +96,7 @@
     fn c2_lambda() {
         assert_eq!(
             demangle_symbol("_ZTSZN3gpg28InternalizeBlockingRefHelperIbEENS_16InternalCallbackIJRKT_EEENS_14BlockingHelperIS2_EEEUlRKbE_"),
-            "typeinfo name for gpg::InternalizeBlockingRefHelper<bool>(gpg::BlockingHelper<bool>)::'lambda'(bool const&)"
+            "typeinfo name for gpg::InternalCallback<bool const&> gpg::InternalizeBlockingRefHelper<bool>(gpg::BlockingHelper<bool>)::'lambda'(bool const&)"
         );
     }
 
@@ -196,7 +196,7 @@
         );
         assert_eq!(
             demangle_symbol("_ZN19UE4Function_Private28IFunction_OwnedObject_OnHeapIZN13TOpenGLBufferI22FOpenGLBaseIndexBufferLj34963EXadL_Z28CachedBindElementArrayBufferjEEED1EvEUlvE_E7DestroyEv"),
-            "UE4Function_Private::IFunction_OwnedObject_OnHeap<TOpenGLBuffer<FOpenGLBaseIndexBuffer, 34963u, &(CachedBindElementArrayBuffer(unsigned int))>::~TOpenGLBuffer()::'lambda'()>::Destroy()"
+            "UE4Function_Private::IFunction_OwnedObject_OnHeap<TOpenGLBuffer<FOpenGLBaseIndexBuffer, 34963u, &CachedBindElementArrayBuffer(unsigned int)>::~TOpenGLBuffer()::'lambda'()>::Destroy()"
         );
         // `const` on a function-pointer declarator goes inside the parens
         // (`(* const&)`), real libUE4.so name.

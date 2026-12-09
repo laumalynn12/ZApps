@@ -131,6 +131,42 @@
     }
 
     #[test]
+    fn decompressors_never_panic_on_mutated_input() {
+        // Deterministic LCG fuzz: mutated/truncated streams must return
+        // None or Some, never panic.
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let seeds: [&[u8]; 3] = [
+            &[0x78, 0x9C, 0x4B, 0x4C, 0x4C, 0x4C, 0x04, 0x00, 0x04, 0xF5, 0x01, 0x86],
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x58, 0x01, 0x00, 0x00, 0x68, 0x69],
+            b"ZAppsDwarfBanner_Long_Enough",
+        ];
+        for seed in seeds {
+            for _ in 0..256 {
+                let mut buf: Vec<u8> = seed.to_vec();
+                for _ in 0..(next() % 8 + 1) {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    let idx = (next() as usize) % buf.len();
+                    buf[idx] = next() as u8;
+                }
+                if next() % 3 == 0 && !buf.is_empty() {
+                    buf.truncate((next() as usize) % buf.len());
+                }
+                let _ = zlib_decompress(&buf, None);
+                let _ = zlib_decompress(&buf, Some(64));
+                let _ = zstd_decompress(&buf, 64);
+            }
+        }
+    }
+
+    #[test]
     fn inflate_rejects_garbage() {
         assert!(zlib_decompress(&[], None).is_none());
         assert!(zlib_decompress(&[0x78, 0x9C, 0xFF, 0xFF], None).is_none());

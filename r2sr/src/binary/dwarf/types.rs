@@ -161,8 +161,12 @@ fn load_section(data: &[u8], elf: &ElfBinary, name: &str) -> Vec<u8> {
                 u32::from_be_bytes(b.try_into().unwrap_or([0; 4]))
             }
         };
+        let ch_type = rd32(0);
+        if ch_type != 1 && ch_type != 2 {
+            return Vec::new();
+        }
         let (hdr_len, ch_size) = if elf.is_64 {
-            if raw.len() < 24 || rd32(0) != 1 {
+            if raw.len() < 24 {
                 return Vec::new();
             }
             let b = &raw[8..16];
@@ -173,12 +177,17 @@ fn load_section(data: &[u8], elf: &ElfBinary, name: &str) -> Vec<u8> {
             };
             (24usize, sz)
         } else {
-            if raw.len() < 12 || rd32(0) != 1 {
+            if raw.len() < 12 {
                 return Vec::new();
             }
             (12usize, rd32(4) as u64)
         };
-        return zlib_decompress(&raw[hdr_len..], Some(ch_size as usize)).unwrap_or_default();
+        let payload = &raw[hdr_len..];
+        return if ch_type == 1 {
+            zlib_decompress(payload, Some(ch_size as usize)).unwrap_or_default()
+        } else {
+            zstd_decompress(payload, ch_size as usize).unwrap_or_default()
+        };
     }
     raw.to_vec()
 }
