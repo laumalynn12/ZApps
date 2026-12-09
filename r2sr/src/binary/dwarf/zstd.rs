@@ -6,7 +6,7 @@
 use std::io::Read;
 
 pub(super) fn zstd_decompress(data: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut dec = ruzstd::streaming::Decoder::new(data).ok()?;
+    let mut dec = ruzstd::Decoder::new(data).ok()?;
     let mut out: Vec<u8> = Vec::with_capacity(expected.min(64 * 1024 * 1024));
     dec.read_to_end(&mut out).ok()?;
     if out.len() != expected {
