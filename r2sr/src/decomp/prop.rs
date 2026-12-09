@@ -1,6 +1,7 @@
 //! Versioned SSA-lite propagation, constant/idiom folding, pointer/width inference, and liveness DSE.
 
 use crate::analysis::cfg::FunctionCfg;
+use crate::binary::elf::Arch;
 use crate::decomp::ir::{
     fp_reg_name, fp_var_reg, is_stack_var_id, mark_ptr_base_arg, parse_fp_reg_name, ArgUsage,
     BinOp, BlockTerm, Expr, LVal, LiftedBlock, Stmt, UnaryOp, ValType, MAX_EXPR_DEPTH,
@@ -194,7 +195,27 @@ fn is_ctor_or_dtor_name(name: &str) -> bool {
     meth.trim_start_matches('~') == cls_last
 }
 
-pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> PropResult {
+/// Argument-register slot (0-based, ABI order) for an IR register
+/// number, or `None` if the register carries no argument in entry
+/// position for this architecture.
+fn arg_slot_of(arch: Arch, reg: u8) -> Option<u8> {
+    match arch {
+        Arch::AArch64 => (reg < 8).then_some(reg),
+        Arch::Arm => (reg < 4).then_some(reg),
+        Arch::X86_64 => match reg {
+            7 => Some(0),
+            6 => Some(1),
+            2 => Some(2),
+            1 => Some(3),
+            8 => Some(4),
+            9 => Some(5),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: Arch) -> PropResult {
     let n = blocks.len();
     if n == 0 {
         return PropResult {
@@ -251,7 +272,16 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
     }
 
     // Compute live registers at entry block and return status
-    let entry_live: u8 = (live_in[0] & 0xFF) as u8;
+    let entry_live: u32 = live_in[0];
+    // Slot-indexed live mask for parameter inference (bit = slot).
+    let entry_slot_live: u32 = (0..16u8).fold(0u32, |m, r| {
+        if (entry_live >> r) & 1 != 0 {
+            if let Some(slot) = arg_slot_of(arch, r) {
+                return m | (1u32 << slot);
+            }
+        }
+        m
+    });
     // `returns_value` is not "x0 was ever written". It is whether
     // the value reaching `ret` was computed inside the function by
     // a plain assignment. A trailing call result does not count:
@@ -475,6 +505,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
             &mut blocks[b],
             b == 0,
             entry_live,
+            arch,
             live_in[b],
             live_out[b],
             &cross_var_id,
@@ -500,7 +531,7 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock]) -> Prop
 
     // 3. Compact renumbering of emitted Var IDs (v1, v2,...) & param type inference
     let (compact_var_types, single_def_vars) = compact_var_ids(blocks, &var_types);
-    let (param_count, param_kinds) = infer_params(blocks, entry_live, &compact_var_types);
+    let (param_count, param_kinds) = infer_params(blocks, entry_slot_live, &compact_var_types);
 
     PropResult {
         param_count,
@@ -704,7 +735,8 @@ fn asm_mentions_fp(text: &str) -> bool {
 fn process_block_ssa(
     blk: &mut LiftedBlock,
     is_entry: bool,
-    entry_live: u8,
+    entry_live: u32,
+    arch: Arch,
     live_in: u32,
     live_out: u32,
     cross_var_id: &[Option<u32>; 32],
@@ -766,9 +798,14 @@ fn process_block_ssa(
     });
 
     let mut cur_slot: [RegSlot; 31] = std::array::from_fn(|r| {
-        if is_entry && r < 8 && ((entry_live >> r) & 1) != 0 {
-            RegSlot::Arg(r as u8)
-        } else if (live_in & (1u32 << r)) != 0 {
+        if is_entry {
+            if let Some(slot) = arg_slot_of(arch, r as u8) {
+                if ((entry_live >> r) & 1) != 0 {
+                    return RegSlot::Arg(slot);
+                }
+            }
+        }
+        if (live_in & (1u32 << r)) != 0 {
             if let Some(vid) = cross_var_id[r] {
                 RegSlot::Var(vid)
             } else {
@@ -787,11 +824,12 @@ fn process_block_ssa(
             RegSlot::Arg(idx) => Expr::Arg { index: *idx, bits },
             RegSlot::Var(vid) => Expr::Var { id: *vid, bits },
             RegSlot::Uninit => {
-                if is_entry && r < 8 {
-                    Expr::Arg { index: r, bits }
-                } else {
-                    Expr::Reg { reg: r, bits }
+                if is_entry {
+                    if let Some(slot) = arg_slot_of(arch, r) {
+                        return Expr::Arg { index: slot, bits };
+                    }
                 }
+                Expr::Reg { reg: r, bits }
             }
         }
     };
@@ -2386,7 +2424,7 @@ fn compact_var_ids(
 
 fn infer_params(
     blocks: &[LiftedBlock],
-    entry_live: u8,
+    entry_live: u32,
     var_types: &HashMap<u32, ValType>,
 ) -> (usize, [ParamKind; 8]) {
     let mut usage = [ArgUsage::default(); 8];
@@ -2579,7 +2617,7 @@ mod tests {
         let ctx = LiftCtx::new(&bytes, &elf, &funcs, &cfg, &df, |_| None, |_| None);
         let mut lifted: Vec<LiftedBlock> =
             cfg.blocks.iter().map(|b| ctx.lift_block(b, None).0).collect();
-        let prop = propagate_function(&cfg, &mut lifted);
+        let prop = propagate_function(&cfg, &mut lifted, Arch::AArch64);
         (lifted, prop)
     }
 
@@ -2918,7 +2956,7 @@ mod tests {
                 })
                 .collect(),
         };
-        propagate_function(&cfg, blocks)
+        propagate_function(&cfg, blocks, Arch::AArch64)
     }
 
     #[test]
@@ -3584,7 +3622,7 @@ mod tests {
             regs_written: 0,
         }];
         let cfg = minimal_cfg();
-        let _ = propagate_function(&cfg, &mut blocks);
+        let _ = propagate_function(&cfg, &mut blocks, Arch::AArch64);
         assert!(
             blocks[0].stmts.iter().any(|st| matches!(
                 st,
@@ -3644,7 +3682,7 @@ mod tests {
             regs_written: 0,
         }];
         let cfg = minimal_cfg();
-        let _ = propagate_function(&cfg, &mut blocks);
+        let _ = propagate_function(&cfg, &mut blocks, Arch::AArch64);
         let mut defined = HashSet::new();
         let mut referenced: Vec<u32> = Vec::new();
         for b in &blocks {

@@ -81,6 +81,9 @@ where
         if self.elf.arch == Arch::Arm {
             return self.lift_arm_block(blk, entry_cmp);
         }
+        if matches!(self.elf.arch, Arch::X86_64 | Arch::X86) {
+            return self.lift_x86_block(blk, entry_cmp);
+        }
         if self.elf.arch != Arch::AArch64 {
             return (self.lift_fallback_arch_block(blk), None);
         }
@@ -730,6 +733,557 @@ where
                         let sysreg = ops[1].trim().trim_start_matches('#').to_string();
                         push_assign32(stmts, insn.va, dst, Expr::Raw(sysreg), ValType::U32);
                         return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        asm_fallback(stmts);
+    }
+
+    fn lift_x86_block(
+        &self,
+        blk: &BasicBlock,
+        entry_cmp: Option<&CmpFlags>,
+    ) -> (LiftedBlock, Option<CmpFlags>) {
+        let mut stmts: Vec<Stmt> = Vec::with_capacity(blk.insns.len());
+        let mut last_cmp: Option<CmpFlags> = entry_cmp.cloned();
+        let mut regs_read: u32 = 0;
+        let mut regs_written: u32 = 0;
+        let last_idx = blk.insns.len().saturating_sub(1);
+        for (idx, insn) in blk.insns.iter().enumerate() {
+            regs_read |= x86_ir_mask(insn.x86_regs_read);
+            regs_written |= x86_ir_mask(insn.x86_regs_written);
+            let is_tail_insn = idx == last_idx
+                && !matches!(
+                    blk.tail,
+                    BlockTailKind::Fallthrough | BlockTailKind::Truncated
+                );
+            if is_tail_insn {
+                break;
+            }
+            self.lift_x86_insn(insn, &mut stmts, &mut last_cmp, &mut regs_read);
+        }
+        let term = self.build_term(blk, last_cmp.as_ref(), None);
+        (
+            LiftedBlock {
+                id: blk.id,
+                start_va: blk.start_va,
+                end_va: blk.end_va,
+                stmts,
+                term,
+                regs_read,
+                regs_written,
+            },
+            last_cmp,
+        )
+    }
+
+    fn lift_x86_insn(
+        &self,
+        insn: &DecodedInsn,
+        stmts: &mut Vec<Stmt>,
+        last_cmp: &mut Option<CmpFlags>,
+        regs_read: &mut u32,
+    ) {
+        let mn = insn.mnemonic.to_ascii_lowercase();
+        let ops = split_operands(&insn.operands);
+        let asm_fallback = |stmts: &mut Vec<Stmt>| {
+            let txt = if insn.operands.is_empty() {
+                insn.mnemonic.clone()
+            } else {
+                format!("{} {}", insn.mnemonic, insn.operands)
+            };
+            stmts.push(Stmt::Asm {
+                va: insn.va,
+                text: txt,
+                writes: x86_ir_mask(insn.x86_regs_written),
+            });
+        };
+        if insn.decode_failed {
+            asm_fallback(stmts);
+            return;
+        }
+        if insn.is_call {
+            let (tva, tname, args) = self.resolve_call_info(insn);
+            stmts.push(Stmt::Call {
+                va: insn.va,
+                ret_reg: Some(0),
+                ret_var: None,
+                target_va: tva,
+                target: tname,
+                args,
+                is_tail: false,
+            });
+            *last_cmp = None;
+            return;
+        }
+        match mn.as_str() {
+            "nop" | "endbr64" | "endbr32" => return,
+            _ => {}
+        }
+        // `add/sub rsp, imm` frame allocation is not program logic.
+        if matches!(mn.as_str(), "add" | "sub") && ops.len() >= 2 {
+            if let Some((REG_SP, _)) = parse_x86_reg(ops[0]) {
+                if ops[1].trim().starts_with('-') || parse_imm_u64(ops[1].trim()).is_some() {
+                    return;
+                }
+            }
+        }
+        // `lea reg, [rip+...]` / `mov reg, imm` via structured mov_imm.
+        if matches!(mn.as_str(), "lea" | "mov") {
+            if let Some((rd_dec, val)) = insn.mov_imm {
+                let dst = if rd_dec == 4 { REG_SP } else { rd_dec };
+                if dst != REG_SP {
+                    let dbits = ops
+                        .first()
+                        .and_then(|t| parse_x86_reg(t))
+                        .map(|(_, b)| b)
+                        .unwrap_or(64);
+                    let src = if mn == "lea" && insn.literal_va.is_some() {
+                        self.resolve_va_expr(val)
+                    } else if mn == "mov" && insn.literal_va.is_some() {
+                        self.resolve_literal_load(val)
+                    } else {
+                        Expr::Imm(val)
+                    };
+                    let ty = if matches!(src, Expr::Sym { .. } | Expr::StrLit(_)) {
+                        ValType::Ptr
+                    } else {
+                        ValType::from_bits(dbits, false)
+                    };
+                    push_assign_bits(stmts, insn.va, dst, dbits, src, ty);
+                    return;
+                }
+            }
+        }
+        // Loads/stores via the decoder's structured mem_op.
+        if let Some(mem) = insn.mem_op {
+            let fp_move = mn.starts_with("movss")
+                || mn.starts_with("movsd")
+                || mn.starts_with("movaps")
+                || mn.starts_with("movups")
+                || mn.starts_with("movdqa")
+                || mn.starts_with("movdqu");
+            let load_store = matches!(
+                mn.as_str(),
+                "mov" | "movzx" | "movsx" | "movsxd" | "lea" | "cmp" | "test"
+            );
+            if load_store && !fp_move {
+                let ir = |d: u8| if d == 4 { REG_SP } else { d };
+                if mem.base == 31 {
+                    // RIP-relative (literal_va set) or absolute.
+                    if !mem.is_write && insn.literal_va.is_some() && mn != "lea" {
+                        if let Some(lit) = insn.literal_va {
+                            if let Some((dst, dbits)) =
+                                ops.first().and_then(|t| parse_x86_reg(t))
+                            {
+                                let signed = matches!(mn.as_str(), "movsx" | "movsxd");
+                                push_assign_bits(
+                                    stmts,
+                                    insn.va,
+                                    dst,
+                                    dbits,
+                                    self.resolve_literal_load(lit),
+                                    ValType::from_bits(dbits, signed),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    asm_fallback(stmts);
+                    return;
+                }
+                let pm = ParsedMem {
+                    base_reg: ir(mem.base),
+                    index: mem.index.map(|i| (ir(i), 32)),
+                    disp: mem.disp,
+                    scale: 1u64 << mem.shift.min(6),
+                    extend: None,
+                };
+                *regs_read |= 1u32 << pm.base_reg;
+                if let Some((idx_r, _)) = pm.index {
+                    *regs_read |= 1u32 << idx_r;
+                }
+                if mn == "cmp" || mn == "test" {
+                    let load = self.make_load_expr(insn.va, pm, mem.width_bytes, false);
+                    if let Some(rhs) = ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)) {
+                        *last_cmp = Some(CmpFlags::plain(load, rhs, mn == "test"));
+                        return;
+                    }
+                } else if mn == "lea" {
+                    if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            build_mem_addr_expr(pm),
+                            ValType::Ptr,
+                        );
+                        return;
+                    }
+                } else if mem.is_write {
+                    let src = ops
+                        .first()
+                        .and_then(|t| x86_operand_expr(t, regs_read))
+                        .unwrap_or(Expr::Reg {
+                            reg: ir(mem.reg),
+                            bits: mem.width_bytes.saturating_mul(8).max(8),
+                        });
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: self.make_store_lval(insn.va, pm, mem.width_bytes),
+                        src,
+                        ty: ValType::from_load(mem.width_bytes, false),
+                    });
+                    return;
+                } else {
+                    let signed = matches!(mn.as_str(), "movsx" | "movsxd");
+                    if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
+                        let src = self.make_load_expr(insn.va, pm, mem.width_bytes, signed);
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            src,
+                            ValType::from_bits(dbits, signed),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        match mn.as_str() {
+            "mov" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    if let Some(src) = x86_operand_expr(ops[1], regs_read) {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            src,
+                            ValType::from_bits(dbits, false),
+                        );
+                        return;
+                    }
+                }
+            }
+            "movzx" | "movsx" | "movsxd" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    if let Some((sr, sbits)) = parse_x86_reg(ops[1]) {
+                        *regs_read |= 1u32 << sr;
+                        let uop = match (mn.as_str(), sbits) {
+                            ("movzx", 8) => UnaryOp::Zxt8,
+                            ("movzx", 16) => UnaryOp::Zxt16,
+                            ("movzx", _) => UnaryOp::Zxt32,
+                            ("movsx", 8) => UnaryOp::Sxt8,
+                            ("movsx", 16) => UnaryOp::Sxt16,
+                            _ => UnaryOp::Sxt32,
+                        };
+                        let signed = mn != "movzx";
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Unary(uop, Box::new(Expr::Reg { reg: sr, bits: sbits })),
+                            ValType::from_bits(dbits, signed),
+                        );
+                        return;
+                    }
+                }
+            }
+            "add" | "adc" | "sub" | "sbb" | "and" | "or" | "xor" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    let (lhs_tok, rhs_tok) = if ops.len() >= 3 {
+                        (ops[1], ops[2])
+                    } else {
+                        (ops[0], ops[1])
+                    };
+                    if let (Some(lhs), Some(rhs)) = (
+                        x86_operand_expr(lhs_tok, regs_read),
+                        x86_operand_expr(rhs_tok, regs_read),
+                    ) {
+                        let (binop, signed) = match mn.as_str() {
+                            "add" | "adc" => (BinOp::Add, true),
+                            "sub" | "sbb" => (BinOp::Sub, true),
+                            "and" => (BinOp::And, false),
+                            "or" => (BinOp::Or, false),
+                            _ => (BinOp::Xor, false),
+                        };
+                        let expr = Expr::Binary(binop, Box::new(lhs), Box::new(rhs));
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            expr,
+                            ValType::from_bits(dbits, signed),
+                        );
+                        *last_cmp = Some(CmpFlags::plain(
+                            Expr::Reg { reg: dst, bits: dbits },
+                            Expr::Imm(0),
+                            false,
+                        ));
+                        return;
+                    }
+                }
+            }
+            "inc" | "dec" | "neg" | "not" if ops.len() >= 1 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    if let Some(src) = x86_operand_expr(ops[0], regs_read) {
+                        let expr = match mn.as_str() {
+                            "inc" => Expr::Binary(BinOp::Add, Box::new(src), Box::new(Expr::Imm(1))),
+                            "dec" => Expr::Binary(BinOp::Sub, Box::new(src), Box::new(Expr::Imm(1))),
+                            "neg" => Expr::Unary(UnaryOp::Neg, Box::new(src)),
+                            _ => Expr::Unary(UnaryOp::BitNot, Box::new(src)),
+                        };
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            expr,
+                            ValType::from_bits(dbits, true),
+                        );
+                        if mn != "not" {
+                            *last_cmp = Some(CmpFlags::plain(
+                                Expr::Reg { reg: dst, bits: dbits },
+                                Expr::Imm(0),
+                                false,
+                            ));
+                        }
+                        return;
+                    }
+                }
+            }
+            "cmp" | "test" if ops.len() >= 2 => {
+                if let (Some(lhs), Some(rhs)) = (
+                    x86_operand_expr(ops[0], regs_read),
+                    x86_operand_expr(ops[1], regs_read),
+                ) {
+                    *last_cmp = Some(CmpFlags::plain(lhs, rhs, mn == "test"));
+                    return;
+                }
+            }
+            "shl" | "sal" | "shr" | "sar" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    if let (Some(src), Some(amt)) = (
+                        x86_operand_expr(ops[0], regs_read),
+                        x86_operand_expr(ops[1], regs_read),
+                    ) {
+                        let binop = match mn.as_str() {
+                            "shl" | "sal" => BinOp::Shl,
+                            "shr" => {
+                                if dbits == 32 {
+                                    BinOp::UShr32
+                                } else {
+                                    BinOp::UShr64
+                                }
+                            }
+                            _ => {
+                                if dbits == 32 {
+                                    BinOp::AShr32
+                                } else {
+                                    BinOp::AShr64
+                                }
+                            }
+                        };
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Binary(binop, Box::new(src), Box::new(amt)),
+                            ValType::from_bits(dbits, false),
+                        );
+                        *last_cmp = Some(CmpFlags::plain(
+                            Expr::Reg { reg: dst, bits: dbits },
+                            Expr::Imm(0),
+                            false,
+                        ));
+                        return;
+                    }
+                }
+            }
+            "imul" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    let (a_tok, b_tok) = if ops.len() >= 3 {
+                        (ops[1], ops[2])
+                    } else {
+                        (ops[0], ops[1])
+                    };
+                    if let (Some(a), Some(b)) = (
+                        x86_operand_expr(a_tok, regs_read),
+                        x86_operand_expr(b_tok, regs_read),
+                    ) {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b)),
+                            ValType::from_bits(dbits, true),
+                        );
+                        return;
+                    }
+                }
+            }
+            "push" if ops.len() >= 1 => {
+                if let Some(src) = x86_operand_expr(ops[0], regs_read) {
+                    let pm = ParsedMem {
+                        base_reg: REG_SP,
+                        index: None,
+                        disp: -8,
+                        scale: 1,
+                        extend: None,
+                    };
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: self.make_store_lval(insn.va, pm, 8),
+                        src,
+                        ty: ValType::U64,
+                    });
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        REG_SP,
+                        64,
+                        Expr::Binary(
+                            BinOp::Sub,
+                            Box::new(Expr::Reg { reg: REG_SP, bits: 64 }),
+                            Box::new(Expr::Imm(8)),
+                        ),
+                        ValType::U64,
+                    );
+                    return;
+                }
+            }
+            "pop" if ops.len() >= 1 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    let pm = ParsedMem {
+                        base_reg: REG_SP,
+                        index: None,
+                        disp: 0,
+                        scale: 1,
+                        extend: None,
+                    };
+                    let src = self.make_load_expr(insn.va, pm, 8, false);
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        dst,
+                        dbits,
+                        src,
+                        ValType::from_bits(dbits, false),
+                    );
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        REG_SP,
+                        64,
+                        Expr::Binary(
+                            BinOp::Add,
+                            Box::new(Expr::Reg { reg: REG_SP, bits: 64 }),
+                            Box::new(Expr::Imm(8)),
+                        ),
+                        ValType::U64,
+                    );
+                    return;
+                }
+            }
+            "leave" => {
+                push_assign_bits(
+                    stmts,
+                    insn.va,
+                    REG_SP,
+                    64,
+                    Expr::Reg { reg: 5, bits: 64 },
+                    ValType::U64,
+                );
+                let pm = ParsedMem {
+                    base_reg: REG_SP,
+                    index: None,
+                    disp: 0,
+                    scale: 1,
+                    extend: None,
+                };
+                let src = self.make_load_expr(insn.va, pm, 8, false);
+                push_assign_bits(stmts, insn.va, 5, 64, src, ValType::U64);
+                push_assign_bits(
+                    stmts,
+                    insn.va,
+                    REG_SP,
+                    64,
+                    Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Reg { reg: REG_SP, bits: 64 }),
+                        Box::new(Expr::Imm(8)),
+                    ),
+                    ValType::U64,
+                );
+                return;
+            }
+            "cdqe" => {
+                push_assign_bits(
+                    stmts,
+                    insn.va,
+                    0,
+                    64,
+                    Expr::Unary(UnaryOp::Sxt32, Box::new(Expr::Reg { reg: 0, bits: 32 })),
+                    ValType::I64,
+                );
+                return;
+            }
+            _ if mn.starts_with("set") => {
+                if let Some(cc) = mn.strip_prefix("set").and_then(x86_cond_code) {
+                    if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
+                        let cond = last_cmp
+                            .as_ref()
+                            .map(|c| c.to_cond_expr(cc))
+                            .unwrap_or_else(|| Expr::Raw(format!("cond_{mn}")));
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Ternary {
+                                cond: Box::new(cond),
+                                t: Box::new(Expr::Imm(1)),
+                                f: Box::new(Expr::Imm(0)),
+                            },
+                            ValType::from_load(1, false),
+                        );
+                        return;
+                    }
+                }
+            }
+            _ if mn.starts_with("cmov") => {
+                if let Some(cc) = mn.strip_prefix("cmov").and_then(x86_cond_code) {
+                    if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
+                        if let Some(src) = ops.get(1).and_then(|t| x86_operand_expr(t, regs_read)) {
+                            let cond = last_cmp
+                                .as_ref()
+                                .map(|c| c.to_cond_expr(cc))
+                                .unwrap_or_else(|| Expr::Raw(format!("cond_{mn}")));
+                            push_assign_bits(
+                                stmts,
+                                insn.va,
+                                dst,
+                                dbits,
+                                Expr::Ternary {
+                                    cond: Box::new(cond),
+                                    t: Box::new(src),
+                                    f: Box::new(Expr::Reg { reg: dst, bits: dbits }),
+                                },
+                                ValType::from_bits(dbits, false),
+                            );
+                            return;
+                        }
                     }
                 }
             }
@@ -2598,8 +3152,8 @@ where
         match blk.tail {
             BlockTailKind::Return => {
                 let val = match self.elf.arch {
-                    Arch::AArch64 => Some(Expr::Reg { reg: 0, bits: 64 }),
-                    Arch::Arm => Some(Expr::Reg { reg: 0, bits: 32 }),
+                    Arch::AArch64 | Arch::X86_64 => Some(Expr::Reg { reg: 0, bits: 64 }),
+                    Arch::Arm | Arch::X86 => Some(Expr::Reg { reg: 0, bits: 32 }),
                     _ => None,
                 };
                 BlockTerm::Return {
@@ -2796,6 +3350,13 @@ where
                         return Expr::Raw(format!("cond_{mn}"));
                     }
                 }
+            }
+        } else if matches!(self.elf.arch, Arch::X86_64 | Arch::X86) {
+            if let Some(cc) = mn.strip_prefix('j').and_then(x86_cond_code) {
+                if let Some(cmp) = last_cmp {
+                    return cmp.to_cond_expr(cc);
+                }
+                return Expr::Raw(format!("cond_{mn}"));
             }
         }
         Expr::Raw(format!("cond_{mn}"))
@@ -3492,6 +4053,121 @@ fn arm_written_mask(insn: &DecodedInsn) -> u32 {
         }
     }
     out
+}
+
+/// Parse an x86 register name to (IR register, bits). Decoder
+/// numbering is identity except rsp, which maps to REG_SP.
+fn parse_x86_reg(tok: &str) -> Option<(u8, u8)> {
+    let t = tok.trim().trim_end_matches(',').to_ascii_lowercase();
+    Some(match t.as_str() {
+        "rax" => (0, 64),
+        "eax" => (0, 32),
+        "ax" => (0, 16),
+        "al" | "ah" => (0, 8),
+        "rcx" => (1, 64),
+        "ecx" => (1, 32),
+        "cx" => (1, 16),
+        "cl" | "ch" => (1, 8),
+        "rdx" => (2, 64),
+        "edx" => (2, 32),
+        "dx" => (2, 16),
+        "dl" | "dh" => (2, 8),
+        "rbx" => (3, 64),
+        "ebx" => (3, 32),
+        "bx" => (3, 16),
+        "bl" | "bh" => (3, 8),
+        "rsp" => (REG_SP, 64),
+        "esp" => (REG_SP, 32),
+        "sp" => (REG_SP, 16),
+        "spl" => (REG_SP, 8),
+        "rbp" => (5, 64),
+        "ebp" => (5, 32),
+        "bp" => (5, 16),
+        "bpl" => (5, 8),
+        "rsi" => (6, 64),
+        "esi" => (6, 32),
+        "si" => (6, 16),
+        "sil" => (6, 8),
+        "rdi" => (7, 64),
+        "edi" => (7, 32),
+        "di" => (7, 16),
+        "dil" => (7, 8),
+        _ => {
+            let rest = t.strip_prefix('r')?;
+            let (num, bits) = if let Some(n) = rest.strip_suffix('d') {
+                (n, 32)
+            } else if let Some(n) = rest.strip_suffix('w') {
+                (n, 16)
+            } else if let Some(n) = rest.strip_suffix('b') {
+                (n, 8)
+            } else {
+                (rest, 64)
+            };
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u8 = num.parse().ok()?;
+            if !(8..=15).contains(&n) {
+                return None;
+            }
+            (n, bits)
+        }
+    })
+}
+
+/// x86 operand (register or immediate) to IR expr.
+fn x86_operand_expr(tok: &str, regs_read: &mut u32) -> Option<Expr> {
+    if let Some((r, bits)) = parse_x86_reg(tok) {
+        *regs_read |= 1u32 << r;
+        return Some(Expr::Reg { reg: r, bits });
+    }
+    let t = tok.trim().trim_start_matches('#');
+    if let Some(neg) = t.strip_prefix('-') {
+        if let Some(v) = parse_imm_u64(neg) {
+            return Some(Expr::SImm(-(v as i64)));
+        }
+    }
+    parse_imm_u64(t).map(Expr::Imm)
+}
+
+/// Translate a decoder x86 register mask (rsp = bit 4) to IR bits
+/// (rsp = REG_SP = bit 31).
+fn x86_ir_mask(m: u32) -> u32 {
+    let mut out = m & !(1u32 << 4);
+    if m & (1u32 << 4) != 0 {
+        out |= 1u32 << REG_SP;
+    }
+    out
+}
+
+fn push_assign_bits(stmts: &mut Vec<Stmt>, va: u64, reg: u8, bits: u8, src: Expr, ty: ValType) {
+    stmts.push(Stmt::Assign {
+        va,
+        dst: LVal::Reg { reg, bits },
+        src,
+        ty,
+    });
+}
+
+/// x86 condition suffix (`e`, `ne`, `l`, `ae`, ...) to CondCode.
+fn x86_cond_code(suffix: &str) -> Option<CondCode> {
+    Some(match suffix {
+        "e" => CondCode::Eq,
+        "ne" => CondCode::Ne,
+        "l" => CondCode::Lt,
+        "ge" => CondCode::Ge,
+        "le" => CondCode::Le,
+        "g" => CondCode::Gt,
+        "a" => CondCode::Hi,
+        "ae" => CondCode::Hs,
+        "b" => CondCode::Lo,
+        "be" => CondCode::Ls,
+        "o" => CondCode::Vs,
+        "no" => CondCode::Vc,
+        "s" => CondCode::Mi,
+        "ns" => CondCode::Pl,
+        _ => return None,
+    })
 }
 
 /// Parse an ARM register name to its IR number (`pc` stays 15).

@@ -10,15 +10,65 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 thread_local! {
-    /// Set per decompile call: ARM32 register names (`r0`/`pc`) instead
-    /// of AArch64 (`x0`/...). Thread-local because the printer's many
+    /// Architecture register naming for the printer, set per decompile
+    /// call: 0 = AArch64 (`x0`...), 1 = ARM32 (`r0`/`pc`), 2 = x86-64
+    /// (`rax`...), 3 = x86-32. Thread-local because the printer's many
     /// recursive helpers take no context parameter.
-    static PRINT_ARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRINT_ARCH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Select register naming for the next `render_function` on this thread.
-pub fn set_print_arm(arm: bool) {
-    PRINT_ARM.with(|c| c.set(arm));
+pub fn set_print_arch(code: u8) {
+    PRINT_ARCH.with(|c| c.set(code));
+}
+
+fn print_arch() -> u8 {
+    PRINT_ARCH.with(|c| c.get())
+}
+
+fn x86_reg_name(r: u8, bits: u8) -> String {
+    match bits {
+        32 => match r {
+            0 => "eax".to_string(),
+            1 => "ecx".to_string(),
+            2 => "edx".to_string(),
+            3 => "ebx".to_string(),
+            5 => "ebp".to_string(),
+            6 => "esi".to_string(),
+            7 => "edi".to_string(),
+            _ => format!("r{r}d"),
+        },
+        16 => match r {
+            0 => "ax".to_string(),
+            1 => "cx".to_string(),
+            2 => "dx".to_string(),
+            3 => "bx".to_string(),
+            5 => "bp".to_string(),
+            6 => "si".to_string(),
+            7 => "di".to_string(),
+            _ => format!("r{r}w"),
+        },
+        8 => match r {
+            0 => "al".to_string(),
+            1 => "cl".to_string(),
+            2 => "dl".to_string(),
+            3 => "bl".to_string(),
+            5 => "bpl".to_string(),
+            6 => "sil".to_string(),
+            7 => "dil".to_string(),
+            _ => format!("r{r}b"),
+        },
+        _ => match r {
+            0 => "rax".to_string(),
+            1 => "rcx".to_string(),
+            2 => "rdx".to_string(),
+            3 => "rbx".to_string(),
+            5 => "rbp".to_string(),
+            6 => "rsi".to_string(),
+            7 => "rdi".to_string(),
+            _ => format!("r{r}"),
+        },
+    }
 }
 
 const MAX_PRINT_DEPTH: usize = 16;
@@ -411,7 +461,7 @@ fn write_lval(out: &mut String, lval: &LVal) {
         LVal::Var { id, .. } => {
             out.push_str(&var_name(*id));
         }
-        LVal::Reg { reg, .. } => write_reg(out, *reg),
+        LVal::Reg { reg, bits } => write_reg(out, *reg, *bits),
         LVal::Field { base, off, width } => write_field_access(out, base, *off, *width, false, 0),
         LVal::Mem { addr, width } => {
             let ctype = width_ctype(*width, false);
@@ -526,7 +576,7 @@ fn write_expr(out: &mut String, expr: &Expr, depth: usize, style: NumStyle, ptr_
         Expr::Var { id, .. } => {
             out.push_str(&var_name(*id));
         }
-        Expr::Reg { reg, .. } => write_reg(out, *reg),
+        Expr::Reg { reg, bits } => write_reg(out, *reg, *bits),
         Expr::StrLit(s) => {
             out.push('"');
             write_escaped(out, s);
@@ -813,23 +863,31 @@ fn width_ctype(width: u8, signed: bool) -> &'static str {
     }
 }
 
-fn write_reg(out: &mut String, r: u8) {
+fn write_reg(out: &mut String, r: u8, bits: u8) {
     match r {
         REG_FP => out.push_str("fp"),
         REG_LR => out.push_str("lr"),
-        REG_SP => out.push_str("sp"),
+        REG_SP => out.push_str(match (print_arch(), bits) {
+            (2, 32) | (3, _) => "esp",
+            (2, 16) => "sp",
+            (2, 8) => "spl",
+            (2, _) => "rsp",
+            _ => "sp",
+        }),
         REG_ZERO => out.push('0'),
-        _ => {
-            if PRINT_ARM.with(|c| c.get()) {
+        _ => match print_arch() {
+            1 => {
                 if r == 15 {
                     out.push_str("pc");
                 } else {
                     let _ = write!(out, "r{r}");
                 }
-            } else {
+            }
+            2 | 3 => out.push_str(&x86_reg_name(r, bits)),
+            _ => {
                 let _ = write!(out, "x{r}");
             }
-        }
+        },
     }
 }
 

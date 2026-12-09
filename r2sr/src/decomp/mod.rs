@@ -193,7 +193,7 @@ pub fn decompile(
         }
     }
 
-    let prop_res = propagate_function(&cfg, &mut lifted);
+    let prop_res = propagate_function(&cfg, &mut lifted, s.elf.arch);
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".to_string());
     }
@@ -204,7 +204,12 @@ pub fn decompile(
     }
 
     let structured = structure_cfg(&cfg, &lifted);
-    print::set_print_arm(s.elf.arch == crate::binary::elf::Arch::Arm);
+    print::set_print_arch(match s.elf.arch {
+        crate::binary::elf::Arch::Arm => 1,
+        crate::binary::elf::Arch::X86_64 => 2,
+        crate::binary::elf::Arch::X86 => 3,
+        _ => 0,
+    });
     let code = render_function(
         func_va,
         &display_name,
