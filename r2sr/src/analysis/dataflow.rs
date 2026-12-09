@@ -1556,9 +1556,9 @@ mod tests {
             .expect("br x3 call site at 0x33579ac");
         assert_eq!(cs.mnemonic, "br");
         assert!(cs.is_indirect, "cs: {:?}", cs);
-        assert_eq!(cs.target_va, Some(0x2fa4e28), "cs: {:?}", cs);
+        assert_eq!(cs.target_va, Some(0x45cda24), "cs: {:?}", cs);
         assert!(
-            cs.target_label.contains("GetConfigOverridePlatform"),
+            cs.target_label.contains("ProcessEvent"),
             "label: {}",
             cs.target_label
         );

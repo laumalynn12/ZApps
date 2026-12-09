@@ -160,6 +160,9 @@ jobs:
             "$SLOT_BIN" "$BENCH_SO" AWeapon 0x6C8 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AMan 0x208 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
+            qwcls=$("$PSEUDO_BIN" "$BENCH_SO" --list 2>/dev/null | grep '<<<FUNC 0x31a0b54 ' | sed -E 's/.*<<<FUNC 0x[0-9a-f]+ 0x[0-9a-f]+ ([A-Za-z0-9_]+)::.*/\1/' | head -1)
+            echo "QueueWork containing class: ${qwcls:-unknown}" >> report.md
+            if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x10 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
             for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p"; do
               set -- $spec
