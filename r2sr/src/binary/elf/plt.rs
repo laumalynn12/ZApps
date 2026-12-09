@@ -16,7 +16,7 @@ impl ElfBinary {
 
         let mut got_to_stub: HashMap<u64, (u64, u64)> = HashMap::new();
         let pac_plt = self.dyn_info(data).map(|di| di.pac_plt).unwrap_or(false);
-        for plt_name in [".plt.sec", ".plt"] {
+        for plt_name in [".plt.sec", ".plt.got", ".plt"] {
             let Some(plt) = self.section_by_name(plt_name) else {
                 continue;
             };
