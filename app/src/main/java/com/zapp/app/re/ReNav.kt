@@ -1,7 +1,10 @@
 package com.zapp.app.re
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Handler
+import android.widget.Toast
+import androidx.core.content.toUri
 import java.util.Locale
 import androidx.fragment.app.Fragment
 import com.zapp.app.databinding.FragmentReStudioBinding
@@ -30,6 +33,7 @@ class NavController(
     private val updateHeaderCb: (String, LibrarySummary?, DwarfSummary?) -> Unit,
     private val resetViewCb: () -> Unit,
     private val renderEmptyCb: () -> Unit,
+    private val onBinaryPickedCb: (Uri) -> Unit,
 ) {
     fun openPseudoFor(va: Long, label: String) {
         if (va == 0L) return
@@ -190,4 +194,75 @@ class NavController(
             }
         }
     }
+    fun requestOpen(uri: Uri) {
+        ReStudioStore.pendingOpenUri = uri.toString()
+        consumePendingOpen()
+    }
+
+    fun consumePendingOpen(): Boolean {
+        if (getBinding() == null) return false
+        val raw = ReStudioStore.pendingOpenUri
+        if (raw.isEmpty()) return false
+        ReStudioStore.pendingOpenUri = ""
+        onBinaryPickedCb(Uri.parse(raw))
+        return true
+    }
+
+    private fun launchHex(uri: Uri, offset: Long) {
+        val ctx = fragment.context ?: return
+        val intent = Intent(ctx, HexEditorActivity::class.java)
+        intent.data = uri
+        intent.putExtra(HexEditorActivity.EXTRA_OFFSET, offset)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        startActivity(intent)
+    }
+
+    fun openInHex(offset: Long) {
+        val sess = ReStudioStore.session ?: return
+        if (offset < 0L) return
+        if (ReStudioStore.lastApkEntryPath.isEmpty()) {
+            val src = ReStudioStore.lastSourceUri
+            when {
+                src.isNotEmpty() -> launchHex(Uri.parse(src), offset)
+                ReStudioStore.isDurableFilePath(sess.filePath) ->
+                    launchHex(File(sess.filePath).toUri(), offset)
+                else -> Toast.makeText(
+                    fragment.requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
+        if (ReStudioStore.isDurableFilePath(sess.filePath)) {
+            launchHex(File(sess.filePath).toUri(), offset)
+            return
+        }
+        val ctx = fragment.context ?: return
+        if (ReStudioStore.lastSourceUri.isEmpty()) return
+        val apkUri = Uri.parse(ReStudioStore.lastSourceUri)
+        val entry = ReLibraryLoader.ApkSoEntry(
+            zipEntryPath = ReStudioStore.lastApkEntryPath,
+            displayLabel = ReStudioStore.lastApkEntryLabel,
+            sizeBytes = ReStudioStore.lastApkEntrySize,
+            zipMethod = ReStudioStore.lastApkEntryZipMethod,
+        )
+        val appCtx = ctx.applicationContext
+        worker.execute {
+            val ready = ReLibraryLoader
+                .extractApkEntry(appCtx, apkUri, entry, allowZeroCopy = false)
+                .getOrNull()
+            mainHandler.post {
+                if (!fragment.isAdded) return@post
+                if (ready != null) {
+                    launchHex(File(ready.cachedPath).toUri(), offset)
+                } else {
+                    Toast.makeText(
+                        fragment.requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
 }

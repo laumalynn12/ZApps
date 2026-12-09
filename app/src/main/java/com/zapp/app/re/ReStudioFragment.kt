@@ -478,6 +478,7 @@ class ReStudioFragment : Fragment() {
             updateHeaderCb = { name, s, dwarf -> updateLibInfoHeader(name, s, dwarf) },
             resetViewCb = { resetSessionViewState() },
             renderEmptyCb = { renderEmptyState() },
+            onBinaryPickedCb = { onBinaryUriPicked(it) },
         )
     }
 
@@ -506,6 +507,12 @@ class ReStudioFragment : Fragment() {
         cachedPath, sourceUri, apkEntry, displayName, restoredTab,
         savedDisasmVa, savedDisasmHl, savedScope, savedXrefVa, savedXrefLabel,
     )
+
+    fun requestOpen(uri: Uri) = navController.requestOpen(uri)
+
+    private fun consumePendingOpen(): Boolean = navController.consumePendingOpen()
+
+    private fun openInHex(offset: Long) = navController.openInHex(offset)
 
     private fun toggleFlowDrawer(kind: FlowKind) = flowDrawerController.toggle(kind)
 
@@ -706,77 +713,6 @@ class ReStudioFragment : Fragment() {
 
     private fun invalidateTabCache(tab: Tab) {
         tabListCache.remove(tab)
-    }
-
-    fun requestOpen(uri: Uri) {
-        ReStudioStore.pendingOpenUri = uri.toString()
-        consumePendingOpen()
-    }
-
-    private fun consumePendingOpen(): Boolean {
-        if (_binding == null) return false
-        val raw = ReStudioStore.pendingOpenUri
-        if (raw.isEmpty()) return false
-        ReStudioStore.pendingOpenUri = ""
-        onBinaryUriPicked(Uri.parse(raw))
-        return true
-    }
-
-    private fun launchHex(uri: Uri, offset: Long) {
-        val ctx = context ?: return
-        val intent = Intent(ctx, HexEditorActivity::class.java)
-        intent.data = uri
-        intent.putExtra(HexEditorActivity.EXTRA_OFFSET, offset)
-        intent.addFlags(
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        )
-        startActivity(intent)
-    }
-
-    private fun openInHex(offset: Long) {
-        val sess = session ?: return
-        if (offset < 0L) return
-        if (ReStudioStore.lastApkEntryPath.isEmpty()) {
-            val src = ReStudioStore.lastSourceUri
-            when {
-                src.isNotEmpty() -> launchHex(Uri.parse(src), offset)
-                ReStudioStore.isDurableFilePath(sess.filePath) ->
-                    launchHex(File(sess.filePath).toUri(), offset)
-                else -> Toast.makeText(
-                    requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
-                ).show()
-            }
-            return
-        }
-        if (ReStudioStore.isDurableFilePath(sess.filePath)) {
-            launchHex(File(sess.filePath).toUri(), offset)
-            return
-        }
-        val ctx = context ?: return
-        if (ReStudioStore.lastSourceUri.isEmpty()) return
-        val apkUri = Uri.parse(ReStudioStore.lastSourceUri)
-        val entry = ReLibraryLoader.ApkSoEntry(
-            zipEntryPath = ReStudioStore.lastApkEntryPath,
-            displayLabel = ReStudioStore.lastApkEntryLabel,
-            sizeBytes = ReStudioStore.lastApkEntrySize,
-            zipMethod = ReStudioStore.lastApkEntryZipMethod,
-        )
-        val appCtx = ctx.applicationContext
-        worker.execute {
-            val ready = ReLibraryLoader
-                .extractApkEntry(appCtx, apkUri, entry, allowZeroCopy = false)
-                .getOrNull()
-            mainHandler.post {
-                if (!isAdded) return@post
-                if (ready != null) {
-                    launchHex(File(ready.cachedPath).toUri(), offset)
-                } else {
-                    Toast.makeText(
-                        requireContext(), "Hex target unavailable", Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }
     }
 
     private fun hideSearchKeyboard() {
