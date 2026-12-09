@@ -4401,7 +4401,8 @@ fn parse_x86_fp_reg(tok: &str) -> Option<(u8, u8)> {
     let (num, bits) = if let Some(n) = t.strip_prefix("xmm") {
         (n, 128)
     } else if let Some(n) = t.strip_prefix("ymm") {
-        (n, 256)
+        // YMM treated as an F128 var (upper half not modelled).
+        (n, 128)
     } else if let Some(n) = t.strip_prefix("mm") {
         (n, 64)
     } else {
