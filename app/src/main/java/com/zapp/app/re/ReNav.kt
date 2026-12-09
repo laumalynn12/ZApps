@@ -29,6 +29,7 @@ class NavController(
     private val stopTimer: () -> Unit,
     private val updateHeaderCb: (String, LibrarySummary?, DwarfSummary?) -> Unit,
     private val resetViewCb: () -> Unit,
+    private val renderEmptyCb: () -> Unit,
 ) {
     fun openPseudoFor(va: Long, label: String) {
         if (va == 0L) return
@@ -40,9 +41,9 @@ class NavController(
         hideKeyboard()
         removeSearchCallbacks()
         saveScrollCb()
-        val sameTarget = ReStudioStore.ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.ReStudioStore.xrefTargetVa == targetVa
-        ReStudioStore.ReStudioStore.xrefTargetVa = targetVa
-        ReStudioStore.ReStudioStore.xrefTargetLabel = label
+        val sameTarget = ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.ReStudioStore.xrefTargetVa == targetVa
+        ReStudioStore.xrefTargetVa = targetVa
+        ReStudioStore.xrefTargetLabel = label
         incQueryGeneration()
         setIsFetchingMore(false)
         setLoadingCb(false)
@@ -72,8 +73,8 @@ class NavController(
                 ReStudioStore.navIndex = ReStudioStore.navHistory.lastIndex
             }
         }
-        ReStudioStore.ReStudioStore.disasmStartVa = startVa
-        ReStudioStore.ReStudioStore.disasmHighlightVa = highlightVa
+        ReStudioStore.disasmStartVa = startVa
+        ReStudioStore.disasmHighlightVa = highlightVa
         ReStudioStore.currentTab = Tab.DISASM
         applyChromeCb()
         updateNavButtonsUi()
@@ -183,7 +184,7 @@ class NavController(
                         stopTimer()
                         setLoadingCb(false)
                         applyChromeCb()
-                        renderEmptyState()
+                        renderEmptyCb()
                     }
                 }
             }
