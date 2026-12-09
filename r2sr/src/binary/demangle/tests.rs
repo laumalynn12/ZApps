@@ -183,7 +183,7 @@
         );
         assert_eq!(
             demangle_symbol("_Z1fIXadL_ZN1A1gEPiEEEvv"),
-            "void f<&A::g>()"
+            "void f<&A::g(int*)>()"
         );
         assert_eq!(demangle_symbol("_Z1fIXadL_Z1gEEEvv"), "void f<&g>()");
         // Bare `L_Z` keeps the parameters, for plain and nested names.
@@ -318,7 +318,7 @@
         assert_eq!(demangle_symbol("_ZleIiEvv"), "void operator<=<int>()");
         assert_eq!(
             demangle_symbol("_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
-            "std::ostream& std::operator<< <std::char_traits<char> >(std::ostream&, char const*)"
+            "std::basic_ostream<char, std::char_traits<char> >& std::operator<< <std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&, char const*)"
         );
         assert_eq!(
             demangle_symbol("_ZlsI16FPerPlatformBoolbL5EName3EEvN18FStructuredArchive5FSlotER20TPerPlatformPropertyIT_T0_XT1_EE"),
@@ -449,7 +449,7 @@
         // Pack expansion: multi-element pack with rvalue refs (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZSt11make_sharedIN3gpg28AndroidNearbyConnectionsImpl20SendMessageOperationEJSt10shared_ptrIS1_ERKSt6vectorISsSaISsEERKS5_IhSaIhEEbEES3_IT_EDpOT0_"),
-            "std::shared_ptr<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation> std::make_shared<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation, std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>, std::vector<std::string, std::allocator<std::string > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool>(std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>&&, std::vector<std::string, std::allocator<std::string > > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool&&)"
+            "std::shared_ptr<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation> std::make_shared<gpg::AndroidNearbyConnectionsImpl::SendMessageOperation, std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>, std::vector<std::string, std::allocator<std::string> > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool>(std::shared_ptr<gpg::AndroidNearbyConnectionsImpl>&&, std::vector<std::string, std::allocator<std::string> > const&, std::vector<unsigned char, std::allocator<unsigned char> > const&, bool&&)"
         );
         // Pack expansion: single type prints as `(type)...`.
         assert_eq!(
@@ -482,7 +482,7 @@
         // Unnamed type as a nested-name component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZN3gpg27TurnBasedMultiplayerManager24TurnBasedMatchesResponseUt_C2EOS2_"),
-            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::{unnamed type)::TurnBasedMatchesResponse({unnamed type)&&)"
+            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::{unnamed type#1}::TurnBasedMatchesResponse({unnamed type#1}&&)"
         );
         // Constructor after a std substitution takes the substitution's last
         // component (real libUE4.so).
