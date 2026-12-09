@@ -98,47 +98,88 @@ impl DwarfInfo {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct DwarfSections<'a> {
-    pub info: &'a [u8],
-    pub abbrev: &'a [u8],
-    pub str_tab: &'a [u8],
-    pub line_str: &'a [u8],
-    pub str_offsets: &'a [u8],
-    pub line: &'a [u8],
-    pub ranges: &'a [u8],
-    pub rnglists: &'a [u8],
-    pub addr: &'a [u8],
+#[derive(Clone, Default)]
+pub struct DwarfSections {
+    pub info: Vec<u8>,
+    pub abbrev: Vec<u8>,
+    pub str_tab: Vec<u8>,
+    pub line_str: Vec<u8>,
+    pub str_offsets: Vec<u8>,
+    pub line: Vec<u8>,
+    pub ranges: Vec<u8>,
+    pub rnglists: Vec<u8>,
+    pub addr: Vec<u8>,
 }
 
-impl<'a> DwarfSections<'a> {
-    pub fn from_elf(data: &'a [u8], elf: &ElfBinary) -> Self {
-        fn sec<'x>(data: &'x [u8], elf: &ElfBinary, name: &str) -> &'x [u8] {
-            elf.sections
-                .iter()
-                .find(|s| s.name == name)
-                .map(|s| {
-                    let start = s.offset as usize;
-                    let end = start.saturating_add(s.size as usize).min(data.len());
-                    if start < end {
-                        &data[start..end]
-                    } else {
-                        &[]
-                    }
-                })
-                .unwrap_or(&[])
-        }
+impl DwarfSections {
+    pub fn from_elf(data: &[u8], elf: &ElfBinary) -> Self {
         Self {
-            info: sec(data, elf, ".debug_info"),
-            abbrev: sec(data, elf, ".debug_abbrev"),
-            str_tab: sec(data, elf, ".debug_str"),
-            line_str: sec(data, elf, ".debug_line_str"),
-            str_offsets: sec(data, elf, ".debug_str_offsets"),
-            line: sec(data, elf, ".debug_line"),
-            ranges: sec(data, elf, ".debug_ranges"),
-            rnglists: sec(data, elf, ".debug_rnglists"),
-            addr: sec(data, elf, ".debug_addr"),
+            info: load_section(data, elf, ".debug_info"),
+            abbrev: load_section(data, elf, ".debug_abbrev"),
+            str_tab: load_section(data, elf, ".debug_str"),
+            line_str: load_section(data, elf, ".debug_line_str"),
+            str_offsets: load_section(data, elf, ".debug_str_offsets"),
+            line: load_section(data, elf, ".debug_line"),
+            ranges: load_section(data, elf, ".debug_ranges"),
+            rnglists: load_section(data, elf, ".debug_rnglists"),
+            addr: load_section(data, elf, ".debug_addr"),
         }
     }
+}
+
+/// One DWARF section's bytes, transparently decompressed when stored
+/// compressed: legacy `.zdebug_*` (`ZLIB` + BE size header) or
+/// `SHF_COMPRESSED` (ELFCOMPRESS_ZLIB). Any failure yields empty.
+fn load_section(data: &[u8], elf: &ElfBinary, name: &str) -> Vec<u8> {
+    let zname = format!(".z{}", &name[1..]);
+    let (sec, legacy) = match elf.sections.iter().find(|s| s.name == name) {
+        Some(s) => (s, false),
+        None => match elf.sections.iter().find(|s| s.name == zname) {
+            Some(s) => (s, true),
+            None => return Vec::new(),
+        },
+    };
+    let start = sec.offset as usize;
+    let end = start.saturating_add(sec.size as usize).min(data.len());
+    if start >= end {
+        return Vec::new();
+    }
+    let raw = &data[start..end];
+    if legacy {
+        if raw.len() < 12 || &raw[..4] != b"ZLIB" {
+            return Vec::new();
+        }
+        let size = u64::from_be_bytes(raw[4..12].try_into().unwrap_or([0; 8])) as usize;
+        return zlib_decompress(&raw[12..], Some(size)).unwrap_or_default();
+    }
+    if sec.flags & 0x800 != 0 {
+        let rd32 = |off: usize| -> u32 {
+            let b = &raw[off..off + 4];
+            if elf.is_le {
+                u32::from_le_bytes(b.try_into().unwrap_or([0; 4]))
+            } else {
+                u32::from_be_bytes(b.try_into().unwrap_or([0; 4]))
+            }
+        };
+        let (hdr_len, ch_size) = if elf.is_64 {
+            if raw.len() < 24 || rd32(0) != 1 {
+                return Vec::new();
+            }
+            let b = &raw[8..16];
+            let sz = if elf.is_le {
+                u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))
+            } else {
+                u64::from_be_bytes(b.try_into().unwrap_or([0; 8]))
+            };
+            (24usize, sz)
+        } else {
+            if raw.len() < 12 || rd32(0) != 1 {
+                return Vec::new();
+            }
+            (12usize, rd32(4) as u64)
+        };
+        return zlib_decompress(&raw[hdr_len..], Some(ch_size as usize)).unwrap_or_default();
+    }
+    raw.to_vec()
 }
 

@@ -1,7 +1,7 @@
 
     use super::*;
 
-    fn synthetic_v4() -> (DwarfSections<'static>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    fn synthetic_v4() -> (DwarfSections, Vec<u8>, Vec<u8>, Vec<u8>) {
         // .debug_abbrev: CU(1) + subprogram(2)
         let mut abbrev: Vec<u8> = Vec::new();
         abbrev.extend_from_slice(&[1, 0x11, 1]); // code 1, CU tag, children
@@ -67,15 +67,15 @@
         info_bytes.extend_from_slice(&body);
 
         let secs = DwarfSections {
-            info: Box::leak(info_bytes.clone().into_boxed_slice()),
-            abbrev: Box::leak(abbrev.clone().into_boxed_slice()),
-            str_tab: &[],
-            line_str: &[],
-            str_offsets: &[],
-            line: Box::leak(line_body.clone().into_boxed_slice()),
-            ranges: &[],
-            rnglists: &[],
-            addr: &[],
+            info: info_bytes.clone(),
+            abbrev: abbrev.clone(),
+            str_tab: Vec::new(),
+            line_str: Vec::new(),
+            str_offsets: Vec::new(),
+            line: line_body.clone(),
+            ranges: Vec::new(),
+            rnglists: Vec::new(),
+            addr: Vec::new(),
         };
         (secs, info_bytes, abbrev, line_body)
     }
@@ -104,19 +104,35 @@
 
     #[test]
     fn empty_sections_mean_no_dwarf() {
-        let secs = DwarfSections {
-            info: &[],
-            abbrev: &[],
-            str_tab: &[],
-            line_str: &[],
-            str_offsets: &[],
-            line: &[],
-            ranges: &[],
-            rnglists: &[],
-            addr: &[],
-        };
+        let secs = DwarfSections::default();
         let info = DwarfInfo::parse_sections(&secs, true);
         assert!(!info.has_dwarf);
         assert!(info.functions.is_empty());
         assert!(info.line_for(0x1000).is_none());
+    }
+
+    #[test]
+    fn inflate_stored_block() {
+        // zlib("abc"): stored final block + Adler-32 0x024D0127.
+        let stream: [u8; 13] = [
+            0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c', 0x02, 0x4D, 0x01,
+        ];
+        assert_eq!(zlib_decompress(&stream, Some(3)).unwrap(), b"abc");
+        assert!(zlib_decompress(&stream, Some(4)).is_none());
+    }
+
+    #[test]
+    fn inflate_fixed_block() {
+        // zlib("aaaa"): fixed-Huffman literals + end block, Adler 0x04F50186.
+        let stream: [u8; 14] = [
+            0x78, 0x9C, 0x4B, 0x4C, 0x4C, 0x4C, 0x04, 0x00, 0x04, 0xF5, 0x01, 0x86, 0x00, 0x00,
+        ];
+        assert_eq!(zlib_decompress(&stream[..12], Some(4)).unwrap(), b"aaaa");
+    }
+
+    #[test]
+    fn inflate_rejects_garbage() {
+        assert!(zlib_decompress(&[], None).is_none());
+        assert!(zlib_decompress(&[0x78, 0x9C, 0xFF, 0xFF], None).is_none());
+        assert!(zlib_decompress(&[0x00, 0x00, 0x01, 0x05, 0x00], None).is_none());
     }

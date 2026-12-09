@@ -1,7 +1,8 @@
 //! DWARF v2-v5 parser: compile units, subprograms (name, address range,
 //! declaration file:line) and line programs (address -> source file/line/col).
 //!
-//! Compressed sections (.zdebug_*, SHF_COMPRESSED) are not decompressed.
+//! Compressed sections (.zdebug_*, SHF_COMPRESSED zlib) are decompressed
+//! by the built-in inflate in `inflate.rs`.
 //! Parsing is total on malformed input: every read is bounds-checked and a
 //! failing compile unit is skipped instead of aborting the whole parse.
 
@@ -35,6 +36,7 @@ const TAG_UNION_TYPE: u16 = 0x17;
 mod attrs;
 mod cu;
 mod forms;
+mod inflate;
 mod lineprog;
 mod ranges;
 mod reader;
@@ -48,6 +50,7 @@ pub use types::{CuInfo, DwarfFunction, DwarfInfo, DwarfSections};
 use attrs::*;
 use cu::*;
 use forms::*;
+use inflate::zlib_decompress;
 use lineprog::*;
 use ranges::*;
 use reader::*;
