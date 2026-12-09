@@ -203,9 +203,10 @@ def main():
             disp = int(ma.group(2), 16) * (1 if ma.group(1) == "+" else -1)
             return va + a[0] + disp == int(mb.group(1), 16)
         # ARM/Thumb PC-relative literal loads resolve to absolute too.
-        mp = re.search(r"\[pc,\s*#(-?0x[0-9a-f]+)\]", a[2].lower())
+        mp = re.search(r"\[pc,\s*#(-?(?:0x[0-9a-f]+|\d+))\]", a[2].lower())
         if mp and mb:
-            disp = int(mp.group(1), 16)
+            tok = mp.group(1)
+            disp = int(tok, 16) if "0x" in tok else int(tok, 10)
             target = int(mb.group(1), 16)
             return target in (va + 4 + disp, va + 8 + disp)
         return False
