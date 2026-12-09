@@ -7,26 +7,26 @@ pub(super) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8], le: bool) -> Self {
+    pub(super) fn new(buf: &'a [u8], le: bool) -> Self {
         Self { buf, pos: 0, le }
     }
 
-    fn remaining(&self) -> usize {
+    pub(super) fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(n).ok_or("dwarf overflow")?;
         let s = self.buf.get(self.pos..end).ok_or("dwarf eof")?;
         self.pos = end;
         Ok(s)
     }
 
-    fn u8(&mut self) -> Result<u8, String> {
+    pub(super) fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
 
-    fn uint(&mut self, n: usize) -> Result<u64, String> {
+    pub(super) fn uint(&mut self, n: usize) -> Result<u64, String> {
         let b = self.take(n)?;
         let mut v = 0u64;
         if self.le {
@@ -41,19 +41,19 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn u16(&mut self) -> Result<u16, String> {
+    pub(super) fn u16(&mut self) -> Result<u16, String> {
         Ok(self.uint(2)? as u16)
     }
 
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(super) fn u32(&mut self) -> Result<u32, String> {
         Ok(self.uint(4)? as u32)
     }
 
-    fn u64(&mut self) -> Result<u64, String> {
+    pub(super) fn u64(&mut self) -> Result<u64, String> {
         self.uint(8)
     }
 
-    fn uleb(&mut self) -> Result<u64, String> {
+    pub(super) fn uleb(&mut self) -> Result<u64, String> {
         let mut v = 0u64;
         let mut shift = 0u32;
         loop {
@@ -70,7 +70,7 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn sleb(&mut self) -> Result<i64, String> {
+    pub(super) fn sleb(&mut self) -> Result<i64, String> {
         let mut v: i64 = 0;
         let mut shift = 0u32;
         loop {
@@ -90,7 +90,7 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn cstr(&mut self) -> Result<String, String> {
+    pub(super) fn cstr(&mut self) -> Result<String, String> {
         let start = self.pos;
         match self.buf[start..].iter().position(|&b| b == 0) {
             Some(off) => {

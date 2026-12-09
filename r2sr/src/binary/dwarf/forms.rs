@@ -19,7 +19,7 @@ pub(super) struct FormCtx<'a> {
 }
 
 impl<'a> FormCtx<'a> {
-    fn resolve_str(&self, tab: &[u8], off: u64) -> String {
+    pub(super) fn resolve_str(&self, tab: &[u8], off: u64) -> String {
         let start = match usize::try_from(off) {
             Ok(v) => v,
             Err(_) => return String::new(),
@@ -33,7 +33,7 @@ impl<'a> FormCtx<'a> {
         }
     }
 
-    fn resolve_strx(&self, idx: u64) -> String {
+    pub(super) fn resolve_strx(&self, idx: u64) -> String {
         let esz: u64 = if self.dwarf64 { 8 } else { 4 };
         let byte_off = (self.str_offsets_base as u64).saturating_add(idx.saturating_mul(esz));
         match read_at(self.secs.str_offsets, byte_off, esz as usize, self.le) {
@@ -42,7 +42,7 @@ impl<'a> FormCtx<'a> {
         }
     }
 
-    fn resolve_addrx(&self, idx: u64) -> Result<u64, String> {
+    pub(super) fn resolve_addrx(&self, idx: u64) -> Result<u64, String> {
         let byte_off = (self.addr_base as u64)
             .saturating_add(idx.saturating_mul(self.addr_size as u64));
         read_at(self.secs.addr, byte_off, self.addr_size, self.le)
