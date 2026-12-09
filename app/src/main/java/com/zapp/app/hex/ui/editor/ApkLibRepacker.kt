@@ -9,7 +9,7 @@ import java.io.File
 import java.io.IOException
 import java.util.zip.ZipFile
 
-/** Lists and extracts native libraries (lib/<abi>/*.so) inside an APK. */
+/** Lists and extracts native library entries (ABI folders under lib/) inside an APK. */
 object ApkLibScanner {
 
     data class LibEntry(val path: String, val abi: String, val name: String, val size: Long)
