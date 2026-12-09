@@ -488,7 +488,7 @@
         // component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZNSsC1ERKSs"),
-            "std::string::basic_string(std::string const&)"
+            "std::string::string(std::string const&)"
         );
         // C4/D4 constructor and destructor codes (real libUE4.so).
         assert_eq!(

@@ -225,6 +225,21 @@ where
                         asm_fallback(stmts);
                         return;
                     }
+                    if mn == "lea" && mem_pm.is_some() {
+                        // Index-only addressing: base sentinel 31 with a
+                        // scaled index (`lea eax, [edi*4 - 8]`).
+                        if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
+                            push_assign_bits(
+                                stmts,
+                                insn.va,
+                                dst,
+                                dbits,
+                                build_mem_addr_expr(mem_pm.unwrap()),
+                                ValType::Ptr,
+                            );
+                            return;
+                        }
+                    }
                     if insn.literal_va.is_some() && mn != "lea" {
                         if let Some(lit) = insn.literal_va {
                             if let Some((dst, dbits)) =
