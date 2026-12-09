@@ -856,9 +856,9 @@ fn process_block_ssa(
                 for slot in &mut cur_slot[..=18] {
                     *slot = RegSlot::Uninit;
                 }
-                // A call clobbers the caller-saved FP registers
-                // (`s0`–`s15`); the callee-saved half survives.
-                for slot in &mut fp_slot[..16] {
+                // A call clobbers only the caller-saved FP registers
+                // (AAPCS64: `v0`–`v7`); `v8`–`v15` are callee-saved.
+                for slot in &mut fp_slot[..8] {
                     *slot = FpSlot::Uninit;
                 }
                 let new_ret = ret_reg.and_then(|r| {

@@ -1123,6 +1123,18 @@ fn extract_decoded(
                     }
                     _ => {}
                 }
+            } else if (out.mnemonic == "mov" || out.mnemonic == "orr") && ops.len() >= 2 {
+                // Vector register copy (`mov v1.16b, v8.16b`): copies
+                // the abstract FP value for the dataflow layer.
+                if let (Arm64OperandType::Reg(dst), Arm64OperandType::Reg(src)) =
+                    (&ops[0].op_type, &ops[1].op_type)
+                {
+                    if let (Some(d_i), Some(s_i)) =
+                        (a64_fp_reg_index(*dst), a64_fp_reg_index(*src))
+                    {
+                        out.fp_mov_pair = Some((d_i, s_i));
+                    }
+                }
             }
 
             for op in &ops {

@@ -1045,7 +1045,11 @@ where
                 // the values — the raw `.data.rel.ro` qwords are 0).
                 let resolved = if base_arg == 0 && vptr_off == 0 {
                     this_vtable.and_then(|zvt| {
-                        let slot_va = zvt.wrapping_add(slot_off as u64);
+                        // `_ZTV` symbols point at the vtable header
+                        // (offset-to-top + RTTI, 0x10 bytes); object
+                        // vptrs address the first function slot, and
+                        // `slot_off` is measured from the vptr.
+                        let slot_va = zvt.wrapping_add(slot_off as u64).wrapping_add(0x10);
                         elf.relocs(data).relocated_value(slot_va)
                     })
                 } else {
@@ -1132,7 +1136,7 @@ where
             } else if state.written_fp & (1u32 << i) != 0 {
                 // Written by this function but not statically known:
                 // emit a placeholder slot (see the GPR analogue).
-                args.push(format!("v{i}=?"));
+                args.push(format!("s{i}=?"));
                 args_prepared.push(true);
             }
         }

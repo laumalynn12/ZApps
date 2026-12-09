@@ -158,6 +158,7 @@ jobs:
             echo "=== vtable slot check ===" >> report.md
             "$SLOT_BIN" "$BENCH_SO" AGPWeapon 0x148 0x998 0x6B0 >> report.md 2>&1 || true
             "$SLOT_BIN" "$BENCH_SO" AWeapon 0x6C8 >> report.md 2>&1 || true
+            "$SLOT_BIN" "$BENCH_SO" AMan 0x208 >> report.md 2>&1 || true
             echo "=== extra pseudo dumps ===" >> report.md
             for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p"; do
               set -- $spec
@@ -167,7 +168,7 @@ jobs:
             done
             grep -q "raw: (arg0+0x4BC)" chk_fullammo.txt && echo "CHECK: FAIL fullammo raw arg present" >> report.md || echo "CHECK: fullammo raw arg absent" >> report.md
             grep -q "AActor_Rename" chk_serverfire.txt && echo "CHECK: FAIL Rename label present" >> report.md || echo "CHECK: Rename label absent" >> report.md
-            grep -q "InitWeapon" chk_checkreload.txt && echo "CHECK: InitWeapon tailcall present" >> report.md || echo "CHECK: FAIL InitWeapon missing" >> report.md
+            grep -q "StartReload" chk_checkreload.txt && echo "CHECK: StartReload tailcall present" >> report.md || echo "CHECK: FAIL StartReload missing" >> report.md
             grep -qF 'asm("fsqrt' chk_checkcanhitman.txt && echo "CHECK: FAIL fsqrt asm fallback" >> report.md || echo "CHECK: fsqrt lifted" >> report.md
             grep -q "raw: (arg0+0x3B0)" chk_playanim1p.txt && echo "CHECK: FAIL playanim1p raw owner arg" >> report.md || echo "CHECK: playanim1p raw owner absent" >> report.md
           fi
