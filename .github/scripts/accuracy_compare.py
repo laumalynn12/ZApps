@@ -146,7 +146,7 @@ def parse_readelf_sections(out):
         m = re.match(r"\s*\[\s*\d+\]\s+(\S*)\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+(\S*)", line)
         if m:
             name, typ, addr, off, size, es, flg = m.groups()
-            if name and not (typ == "NULL" and int(addr, 16) == 0 and int(size, 16) == 0):
+            if name and not (typ == "NULL" or name == "NULL") and not (int(addr, 16) == 0 and int(size, 16) == 0 and typ in ("NULL", "0000000000000000")):
                 secs[name] = {
                     "type": typ,
                     "addr": int(addr, 16),
@@ -389,7 +389,8 @@ def main():
             M.put(label, "relocs", "got_name_recall", frac(len(undef_names & got_names), len(undef_names)))
             M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
             if undef_names and not plt_names:
-                report.append(f"- plt rows empty ({label}): undef={sorted(undef_names)[:6]}")
+                plt_secs = [n for n in sorted(r2_secs) if "plt" in n]
+                report.append(f"- plt rows empty ({label}): undef={sorted(undef_names)[:6]} plt_sections={plt_secs}")
 
         # ---- Strings ----
         # Denominator restricted to oracle strings inside the sections r2sr

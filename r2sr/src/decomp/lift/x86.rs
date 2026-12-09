@@ -904,6 +904,27 @@ where
                     }
                 }
             }
+            "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" if ops.len() >= 2 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    let src = x86_operand_expr(ops[1], regs_read)
+                        .or_else(|| if ops[1].contains('[') { mem_load.clone() } else { None });
+                    if let Some(src) = src {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Call {
+                                target_va: None,
+                                target: mn.clone(),
+                                args: vec![src],
+                            },
+                            ValType::from_bits(dbits, false),
+                        );
+                        return;
+                    }
+                }
+            }
             "bt" | "bts" | "btr" | "btc" if ops.len() >= 2 => {
                 if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
                     if let Some(bit) =
