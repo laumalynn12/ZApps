@@ -191,6 +191,9 @@ jobs:
             grep -qF 'asm("fccmp' chk_timeoutvalue.txt && echo "CHECK: FAIL timeoutvalue fccmp asm" >> report.md || echo "CHECK: timeoutvalue fccmp lifted" >> report.md
             grep -q "RemoveAll(FCoreDelegates::OnPreExit" chk_shutdown.txt && echo "CHECK: shutdown qualified raw verbatim" >> report.md || echo "CHECK: FAIL shutdown qualified raw" >> report.md
           fi
+          echo "=== x86_64 fixture pseudos ===" >> report.md
+          "$PSEUDO_BIN" /tmp/dwarf_fixture/lib_x86_64_O0.so >> report.md 2>&1 || true
+          "$PSEUDO_BIN" /tmp/dwarf_fixture/lib_x86_64_O2.so >> report.md 2>&1 || true
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report
