@@ -73,17 +73,21 @@ where
         }
     }
 
-    pub fn lift_block(&self, blk: &BasicBlock) -> LiftedBlock {
+    pub fn lift_block(
+        &self,
+        blk: &BasicBlock,
+        entry_cmp: Option<&CmpFlags>,
+    ) -> (LiftedBlock, Option<CmpFlags>) {
         if self.elf.arch == Arch::Arm {
-            return self.lift_arm_block(blk);
+            return self.lift_arm_block(blk, entry_cmp);
         }
         if self.elf.arch != Arch::AArch64 {
-            return self.lift_fallback_arch_block(blk);
+            return (self.lift_fallback_arch_block(blk), None);
         }
 
         let mut stmts: Vec<Stmt> = Vec::with_capacity(blk.insns.len());
         let mut adrp_pages: [Option<u64>; 33] = [None; 33];
-        let mut last_cmp: Option<CmpFlags> = None;
+        let mut last_cmp: Option<CmpFlags> = entry_cmp.cloned();
         // Known-constant GPR values in this block (`mov`/`movn`/`movk`
         // chains), for the `mov w0, #0x40000000; fmov s0, w0`
         // bit-transfer form: the integer bits are an IEEE-754 float
@@ -143,15 +147,18 @@ where
         }
 
         let term = self.build_term(blk, last_cmp.as_ref(), switch_index_expr);
-        LiftedBlock {
-            id: blk.id,
-            start_va: blk.start_va,
-            end_va: blk.end_va,
-            stmts,
-            term,
-            regs_read,
-            regs_written,
-        }
+        (
+            LiftedBlock {
+                id: blk.id,
+                start_va: blk.start_va,
+                end_va: blk.end_va,
+                stmts,
+                term,
+                regs_read,
+                regs_written,
+            },
+            last_cmp,
+        )
     }
 
     fn lift_fallback_arch_block(&self, blk: &BasicBlock) -> LiftedBlock {
@@ -202,9 +209,13 @@ where
         }
     }
 
-    fn lift_arm_block(&self, blk: &BasicBlock) -> LiftedBlock {
+    fn lift_arm_block(
+        &self,
+        blk: &BasicBlock,
+        entry_cmp: Option<&CmpFlags>,
+    ) -> (LiftedBlock, Option<CmpFlags>) {
         let mut stmts: Vec<Stmt> = Vec::with_capacity(blk.insns.len());
-        let mut last_cmp: Option<CmpFlags> = None;
+        let mut last_cmp: Option<CmpFlags> = entry_cmp.cloned();
         let mut regs_read: u32 = 0;
         let mut regs_written: u32 = 0;
         let last_idx = blk.insns.len().saturating_sub(1);
@@ -221,15 +232,18 @@ where
             self.lift_arm_insn(insn, &mut stmts, &mut last_cmp, &mut regs_read);
         }
         let term = self.build_term(blk, last_cmp.as_ref(), None);
-        LiftedBlock {
-            id: blk.id,
-            start_va: blk.start_va,
-            end_va: blk.end_va,
-            stmts,
-            term,
-            regs_read,
-            regs_written,
-        }
+        (
+            LiftedBlock {
+                id: blk.id,
+                start_va: blk.start_va,
+                end_va: blk.end_va,
+                stmts,
+                term,
+                regs_read,
+                regs_written,
+            },
+            last_cmp,
+        )
     }
 
     fn lift_arm_insn(
@@ -2263,22 +2277,28 @@ where
                 }
             }
             "scvtf" | "ucvtf" if ops.len() >= 2 => {
-                if let (Some((fd, fb)), Some(src)) =
-                    (parse_a64_fp_reg(ops[0]), operand_to_expr(ops[1]))
-                {
-                    let fp_ty = ValType::from_fp_width(fb / 8);
-                    let uop = if fb >= 64 {
-                        UnaryOp::Scvtf64
-                    } else {
-                        UnaryOp::Scvtf32
-                    };
-                    stmts.push(Stmt::Assign {
-                        va: insn.va,
-                        dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
-                        src: Expr::Unary(uop, Box::new(src)),
-                        ty: fp_ty,
+                if let Some((fd, fb)) = parse_a64_fp_reg(ops[0]) {
+                    // Capstone reports the GPR source of the fixed-point
+                    // form in the FP register bank (`scvtf d1, d1` for
+                    // `scvtf d1, x1`); the register number is the same.
+                    let src = operand_to_expr(ops[1]).or_else(|| {
+                        parse_a64_fp_reg(ops[1]).map(|(r, _)| Expr::Reg { reg: r, bits: 64 })
                     });
-                    return;
+                    if let Some(src) = src {
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        let uop = if fb >= 64 {
+                            UnaryOp::Scvtf64
+                        } else {
+                            UnaryOp::Scvtf32
+                        };
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: Expr::Unary(uop, Box::new(src)),
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
                 }
             }
             "fcvtzs" | "fcvtzu" | "fcvtms" | "fcvtmu" | "fcvtps" | "fcvtpu" | "fcvtns"
@@ -3147,7 +3167,7 @@ fn is_frame_noise(insn: &DecodedInsn) -> bool {
     // values; a later reload still reads the same stack slot.
     if matches!(mn, "stp" | "str") {
         if let Some(mem) = insn.mem_op {
-            if mem.is_write && mem.base == REG_SP {
+            if mem.is_write && (mem.base == REG_SP || mem.base == REG_FP) {
                 let reg_ops: Vec<&str> = split_operands(&insn.operands)
                     .into_iter()
                     .take_while(|t| !t.contains('['))
@@ -3517,7 +3537,7 @@ mod tests {
         let cfg = build_function_cfg(&bytes, &elf, &funcs, 0x1000);
         let df = analyze_function_dataflow(&bytes, &elf, &funcs, &cfg, |_| None, |_| None);
         let ctx = LiftCtx::new(&bytes, &elf, &funcs, &cfg, &df, |_| None, |_| None);
-        cfg.blocks.iter().map(|b| ctx.lift_block(b)).collect()
+        cfg.blocks.iter().map(|b| ctx.lift_block(b, None).0).collect()
     }
 
     fn all_stmts(blocks: &[LiftedBlock]) -> Vec<&Stmt> {

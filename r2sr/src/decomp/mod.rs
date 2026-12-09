@@ -10,6 +10,7 @@ use crate::analysis::dataflow::analyze_function_dataflow;
 use crate::analysis::functions::find_containing_function;
 use crate::analysis::session::AnalysisSession;
 use crate::binary::demangle::DemangleScratch;
+use crate::decomp::ir::{BlockTerm, CmpFlags, Expr};
 use lift::LiftCtx;
 use print::render_function;
 use prop::propagate_function;
@@ -120,6 +121,7 @@ pub fn decompile(
         |v| s.lookup_symbol_pub(v),
     );
     let mut lifted = Vec::with_capacity(cfg.blocks.len());
+    let mut cmp_outs: Vec<Option<CmpFlags>> = vec![None; cfg.blocks.len()];
     for (idx, blk) in cfg.blocks.iter().enumerate() {
         if (idx & 15) == 0 {
             if cancel.load(Ordering::Relaxed) {
@@ -131,7 +133,64 @@ pub fn decompile(
                 ));
             }
         }
-        lifted.push(lift_ctx.lift_block(blk));
+        let (lb, out_cmp) = lift_ctx.lift_block(blk, None);
+        if blk.id < cmp_outs.len() {
+            cmp_outs[blk.id] = out_cmp;
+        }
+        lifted.push(lb);
+    }
+
+    // A conditional branch may consume flags produced in a predecessor
+    // block (e.g. a compare before an atomic retry loop whose back-edge
+    // carries the flags in). Where every predecessor agrees on the
+    // outgoing comparison, re-lift the branch block with those flags as
+    // entry state so its condition is built instead of a raw `cond_*`.
+    for _pass in 0..2 {
+        let mut changed = false;
+        for blk in &cfg.blocks {
+            if blk.id >= lifted.len() {
+                continue;
+            }
+            let needs = matches!(&lifted[blk.id].term, BlockTerm::CondBranch { cond, .. }
+                if matches!(cond, Expr::Raw(s) if s.starts_with("cond_")));
+            if !needs {
+                continue;
+            }
+            let mut agreed: Option<CmpFlags> = None;
+            let mut ok = true;
+            for e in &cfg.edges {
+                if e.to_block != Some(blk.id) {
+                    continue;
+                }
+                match cmp_outs.get(e.from_block).cloned().flatten() {
+                    Some(c) => match &agreed {
+                        None => agreed = Some(c),
+                        Some(prev) if format!("{prev:?}") == format!("{c:?}") => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(c) = agreed {
+                    let (lb, out_cmp) = lift_ctx.lift_block(blk, Some(&c));
+                    if blk.id < cmp_outs.len() {
+                        cmp_outs[blk.id] = out_cmp;
+                    }
+                    lifted[blk.id] = lb;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     let prop_res = propagate_function(&cfg, &mut lifted);
