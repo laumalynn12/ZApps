@@ -30,7 +30,7 @@ class HexGenTest {
     @Test
     fun arm64Float100() {
         assertEquals(
-            "00 91 85 52 00 01 27 1E C0 03 5F D6",
+            "08 59 A8 52 00 01 27 1E C0 03 5F D6",
             HexGen.generate(HexGen.Arch.ARM64, HexGen.Kind.FLOAT, "100", false),
         )
     }
