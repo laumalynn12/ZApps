@@ -5,7 +5,9 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
 ## Features
 
 - Dashboard, IL2CPP dumper, anti-split merger, library injector, hex editor,
-  RE Studio (ELF browser/disassembler).
+  RE Studio (ELF browser/disassembler/decompiler with C-like pseudo-code
+  for AArch64, ARM32/Thumb, and x86-64; disassembly and pseudo-code
+  accuracy measured against radare2 in the manual `r2-compare` workflow).
 - Terminal: proot Linux distros on a non-root phone, Termux terminal
   view/emulator, PTY ported to Rust inside `libTools.so` (no separate
   `libtermux.so`).
