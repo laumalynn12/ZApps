@@ -112,7 +112,7 @@
         );
         assert_eq!(
             demangle_symbol("_ZN5physx2Cm12DelegateTaskINS_2Pt9CollisionEXadL_ZNS3_12mergeResultsEPNS_10PxBaseTaskEEEED2Ev"),
-            "physx::Cm::DelegateTask<physx::Pt::Collision, &physx::Pt::Collision::mergeResults>::~DelegateTask()"
+            "physx::Cm::DelegateTask<physx::Pt::Collision, &physx::Pt::Collision::mergeResults(physx::PxBaseTask*)>::~DelegateTask()"
         );
     }
 
@@ -192,7 +192,7 @@
         // Real `L_Z` cases from libUE4.so.
         assert_eq!(
             demangle_symbol("_ZN5physx2Cm12DelegateTaskINS_2Pt9CollisionEXadL_ZNS3_12mergeResultsEPNS_10PxBaseTaskEEEED2Ev"),
-            "physx::Cm::DelegateTask<physx::Pt::Collision, &physx::Pt::Collision::mergeResults>::~DelegateTask()"
+            "physx::Cm::DelegateTask<physx::Pt::Collision, &physx::Pt::Collision::mergeResults(physx::PxBaseTask*)>::~DelegateTask()"
         );
         assert_eq!(
             demangle_symbol("_ZN19UE4Function_Private28IFunction_OwnedObject_OnHeapIZN13TOpenGLBufferI22FOpenGLBaseIndexBufferLj34963EXadL_Z28CachedBindElementArrayBufferjEEED1EvEUlvE_E7DestroyEv"),

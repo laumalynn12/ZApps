@@ -66,12 +66,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             _ => {
                 let two = self.buf.get(self.pos..self.pos.checked_add(2)?)?;
-                // `ad` applied to an address literal prints `&name` for a
-                // nested name (parameters dropped), `&(name(params))` for a
-                // plain name with parameters, and `&name` with no
-                // parameters (`_Z1fIXadL_Z1gPiEEEvv` ->
-                // `void f<&(g(int*))>()`; DelegateTask member functions
-                // print `&physx::Pt::Collision::mergeResults`).
+                // `ad` applied to an address literal prints `&name(params)`
+                // for a nested name, `&(name(params))` for a plain name
+                // with parameters, and `&name` with no parameters
+                // (`_Z1fIXadL_Z1gPiEEEvv` -> `void f<&(g(int*))>()`;
+                // DelegateTask member functions print
+                // `&physx::Pt::Collision::mergeResults(physx::PxBaseTask*)`).
                 if two == b"ad"
                     && self.buf.get(self.pos + 2) == Some(&b'L')
                     && self.buf.get(self.pos + 3) == Some(&b'_')
@@ -85,8 +85,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                     if is_bare_sub && !params.is_empty() {
                         return None;
                     }
-                    let formatted = if is_nested || params.is_empty() {
+                    let formatted = if params.is_empty() {
                         format!("&{name}")
+                    } else if is_nested {
+                        format!("&{}({})", name, params.join(", "))
                     } else {
                         format!("&({}({}))", name, params.join(", "))
                     };
