@@ -249,7 +249,7 @@ class ListTabController(
             Tab.FUNCTIONS -> "$total functions • tap to follow flow & disasm"
             Tab.SYMBOLS -> "$total symbols • tap to inspect xrefs or disasm"
             Tab.XREFS -> "$total references • tap site to open disassembly"
-            Tab.DISASM -> if (disasmScopeFunc && currentFlow != null) {
+            Tab.DISASM -> if (ReStudioStore.disasmScopeFunc && ReStudioStore.currentFlow != null) {
                 "$total instructions in function • tap Func/Linear to switch"
             } else {
                 "Linear disasm • tap call / branch / data refs to follow"
