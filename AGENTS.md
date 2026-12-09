@@ -81,7 +81,8 @@ Focused tests:
   renaming/moving those classes breaks release builds silently.
 - `il2cpp/.github/workflows/android.yml` is a nested replica: GitHub never runs it. Root
   `.github/workflows/` (`build.yml`, plus manual-only `benchmark.yml`/`zign-bench.yml` for
-  r2sr perf benches that need external `.so` fixtures) is the only real CI.
+  r2sr perf benches that need external `.so` fixtures, `accuracy.yml` for the LLVM-oracle
+  accuracy gate, `r2-compare.yml` for the radare2 comparison) is the only real CI.
 
 ## Architecture that isn't obvious from filenames
 
@@ -115,10 +116,25 @@ Focused tests:
   (concrete DIE wins) with qualified namespace/class names; concrete DIEs without a direct name
   are kept when they have `low_pc`. `line_row_count` counts non-`end_sequence` rows, matching
   `llvm-dwarfdump --debug-line` data rows. Disasm rows get a
-  `file:line:col` comment when the DWARF line changes. Compressed `.zdebug_*` sections are not
-  decompressed. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
-  step + `.github/scripts/dwarf_compare.py`) against `llvm-dwarfdump` on CI-generated `-g`
-  fixtures and on the `bench-assets` release binary; synthetic unit tests are in `dwarf/tests.rs`.
+  `file:line:col` comment when the DWARF line changes. Compressed sections are decompressed
+  by the built-in inflate in `dwarf/inflate.rs` (legacy `.zdebug_*` and `SHF_COMPRESSED`
+  ELFCOMPRESS_ZLIB; `DwarfSections` owns its bytes). ELFCOMPRESS_ZSTD (NDK sysroot libs) is
+  not supported. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
+  step + `.github/scripts/dwarf_compare.py`) and `accuracy.yml` against `llvm-dwarfdump` on
+  CI-generated `-g` fixtures and on the `bench-assets` release binary; synthetic unit tests
+  are in `dwarf/tests.rs`.
+- Accuracy measurement (r2sr vs ground truth) lives in `.github/workflows/accuracy.yml` +
+  `.github/scripts/accuracy_compare.py`, driven by the `elf_dump`/`disasm_dump`/`pseudo_dump`/
+  `dwarf_check` examples over a CI-generated fixture matrix (arches × opt levels × DWARF
+  variants) plus NDK sysroot libs, system libs, rust cdylibs, and optionally libUE4.
+  Ground-truth priority: fixture source + ELF/DWARF/ISA specs > LLVM tools
+  (llvm-readelf/nm/objdump/dwarfdump/cxxfilt) > capstone > radare2 (`r2-compare.yml` is
+  secondary; never copy a radare2 bug). Metrics are gated against
+  `.github/baselines/accuracy.json` — the run fails on any regression. Never loosen
+  normalizers, thresholds, or comparison logic to pass; reseed the baseline only from a
+  bench-less run after a genuine improvement. Operand normalization in the script is
+  presentational only (whitespace, annotation comments, immediate markers, numeral radix,
+  disassembler alias spellings) and is documented in the script header.
 - `ZappDocumentsProvider` must honor the caller's `projection` in
   `queryDocument`/`queryChildDocuments`/`querySearchDocuments`/`queryRoots` and write row
   values in the requested column order. Rigid clients (MT Manager) read columns by requested

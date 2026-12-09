@@ -12,8 +12,10 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
   keystore, then installs it — with an uninstall prompt first when the
   installed copy is signed with a different key),
   RE Studio (ELF browser/disassembler/decompiler with C-like pseudo-code
-  for AArch64, ARM32/Thumb, and x86-64; disassembly and pseudo-code
-  accuracy measured against radare2 in the manual `r2-compare` workflow).
+  for AArch64, ARM32/Thumb, and x86-64, DWARF debug info including
+  zlib-compressed sections; disassembly and pseudo-code accuracy measured
+  against LLVM tools in the manual `accuracy` workflow and against radare2
+  in the manual `r2-compare` workflow).
 - Terminal: proot Linux distros on a non-root phone, Termux terminal
   view/emulator, PTY ported to Rust inside `libTools.so` (no separate
   `libtermux.so`).
