@@ -177,8 +177,8 @@ jobs:
               pub fn doubled(&self) -> i32 { self.v * 2 }
           }
           EOF
-          rustc --crate-type cdylib -g -O1 -o "$F/librust_v0.so" /tmp/rustfix/lib.rs
-          rustc --crate-type cdylib -g -O1 -C symbol-mangling-version=legacy -o "$F/librust_legacy.so" /tmp/rustfix/lib.rs
+          rustc --crate-type cdylib -g -C opt-level=1 -o "$F/librust_v0.so" /tmp/rustfix/lib.rs
+          rustc --crate-type cdylib -g -C opt-level=1 -C symbol-mangling-version=legacy -o "$F/librust_legacy.so" /tmp/rustfix/lib.rs
           ls -la "$F" | head -50
 
       - name: Run accuracy comparison
