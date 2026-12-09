@@ -58,7 +58,11 @@ where
         regs_read: &mut u32,
         fp_versions: &mut [Option<u32>; 32],
     ) {
-        let mn = insn.mnemonic.to_ascii_lowercase();
+        let mn_full = insn.mnemonic.to_ascii_lowercase();
+        let mn = mn_full
+            .strip_prefix("lock ")
+            .unwrap_or(&mn_full)
+            .to_string();
         let ops = split_operands(&insn.operands);
         let asm_fallback = |stmts: &mut Vec<Stmt>| {
             let txt = if insn.operands.is_empty() {
@@ -148,6 +152,18 @@ where
                 };
                 mem_pm = Some(pm);
                 mem_load = Some(self.make_load_expr(insn.va, pm, mem.width_bytes, false));
+            } else if mem.base == 31 && mem.index.is_none() && insn.literal_va.is_none() {
+                // Absolute / segment-relative addressing (`gs:[0x14]` TLS
+                // loads): base is the zero register, disp is the offset.
+                let pm = ParsedMem {
+                    base_reg: REG_ZERO,
+                    index: None,
+                    disp: mem.disp,
+                    scale: 1,
+                    extend: None,
+                };
+                mem_pm = Some(pm);
+                mem_load = Some(self.make_load_expr(insn.va, pm, mem.width_bytes, false));
             } else if mem.base == 31 {
                 mem_load = insn.literal_va.map(|lit| Expr::Load {
                     addr: Box::new(Expr::Imm(lit)),
@@ -183,7 +199,7 @@ where
             );
             if load_store && !fp_move {
                 let ir = |d: u8| if d == 4 { REG_SP } else { d };
-                if mem.base == 31 {
+                if mem.base == 31 && mem_pm.is_none() {
                     // RIP-relative (literal_va set) or absolute.
                     if mn == "cmp" || mn == "test" {
                         if let Some(load) = mem_load.clone() {
@@ -225,21 +241,6 @@ where
                         asm_fallback(stmts);
                         return;
                     }
-                    if mn == "lea" && mem_pm.is_some() {
-                        // Index-only addressing: base sentinel 31 with a
-                        // scaled index (`lea eax, [edi*4 - 8]`).
-                        if let Some((dst, dbits)) = ops.first().and_then(|t| parse_x86_reg(t)) {
-                            push_assign_bits(
-                                stmts,
-                                insn.va,
-                                dst,
-                                dbits,
-                                build_mem_addr_expr(mem_pm.unwrap()),
-                                ValType::Ptr,
-                            );
-                            return;
-                        }
-                    }
                     if insn.literal_va.is_some() && mn != "lea" {
                         if let Some(lit) = insn.literal_va {
                             if let Some((dst, dbits)) =
@@ -262,9 +263,13 @@ where
                     return;
                 }
                 let pm = mem_pm.unwrap();
-                *regs_read |= 1u32 << pm.base_reg;
+                if pm.base_reg < 32 {
+                    *regs_read |= 1u32 << pm.base_reg;
+                }
                 if let Some((idx_r, _)) = pm.index {
-                    *regs_read |= 1u32 << idx_r;
+                    if idx_r < 32 {
+                        *regs_read |= 1u32 << idx_r;
+                    }
                 }
                 if mn == "cmp" || mn == "test" {
                     let load = mem_load
