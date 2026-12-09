@@ -196,9 +196,7 @@ def main():
             return True
         # r2 resolves RIP-relative operands to absolute addresses.
         ma = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-f]+)\]", a[2].lower())
-        mb = re.fullmatch(
-            r"(?:qword|dword|word|byte)?\s*(?:ptr\s*)?\[(0x[0-9a-f]+)\]", b[2].lower().strip()
-        )
+        mb = re.search(r"\[(0x[0-9a-f]+)\]", b[2].lower())
         if ma and mb:
             disp = int(ma.group(2), 16) * (1 if ma.group(1) == "+" else -1)
             return va + a[0] + disp == int(mb.group(1), 16)
