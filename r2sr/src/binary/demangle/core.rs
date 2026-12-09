@@ -278,4 +278,5 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         None
+    }
 }
