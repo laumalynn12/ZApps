@@ -347,6 +347,7 @@ class ReStudioFragment : Fragment() {
             openPseudo = { va, lbl -> openPseudoFor(va, lbl) },
             openXrefs = { va, lbl -> openXrefsForTarget(va, lbl) },
             copyCb = { text, label -> copyToClipboard(text, label) },
+            hideKeyboard = { hideSearchKeyboard() },
         )
     }
 

@@ -6,32 +6,33 @@ class RowClickController(
     private val openPseudo: (va: Long, label: String) -> Unit,
     private val openXrefs: (va: Long, label: String) -> Unit,
     private val copyCb: (text: String, label: String) -> Unit,
+    private val hideKeyboard: () -> Unit,
 ) {
     fun handleListRowClick(row: ReRowUi) {
-        hideSearchKeyboard()
+        hideKeyboard()
         when (row.tag) {
             TAG_EXEC_SECTION -> if (row.va != 0L) {
-                disasmScopeFunc = false
-                navigate(row.va, row.va, row.primary, pushHistory = true)
+                ReStudioStore.disasmScopeFunc = false
+                navigate(row.va, row.va, row.primary, true)
             }
             TAG_DATA_SECTION -> if (row.va != 0L) {
                 openXrefs(row.va, row.primary)
             }
             TAG_STRING -> openXrefs(row.va, row.primary.take(40))
             TAG_FUNCTION -> {
-                disasmScopeFunc = true
-                navigate(row.va, row.va, row.primary, pushHistory = true)
+                ReStudioStore.disasmScopeFunc = true
+                navigate(row.va, row.va, row.primary, true)
             }
             TAG_EXPORT_SYMBOL -> if (row.va != 0L) {
-                disasmScopeFunc = true
-                navigate(row.va, row.va, row.primary, pushHistory = true)
+                ReStudioStore.disasmScopeFunc = true
+                navigate(row.va, row.va, row.primary, true)
             }
             TAG_IMPORT_SYMBOL -> if (row.va != 0L) {
                 openXrefs(row.va, row.primary)
             } else {
                 Toast.makeText(context, "External dynamic symbol has no local PLT stub", Toast.LENGTH_SHORT).show()
             }
-            TAG_XREF -> navigate(row.va, row.va, row.primary, pushHistory = true)
+            TAG_XREF -> navigate(row.va, row.va, row.primary, true)
         }
     }
 
@@ -39,7 +40,7 @@ class RowClickController(
         when (row.tag) {
             TAG_FLOW_CALLER, TAG_FLOW_CALLEE -> {
                 if (row.va != 0L) {
-                    navigate(row.va, row.va, row.primary, pushHistory = true)
+                    navigate(row.va, row.va, row.primary, true)
                 }
             }
             TAG_FLOW_DATA -> {
@@ -49,18 +50,18 @@ class RowClickController(
             }
             TAG_FLOW_BLOCK -> {
                 if (row.va != 0L) {
-                    navigate(row.va, row.va, row.primary, pushHistory = true)
+                    navigate(row.va, row.va, row.primary, true)
                 }
             }
             TAG_FLOW_DEEP_CALL -> {
                 val target = if (row.secondaryVa != 0L) row.secondaryVa else row.va
                 if (target != 0L) {
-                    navigate(target, target, row.primary, pushHistory = true)
+                    navigate(target, target, row.primary, true)
                 }
             }
             TAG_FLOW_STRUCT_ACCESS -> {
                 if (row.va != 0L) {
-                    navigate(row.va, row.va, row.primary, pushHistory = true)
+                    navigate(row.va, row.va, row.primary, true)
                 }
             }
             TAG_FLOW_INFO -> {
@@ -73,7 +74,7 @@ class RowClickController(
         if (!row.isFollowable) return
         if (row.kind == 1 || row.kind == 3) {
             val label = row.comment.ifBlank { row.targetVaHex }
-            navigate(row.targetVa, row.targetVa, label, pushHistory = true)
+            navigate(row.targetVa, row.targetVa, label, true)
         } else if (row.kind == 4) {
             val label = row.comment.ifBlank { row.targetVaHex }
             openXrefs(row.targetVa, label)
