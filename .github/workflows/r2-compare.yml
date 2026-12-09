@@ -164,7 +164,7 @@ jobs:
             "$SLOT_BIN" "$BENCH_SO" AMyPlayerController 0x208 >> report.md 2>&1 || true
             if [ -n "$qwcls" ]; then "$SLOT_BIN" "$BENCH_SO" "$qwcls" 0x0 0x8 0x10 0x18 >> report.md 2>&1 || true; fi
             echo "=== extra pseudo dumps ===" >> report.md
-            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex" "0x48E81E0 resizegrow" "0x3788E70 gendtor" "0x3CC82F8 pollcontroller" "0x469EF8C scanprimary"; do
+            for spec in "0x32B2DCC fullammo" "0x32B25DC serverfire" "0x330B1C0 getammo" "0x331AC4C checkreload" "0x32B2A04 checkcanhitman" "0x331AB04 playanim1p" "0x45C0810 tick" "0x3C39744 transitionwritable" "0x495E02C killzvolume" "0x4778E9C streamingtex" "0x48E81E0 resizegrow" "0x3788E70 gendtor" "0x3CC82F8 pollcontroller" "0x469EF8C scanprimary" "0x369168C helperctor" "0x4A36330 surfacelight" "0x4A40234 timeoutvalue" "0x459D664 shutdown"; do
               set -- $spec
               "$PSEUDO_BIN" "$BENCH_SO" --va "$1" > "chk_$2.txt" 2>/dev/null || true
               echo "--- pseudo $2 $1 ---" >> report.md
@@ -184,6 +184,10 @@ jobs:
             grep -qE "return v[0-9]+;" chk_gendtor.txt && echo "CHECK: FAIL gendtor junk return" >> report.md || echo "CHECK: gendtor junk return absent" >> report.md
             grep -qE 'asm\("(sub|movi) v' chk_pollcontroller.txt && echo "CHECK: FAIL pollcontroller neon asm" >> report.md || echo "CHECK: pollcontroller neon lifted" >> report.md
             grep -qF 'asm("movi' chk_scanprimary.txt && echo "CHECK: FAIL scanprimary movi asm" >> report.md || echo "CHECK: scanprimary movi lifted" >> report.md
+            grep -q "GetTransientPackage(a1)" chk_helperctor.txt && echo "CHECK: helperctor args capped" >> report.md || echo "CHECK: FAIL helperctor args uncapped" >> report.md
+            grep -qF 'asm("frint' chk_surfacelight.txt && echo "CHECK: FAIL surfacelight frint asm" >> report.md || echo "CHECK: surfacelight frint lifted" >> report.md
+            grep -qF 'asm("fccmp' chk_timeoutvalue.txt && echo "CHECK: FAIL timeoutvalue fccmp asm" >> report.md || echo "CHECK: timeoutvalue fccmp lifted" >> report.md
+            grep -q "RemoveAll(FCoreDelegates::OnPreExit" chk_shutdown.txt && echo "CHECK: shutdown qualified raw verbatim" >> report.md || echo "CHECK: FAIL shutdown qualified raw" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 

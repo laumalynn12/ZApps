@@ -2322,6 +2322,39 @@ where
                     return;
                 }
             }
+            "fccmp" | "sfccmp" if ops.len() >= 4 => {
+                // `fccmp s0, s1, #nzcv, cond`: conditional compare; the
+                // new flags only take effect when `cond` holds under
+                // the previous comparison, else the #nzcv immediate.
+                let lhs = if mn == "fccmp" {
+                    fp_operand_expr(fp_versions, ops[0])
+                } else {
+                    operand_to_expr(ops[0])
+                };
+                let rhs = if mn == "fccmp" {
+                    fp_operand_expr(fp_versions, ops[1])
+                        .or_else(|| parse_imm_u64(ops[1]).map(Expr::Imm))
+                } else {
+                    operand_to_expr(ops[1])
+                };
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    let nzcv = parse_imm_u64(ops[2]).map(|v| v as u8).unwrap_or(0);
+                    let gate = match (last_cmp.take(), CondCode::parse(ops[3])) {
+                        (Some(prev), Some(cc)) => Some((cc, Box::new(prev), nzcv)),
+                        (prev, _) => {
+                            *last_cmp = prev;
+                            None
+                        }
+                    };
+                    *last_cmp = Some(CmpFlags {
+                        lhs,
+                        rhs,
+                        is_tst: false,
+                        gate,
+                    });
+                    return;
+                }
+            }
             "fcsel" if ops.len() >= 4 => {
                 if let (Some((fd, fb)), Some(rn), Some(rm), Some(cc)) = (
                     parse_a64_fp_reg(ops[0]),
@@ -2417,6 +2450,52 @@ where
                         });
                         return;
                     }
+                }
+            }
+            "frintm" | "frintp" | "frintn" | "frintz" | "frinta" | "frinti" | "frintx"
+                if ops.len() >= 2 =>
+            {
+                if let (Some((fd, fb)), Some(src)) =
+                    (parse_a64_fp_reg(ops[0]), fp_operand_expr(fp_versions, ops[1]))
+                {
+                    let target = match mn.as_str() {
+                        "frintm" => "floor",
+                        "frintp" => "ceil",
+                        "frintz" => "trunc",
+                        "frinta" => "round",
+                        _ => "rint",
+                    };
+                    let fp_ty = ValType::from_fp_width(fb / 8);
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                        src: Expr::Call {
+                            target_va: None,
+                            target: target.to_string(),
+                            args: vec![src],
+                        },
+                        ty: fp_ty,
+                    });
+                    return;
+                }
+            }
+            "fnmul" if ops.len() >= 3 => {
+                if let (Some((fd, fb)), Some(a), Some(b)) = (
+                    parse_a64_fp_reg(ops[0]),
+                    fp_operand_expr(fp_versions, ops[1]),
+                    fp_operand_expr(fp_versions, ops[2]),
+                ) {
+                    let fp_ty = ValType::from_fp_width(fb / 8);
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                        src: Expr::Unary(
+                            UnaryOp::Neg,
+                            Box::new(Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b))),
+                        ),
+                        ty: fp_ty,
+                    });
+                    return;
                 }
             }
             "fsqrt" if ops.len() >= 2 => {

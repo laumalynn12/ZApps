@@ -844,12 +844,17 @@ fn raw_prints_verbatim(s: &str) -> bool {
 /// printing it verbatim keeps conditions like `stxr_status != 0`
 /// readable instead of masking the value with a comment and 0.
 fn is_valid_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // Bare or `::`-qualified identifiers (`stxr_status`,
+    // `FCoreDelegates::OnPreExit`) print verbatim.
+    s.split("::").all(|seg| {
+        let mut chars = seg.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        }
+    })
 }
 
 fn is_numeric_literal(s: &str) -> bool {

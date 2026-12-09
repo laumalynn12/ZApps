@@ -1047,6 +1047,47 @@ fn resolve_slot_load(data: &[u8], elf: &ElfBinary, slot_va: u64) -> AbsVal {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// GP argument-register count implied by a demangled callee label:
+/// parameter count plus `this` for methods. `None` when the label
+/// carries no parseable signature (hex address, heuristic label).
+fn demangled_param_cap(label: &str) -> Option<usize> {
+    let open = label.find('(')?;
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, c) in label[open..].char_indices() {
+        match c {
+            '(' | '<' => depth += 1,
+            ')' | '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = label[open + 1..close].trim();
+    let mut count = 0usize;
+    if !inner.is_empty() && inner != "void" {
+        let mut d = 0i32;
+        count = 1;
+        for c in inner.chars() {
+            match c {
+                '<' | '(' => d += 1,
+                '>' | ')' => d -= 1,
+                ',' if d == 0 => count += 1,
+                _ => {}
+            }
+        }
+    }
+    if label[..open].contains("::") {
+        count += 1;
+    }
+    Some(count)
+}
+
 fn build_call_site<'a, FStr, FSym>(
     data: &[u8],
     elf: &ElfBinary,
@@ -1203,6 +1244,16 @@ where
             let rname = arg_reg_label(elf.arch, slot_i, r);
             args.push(format!("{rname}=?"));
             args_prepared.push(true);
+        }
+    }
+    // Cap recorded GP arguments at the callee's demangled parameter
+    // count: entry-passthrough values in registers beyond the
+    // signature are not arguments, and recording them inflates the
+    // caller's inferred parameter list.
+    if target_va.is_some() {
+        if let Some(cap) = demangled_param_cap(&target_label) {
+            args.truncate(cap);
+            args_prepared.truncate(cap);
         }
     }
     if elf.arch == Arch::AArch64 {
