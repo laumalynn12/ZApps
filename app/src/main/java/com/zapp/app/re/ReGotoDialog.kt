@@ -1,5 +1,6 @@
 package com.zapp.app.re
 
+import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Handler
 import android.view.LayoutInflater
