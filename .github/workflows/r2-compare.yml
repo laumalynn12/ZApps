@@ -101,6 +101,12 @@ jobs:
               int v = helper_calc(x, 12);
               return (v & 1) ? kBanner : "SecondTargetString_XrefCheck";
           }
+          __attribute__((visibility("default"))) float fp_mix(float a, float b, int n) {
+              float s = a * b + 1.5f;
+              double d = (double)n * 0.25 + (double)a;
+              double diff = d > (double)s ? d - (double)s : (double)s - d;
+              return (float)diff + (float)n;
+          }
           EOF
           cat > /tmp/dwarf_fixture/t2.cpp <<'EOF'
           namespace dwarftest {
@@ -180,8 +186,8 @@ jobs:
             grep -q "goto \*(" chk_killzvolume.txt && echo "CHECK: FAIL killz goto star" >> report.md || echo "CHECK: killz goto star absent" >> report.md
             grep -qF 'asm("fmov' chk_streamingtex.txt && echo "CHECK: FAIL streamingtex fmov asm" >> report.md || echo "CHECK: streamingtex fmov lifted" >> report.md
             grep -qE "Fmod\([^)]*360" fire_pseudo.txt && echo "CHECK: fire fmod const arg present" >> report.md || echo "CHECK: FAIL fire fmod const arg missing" >> report.md
-            awk '/^## lib_x86_64_O0.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "(100.0%)" && echo "CHECK: FAIL x86_64_O0 still 100% asm" >> report.md || echo "CHECK: x86_64_O0 pseudo lifted" >> report.md
-            awk '/^## lib_x86_64_O2.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "(100.0%)" && echo "CHECK: FAIL x86_64_O2 still 100% asm" >> report.md || echo "CHECK: x86_64_O2 pseudo lifted" >> report.md
+            awk '/^## lib_x86_64_O0.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: x86_64_O0 zero asm fallback" >> report.md || echo "CHECK: FAIL x86_64_O0 asm present" >> report.md
+            awk '/^## lib_x86_64_O2.so/{f=1;next} /^## /{f=0} f' report.md | grep -q "asm(...) fallback: 0/" && echo "CHECK: x86_64_O2 zero asm fallback" >> report.md || echo "CHECK: FAIL x86_64_O2 asm present" >> report.md
             grep -qF 'asm("umulh' chk_resizegrow.txt && echo "CHECK: FAIL resizegrow umulh asm" >> report.md || echo "CHECK: resizegrow umulh lifted" >> report.md
             grep -qE "return v[0-9]+;" chk_gendtor.txt && echo "CHECK: FAIL gendtor junk return" >> report.md || echo "CHECK: gendtor junk return absent" >> report.md
             grep -qE 'asm\("(sub|movi) v' chk_pollcontroller.txt && echo "CHECK: FAIL pollcontroller neon asm" >> report.md || echo "CHECK: pollcontroller neon lifted" >> report.md
