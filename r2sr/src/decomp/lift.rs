@@ -3184,6 +3184,15 @@ fn arm_shifted_expr(
     let mut out = expr;
     for tok in shift_toks {
         let lower = tok.trim().to_ascii_lowercase();
+        if lower.starts_with('#') {
+            // Bare rotation operand of a Thumb modified immediate
+            // (`add ip, pc, #0, #12`). Only 0 is rotation-invariant
+            // under every interpretation; anything else stays asm.
+            if matches!(out, Expr::Imm(0)) && parse_imm_u64(&lower).is_some() {
+                continue;
+            }
+            return None;
+        }
         let (kind, rest) = match lower.split_once(char::is_whitespace) {
             Some((k, r)) => (k, r.trim()),
             None => (lower.as_str(), ""),
