@@ -31,13 +31,15 @@ class TabChromeController(
     private val copyCb: (text: String, label: String) -> Unit,
     private val hideKeyboard: () -> Unit,
     private val removeSearchCallbacks: () -> Unit,
+    private val incQueryGeneration: () -> Unit,
+    private val setLoading: (Boolean) -> Unit,
 ) {
     fun switchTab(tab: Tab) {
         hideKeyboard()
         if (ReStudioStore.currentTab == tab) return
         removeSearchCallbacks()
         saveActiveTabScrollState()
-        getQueryGeneration()++
+        incQueryGeneration()
         setIsFetchingMore(false)
         setLoading(false)
         ReStudioStore.currentTab = tab
@@ -67,10 +69,11 @@ class TabChromeController(
     }
 
     fun restoreContentScroll(pos: Int, topOffset: Int) {
-        val lm = getBinding()?.rvContent?.layoutManager as? LinearLayoutManager ?: return
+        val b = getBinding() ?: return
+        val lm = b.rvContent.layoutManager as? LinearLayoutManager ?: return
         val clamped = pos.coerceAtLeast(0)
         b.rvContent.post {
-            if (_binding == null) return@post
+            if (getBinding() == null) return@post
             lm.scrollToPositionWithOffset(clamped, topOffset)
         }
     }
@@ -102,7 +105,7 @@ class TabChromeController(
         if (ReStudioStore.currentTab == Tab.DISASM) {
             val target = if (ReStudioStore.disasmStartVa != 0L) ReStudioStore.disasmStartVa else (getSummary()?.entryVa ?: 0L)
             ReStudioStore.disasmStartVa = target
-            restoreDisasmCb(target, ReStudioStore.disasmHighlightVa, getQueryGeneration(), restoreCachedScroll = true)
+            restoreDisasmCb(target, ReStudioStore.disasmHighlightVa, getQueryGeneration(), true)
             return
         }
 

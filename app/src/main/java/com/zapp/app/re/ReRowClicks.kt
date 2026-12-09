@@ -1,7 +1,11 @@
 package com.zapp.app.re
 
+import android.widget.Toast
+import androidx.fragment.app.Fragment
+
 /** Row click routing for list rows, flow-drawer rows, and disassembly rows. */
 class RowClickController(
+    private val fragment: Fragment,
     private val navigate: (startVa: Long, highlightVa: Long, label: String, pushHistory: Boolean) -> Unit,
     private val openPseudo: (va: Long, label: String) -> Unit,
     private val openXrefs: (va: Long, label: String) -> Unit,
@@ -30,7 +34,7 @@ class RowClickController(
             TAG_IMPORT_SYMBOL -> if (row.va != 0L) {
                 openXrefs(row.va, row.primary)
             } else {
-                Toast.makeText(context, "External dynamic symbol has no local PLT stub", Toast.LENGTH_SHORT).show()
+                Toast.makeText(fragment.context, "External dynamic symbol has no local PLT stub", Toast.LENGTH_SHORT).show()
             }
             TAG_XREF -> navigate(row.va, row.va, row.primary, true)
         }

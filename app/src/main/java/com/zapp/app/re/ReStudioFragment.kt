@@ -338,11 +338,14 @@ class ReStudioFragment : Fragment() {
             copyCb = { text, label -> copyToClipboard(text, label) },
             hideKeyboard = { hideSearchKeyboard() },
             removeSearchCallbacks = { mainHandler.removeCallbacks(searchRunnable) },
+            incQueryGeneration = { queryGeneration++ },
+            setLoading = { setLoading(it) },
         )
     }
 
     private val rowClickController: RowClickController by lazy {
         RowClickController(
+            fragment = this,
             navigate = { va, hl, lbl, push -> navigateToDisasm(va, hl, lbl, push) },
             openPseudo = { va, lbl -> openPseudoFor(va, lbl) },
             openXrefs = { va, lbl -> openXrefsForTarget(va, lbl) },
