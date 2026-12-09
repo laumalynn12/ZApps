@@ -441,6 +441,7 @@ class ReStudioFragment : Fragment() {
             updateFilterCb = { updateFilterButtons() },
             saveScrollCb = { saveActiveTabScrollState() },
             getSummary = { summary },
+            openXrefsCb = { va, lbl -> openXrefsForTarget(va, lbl) },
         )
     }
 

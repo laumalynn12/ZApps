@@ -45,6 +45,7 @@ class SetupController(
     private val updateFilterCb: () -> Unit,
     private val saveScrollCb: () -> Unit,
     private val getSummary: () -> LibrarySummary?,
+    private val openXrefsCb: (va: Long, label: String) -> Unit,
 ) {
     fun setupInfiniteScroll(lm: LinearLayoutManager) {
         val b = getBinding() ?: return
@@ -221,10 +222,10 @@ class SetupController(
         b.btnFlowAllXrefs.setOnClickListener {
             val target = ReStudioStore.currentFlow?.startVa?.takeIf { it != 0L } ?: ReStudioStore.disasmStartVa
             val name = ReStudioStore.currentFlow?.funcName ?: ReTsvParser.formatHex(target)
-            openXrefsForTarget(target, name)
+            openXrefsCb(target, name)
         }
         b.btnCloseFlowDrawer.setOnClickListener {
-            activeFlowDrawer = null
+            ReStudioStore.activeFlowDrawer = null
             b.flowDrawer.visibility = View.GONE
         }
     }
