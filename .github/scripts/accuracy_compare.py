@@ -7,13 +7,15 @@ r2sr side: examples/elf_dump, disasm_dump, pseudo_dump, dwarf_check.
 
 Writes a markdown report and metrics.json. When a baseline file exists, any
 metric that decreased fails the run. Operand/strings normalization is
-limited to whitespace collapsing and stripping objdump annotations
-(<symbol> and ;-comments), which are presentational, not semantic.
+limited to whitespace collapsing, stripping objdump annotations
+(<symbol>, ;- and @-comments), immediate markers (#/$/%), and numeral
+radix, which are presentational, not semantic.
 """
 import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -56,6 +58,20 @@ def frac(num, den):
     return (num / den) if den else 0.0
 
 
+def norm_ops(s):
+    """Presentational operand normalization only: annotation comments,
+    <symbol> targets, whitespace, '#'/'$' immediate markers, AT&T '%'
+    register prefixes, and numeral radix (0x4 vs 4 vs #4)."""
+    s = re.sub(r"<[^>]*>", "", s)
+    s = s.split(";")[0].split(" @ ")[0]
+    s = s.replace("%", "")
+    s = re.sub(r"[#$](-?0x[0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
+    s = re.sub(r"[#$](-?\d+)", r"\1", s)
+    s = re.sub(r"\b0x([0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
 def parse_readelf_sections(out):
     secs = {}
     for line in out.splitlines():
@@ -93,7 +109,7 @@ def parse_readelf_segments(out):
 def parse_readelf_syms(out):
     syms = []
     for line in out.splitlines():
-        m = re.match(r"\s*\d+:\s+([0-9a-f]{16})\s+(\d+)\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s*(\S*)", line)
+        m = re.match(r"\s*\d+:\s+([0-9a-f]{8,16})\s+(\d+)\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s*(\S*)", line)
         if m:
             val, size, typ, bind, ndx, name = m.groups()
             syms.append({
@@ -118,7 +134,7 @@ def parse_readelf_relocs(out):
                 except ValueError:
                     pass
             continue
-        m = re.match(r"\s*([0-9a-f]{16})\s+", line)
+        m = re.match(r"\s*([0-9a-f]{8,16})\s+", line)
         if m and "R_" in line:
             offs.append(int(m.group(1), 16))
     return offs
@@ -360,27 +376,37 @@ def main():
         if first_exec:
             start = first_exec["addr"]
             stop = start + args.disasm_window
-            od = run([args.objdump, "-d", f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
-            ora_insns = {}
-            for line in od.splitlines():
-                m = re.match(r"\s*([0-9a-f]+):\s+(.*)$", line)
-                if not m:
-                    continue
-                addr = int(m.group(1), 16)
-                toks = m.group(2).split()
-                # Consume raw byte tokens (even-length hex, up to 8 bytes);
-                # the first non-byte token is the mnemonic.
-                i = 0
-                while i < len(toks) and re.fullmatch(r"(?:[0-9a-f]{2}){1,8}", toks[i]):
-                    i += 1
-                if i >= len(toks):
-                    continue
-                mnem = toks[i]
-                ops = " ".join(toks[i + 1:])
-                ops = re.sub(r"<[^>]*>", "", ops)
-                ops = ops.split(";")[0].strip()
-                ops = re.sub(r"\s+", " ", ops)
-                ora_insns[addr] = (mnem, ops)
+            is_x86 = any(k in label for k in ("x86", "rust", "sys_"))
+            od_cmd_base = [args.objdump, "-d"] + (["--x86-asm-syntax=intel"] if is_x86 else [])
+            od = run(od_cmd_base + [f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
+
+            def parse_objdump(text):
+                insns = {}
+                for line in text.splitlines():
+                    m = re.match(r"\s*([0-9a-f]+):\s+(.*)$", line)
+                    if not m:
+                        continue
+                    addr = int(m.group(1), 16)
+                    toks = m.group(2).split()
+                    # Encoding bytes print as 2-hex tokens; some targets
+                    # group them into one 4/8-hex token. Hex-only mnemonics
+                    # (fadd) must not be consumed as bytes.
+                    i = 0
+                    while i < len(toks) and re.fullmatch(r"[0-9a-f]{2}", toks[i]):
+                        i += 1
+                    if i == 0 and toks and re.fullmatch(r"[0-9a-f]{8}", toks[0]):
+                        i = 1
+                    if i >= len(toks):
+                        continue
+                    insns[addr] = (toks[i], norm_ops(" ".join(toks[i + 1:])))
+                return insns
+
+            ora_insns = parse_objdump(od)
+            if not ora_insns:
+                alt = shutil.which("llvm-objdump")
+                if alt and alt != args.objdump:
+                    od = run([alt, "-d"] + (["--x86-asm-syntax=intel"] if is_x86 else []) + [f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
+                    ora_insns = parse_objdump(od)
             dd_out = run([args.disasm_bin, path], timeout=900)
             r2_insns = {}
             for line in dd_out.splitlines():
@@ -391,7 +417,7 @@ def main():
                     except ValueError:
                         continue
                     if start <= va < stop:
-                        r2_insns[va] = (p[2], re.sub(r"\s+", " ", p[3].strip()))
+                        r2_insns[va] = (p[2], norm_ops(p[3]))
             common = set(ora_insns) & set(r2_insns)
             M.put(label, "disasm", "boundary_agree", frac(len(common), len(ora_insns)))
             M.put(label, "disasm", "oracle_count", len(ora_insns))

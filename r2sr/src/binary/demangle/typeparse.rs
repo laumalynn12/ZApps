@@ -386,6 +386,26 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.pos += 1;
                 "double".to_string()
             }
+            b'e' => {
+                self.pos += 1;
+                "long double".to_string()
+            }
+            b'g' => {
+                self.pos += 1;
+                "__float128".to_string()
+            }
+            b'n' => {
+                self.pos += 1;
+                "__int128".to_string()
+            }
+            b'o' => {
+                self.pos += 1;
+                "unsigned __int128".to_string()
+            }
+            b'z' => {
+                self.pos += 1;
+                "...".to_string()
+            }
             b'N' | b'S' | b'Z' => {
                 let info = self.parse_name(false)?;
                 let text = info.text;

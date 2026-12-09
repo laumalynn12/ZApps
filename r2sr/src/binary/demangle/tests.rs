@@ -500,4 +500,11 @@
             demangle_symbol("_ZN15CsvParser_Tests8CheckRowILj1EEEbRK6TArrayIPKDs17FDefaultAllocatorERAT__K7FStringiP19FAutomationTestBase"),
             "bool CsvParser_Tests::CheckRow<1u>(TArray<char16_t const*, FDefaultAllocator> const&, FString const (&) [1u], int, FAutomationTestBase*)"
         );
+        // Builtin extended types (verified against llvm-cxxfilt).
+        assert_eq!(demangle_symbol("_ZTIPe"), "typeinfo for long double*");
+        assert_eq!(
+            demangle_symbol("_ZNSt6__ndk18to_charsEPcS0_eNS_12chars_formatE"),
+            "std::__ndk1::to_chars(char*, char*, long double, std::__ndk1::chars_format)"
+        );
+        assert_eq!(demangle_symbol("_Z1fngoz"), "f(__int128, __float128, unsigned __int128, ...)");
     }

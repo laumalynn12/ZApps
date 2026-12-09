@@ -55,7 +55,7 @@ jobs:
       - name: Install MIPS cross compilers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-mipsel-linux-gnu gcc-mips-linux-gnu gcc-mips64el-linux-gnuabi64
+          sudo apt-get install -y --no-install-recommends gcc-mipsel-linux-gnu gcc-mips-linux-gnu gcc-mips64el-linux-gnuabi64 llvm
 
       - name: Generate fixture matrix
         run: |
