@@ -164,5 +164,5 @@ class HexDropdowns(
 
 
     private fun dp(value: Int): Int =
-        (value * activity.activity.resources.displayMetrics.density).toInt()
+        (value * activity.resources.displayMetrics.density).toInt()
 }

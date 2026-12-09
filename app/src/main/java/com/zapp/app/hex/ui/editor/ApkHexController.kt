@@ -439,7 +439,7 @@ class ApkHexController(
     }
 
     private fun dp(value: Int): Int =
-        (value * activity.activity.resources.displayMetrics.density).toInt()
+        (value * activity.resources.displayMetrics.density).toInt()
 
     private fun toast(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
