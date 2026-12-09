@@ -59,7 +59,7 @@ def frac(num, den):
 def parse_readelf_sections(out):
     secs = {}
     for line in out.splitlines():
-        m = re.match(r"\s*\[\s*\d+\]\s+(\S*)\s+(\S+)\s+([0-9a-f]{16})\s+([0-9a-f]{16})\s+([0-9a-f]{16})\s+([0-9a-f]+)\s+(\S*)", line)
+        m = re.match(r"\s*\[\s*\d+\]\s+(\S*)\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+(\S*)", line)
         if m:
             name, typ, addr, off, size, es, flg = m.groups()
             if name:
@@ -214,6 +214,9 @@ def main():
         oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"]]
         va_hit = sum(1 for s in oracle_live if s["va"] in r2_by_va)
         M.put(label, "symbols", "va_recall", frac(va_hit, len(oracle_live)))
+        missing_syms = [f"{s['name']}@{s['va']:#x}({s['type']})" for s in oracle_live if s["va"] not in r2_by_va][:8]
+        if missing_syms:
+            report.append(f"- missing symbols sample ({label}): " + ", ".join(missing_syms))
         size_hit = 0
         size_total = 0
         for s in oracle_live:
@@ -266,7 +269,22 @@ def main():
         M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
 
         # ---- Strings ----
-        ora_strs = {clean(x) for x in run([args.strings, "-a", "-n", "4", path]).splitlines() if clean(x)}
+        # Denominator restricted to oracle strings inside the sections r2sr
+        # scans (PROGBITS allocation sections that are string-bearing:
+        # .rodata/.data/.text family), using oracle offsets from -t x.
+        scan_ranges = []
+        for sname, o in oracle_secs.items():
+            if o["type"] == "PROGBITS" and ("W" in o["flags"] or "A" in o["flags"]) and o["size"] > 0:
+                scan_ranges.append((o["off"], o["off"] + o["size"]))
+        ora_strs = set()
+        for line in run([args.strings, "-a", "-t", "x", "-n", "4", path]).splitlines():
+            m = re.match(r"\s*([0-9a-f]+)\s+(.*)$", line)
+            if not m:
+                continue
+            off = int(m.group(1), 16)
+            text = clean(m.group(2))
+            if text and any(a <= off < b for a, b in scan_ranges):
+                ora_strs.add(text)
         dump_strs = parse_r2sr_dump(run([args.elf_dump, path, "strings"]))
         r2_strs = {clean(r[1]) for r in dump_strs.get("STR", []) if len(r) >= 2 and clean(r[1])}
         M.put(label, "strings", "recall", frac(len(ora_strs & r2_strs), len(ora_strs)))
@@ -366,6 +384,10 @@ def main():
         asm_count = pseudo_out.count('asm("')
         fn_count = pseudo_out.count("<<<FUNC")
         M.put(label, "pseudo", "asm_fallback_rate", frac(asm_count, max(fn_count, 1)))
+        if asm_count:
+            samples = sorted({ln.strip()[:110] for ln in pseudo_out.splitlines() if 'asm("' in ln})[:4]
+            for smp in samples:
+                report.append(f"- asm sample ({label}): {smp}")
         if is_g_fixture and label.endswith(".so") and "libspec" not in label:
             entry_vas = [s["va"] for s in oracle_syms if s["name"] == "entry_func"]
             if entry_vas:
