@@ -744,6 +744,8 @@ fn op_precedence(op: BinOp) -> u8 {
         BinOp::Mul
         | BinOp::MulWideS
         | BinOp::MulWideU
+        | BinOp::MulHiU
+        | BinOp::MulHiS
         | BinOp::SDiv
         | BinOp::UDiv
         | BinOp::SMod
