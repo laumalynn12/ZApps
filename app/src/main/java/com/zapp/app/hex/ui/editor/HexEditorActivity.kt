@@ -1,12 +1,19 @@
 package com.zapp.app.hex.ui.editor
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
@@ -30,7 +37,11 @@ import com.zapp.app.R
 import com.zapp.app.hex.core.HexFormat
 import com.zapp.app.hex.data.FdByteSource
 import com.zapp.app.hex.data.FileByteSource
+import com.zapp.app.antisplit.AntiSplitConfig
+import com.zapp.app.antisplit.ApkSigningHelper
+import com.zapp.app.antisplit.SplitSelector
 import com.zapp.app.hex.data.HexDocument
+import com.zapp.app.ui.common.ToolUiHelper
 import com.zapp.app.databinding.ActivityHexEditorBinding
 import com.zapp.app.databinding.DialogGotoBinding
 import com.zapp.app.databinding.DialogHexGenBinding
@@ -46,6 +57,30 @@ class HexEditorActivity : AppCompatActivity() {
     private var searchType = "Hex Text"
     private var baseFileName = ""
     private val inspectorValues = ArrayList<TextView>()
+
+    // APK container mode: editing one lib extracted from an APK; Save repacks.
+    private var apkContainerFile: File? = null
+    private var copiedApkFile: File? = null
+    private var apkLibs: List<ApkLibScanner.LibEntry> = emptyList()
+    private var libraryChosen = false
+    private var apkEntryPath: String? = null
+    private var tempSoFile: File? = null
+    private var pendingInstallApk: File? = null
+    private var pendingInstallPkg: String? = null
+    private var packageReceiverRegistered = false
+
+    private val packageRemovedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_PACKAGE_REMOVED) return
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            if (pkg != pendingInstallPkg) return
+            val apk = pendingInstallApk ?: return
+            pendingInstallApk = null
+            pendingInstallPkg = null
+            unregisterPackageReceiver()
+            ToolUiHelper.launchSystemInstaller(context, apk)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,6 +123,7 @@ class HexEditorActivity : AppCompatActivity() {
         if (document?.writable != true) {
             toast("Opened read-only")
         }
+        maybeEnterApkMode(uri, baseFileName)
         val openOffset = intent.getLongExtra(EXTRA_OFFSET, -1L)
         val openedDoc = document
         if (openOffset >= 0L && openedDoc != null && openedDoc.size > 0L) {
@@ -226,6 +262,10 @@ class HexEditorActivity : AppCompatActivity() {
             }
         }
         binding.btnSave.setOnClickListener {
+            if (apkContainerFile != null && tempSoFile != null && apkEntryPath != null) {
+                savePatchedApk()
+                return@setOnClickListener
+            }
             try {
                 document?.save()
                 binding.hexView.refresh()
@@ -305,8 +345,25 @@ class HexEditorActivity : AppCompatActivity() {
     private var menuAnchor: View? = null
 
     private fun showMainMenu() {
-        val icons = listOf(R.drawable.ic_search, R.drawable.ic_eye, R.drawable.ic_goto, R.drawable.ic_paste, R.drawable.ic_hex_gen, R.drawable.ic_exit)
-        val labels = listOf("Search", "Inspector", "Goto...", "Paste from...", "Hex Gen", "Exit")
+        val apkMode = apkContainerFile != null
+        val icons = ArrayList<Int>().apply {
+            add(R.drawable.ic_search)
+            add(R.drawable.ic_eye)
+            add(R.drawable.ic_goto)
+            add(R.drawable.ic_paste)
+            add(R.drawable.ic_hex_gen)
+            if (apkMode) add(R.drawable.ic_layers)
+            add(R.drawable.ic_exit)
+        }
+        val labels = ArrayList<String>().apply {
+            add("Search")
+            add("Inspector")
+            add("Goto...")
+            add("Paste from...")
+            add("Hex Gen")
+            if (apkMode) add("APK libraries")
+            add("Exit")
+        }
         showMenuDialog(icons, labels) { index ->
             when (index) {
                 0 -> binding.panelContainer.openPanel(binding.panelSearch, true)
@@ -317,9 +374,276 @@ class HexEditorActivity : AppCompatActivity() {
                 2 -> showGotoDialog()
                 3 -> showPasteMenu()
                 4 -> showHexGenDialog()
-                5 -> requestExit()
+                else -> if (apkMode && index == labels.lastIndex - 1) {
+                    showApkLibraryDialog()
+                } else {
+                    requestExit()
+                }
             }
         }
+    }
+
+    // ---- APK container mode ----
+
+    private fun maybeEnterApkMode(uri: Uri, displayName: String) {
+        val pathName = uri.path ?: ""
+        val isApk = displayName.endsWith(".apk", ignoreCase = true) ||
+            pathName.endsWith(".apk", ignoreCase = true)
+        if (!isApk) return
+        Thread {
+            val apkFile = resolveApkFile(uri)
+            if (apkFile == null) {
+                runOnUiThread { toast("Cannot read APK") }
+                return@Thread
+            }
+            val libs = try {
+                ApkLibScanner.listLibs(apkFile)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            runOnUiThread {
+                if (libs.isEmpty()) {
+                    toast("No native libraries in this APK")
+                    return@runOnUiThread
+                }
+                apkContainerFile = apkFile
+                apkLibs = libs
+                showApkLibraryDialog()
+            }
+        }.start()
+    }
+
+    private fun resolveApkFile(uri: Uri): File? {
+        if (uri.scheme == "file") {
+            val file = File(uri.path ?: return null)
+            return if (file.canRead()) file else null
+        }
+        return try {
+            val tmp = File(cacheDir, "hex_src_${System.currentTimeMillis()}.apk")
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { stream -> tmp.outputStream().use { out -> stream.copyTo(out) } }
+            if (tmp.length() > 0L) {
+                copiedApkFile = tmp
+                tmp
+            } else {
+                tmp.delete()
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun showApkLibraryDialog() {
+        val libs = apkLibs
+        if (libs.isEmpty()) return
+        val container = LinearLayout(this)
+        container.orientation = LinearLayout.VERTICAL
+        container.setBackgroundResource(R.drawable.bg_dialog)
+        container.setPadding(dp(12), dp(14), dp(12), dp(10))
+        val titleView = TextView(this)
+        titleView.text = "Select a library"
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        titleView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        titleView.setTypeface(titleView.typeface, android.graphics.Typeface.BOLD)
+        titleView.setPadding(dp(6), dp(2), dp(6), dp(10))
+        container.addView(titleView)
+        val scroller = ScrollView(this)
+        val listLayout = LinearLayout(this)
+        listLayout.orientation = LinearLayout.VERTICAL
+        scroller.addView(listLayout)
+        if (libs.size > 8) {
+            scroller.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(340),
+            )
+        }
+        container.addView(scroller)
+        val dialog = AlertDialog.Builder(this).setView(container).create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.setOnDismissListener {
+            if (!libraryChosen && tempSoFile == null) finish()
+        }
+        for (lib in libs) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.VERTICAL
+            row.setPadding(dp(10), dp(9), dp(10), dp(9))
+            val out = TypedValue()
+            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+            row.background = ContextCompat.getDrawable(this, out.resourceId)
+            val nameView = TextView(this)
+            nameView.text = lib.name
+            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            nameView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            nameView.typeface = android.graphics.Typeface.MONOSPACE
+            val metaView = TextView(this)
+            metaView.text = "${lib.abi} · ${SplitSelector.formatSize(lib.size)}"
+            metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            metaView.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            row.addView(nameView)
+            row.addView(metaView)
+            row.setOnClickListener {
+                if (document?.dirty == true) {
+                    toast("Unsaved changes - save first")
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                libraryChosen = true
+                dialog.dismiss()
+                openLibraryEntry(lib)
+            }
+            listLayout.addView(row)
+        }
+        dialog.show()
+    }
+
+    private fun openLibraryEntry(lib: ApkLibScanner.LibEntry) {
+        val apk = apkContainerFile ?: return
+        Thread {
+            try {
+                val tmp = File(cacheDir, "hex_lib_${System.currentTimeMillis()}.so")
+                ApkLibScanner.extract(apk, lib.path, tmp)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    tempSoFile?.delete()
+                    tempSoFile = tmp
+                    apkEntryPath = lib.path
+                    document?.close()
+                    document = HexDocument(FileByteSource(tmp), tmp.canWrite())
+                    binding.hexView.document = document
+                    baseFileName = "${apk.name} · ${lib.name}"
+                    refreshTitle()
+                    binding.hexView.refresh()
+                    updateStatus()
+                    updateUndoRedo()
+                }
+            } catch (_: Exception) {
+                runOnUiThread { toast("Cannot extract library") }
+            }
+        }.start()
+    }
+
+    private fun savePatchedApk() {
+        val apk = apkContainerFile ?: return
+        val entryPath = apkEntryPath ?: return
+        val soFile = tempSoFile ?: return
+        try {
+            document?.save()
+        } catch (_: Exception) {
+            toast("Save failed")
+            return
+        }
+        binding.btnSave.isEnabled = false
+        toast("Repacking APK...")
+        Thread {
+            try {
+                val keystoreId = AntiSplitConfig(this).activeKeystoreId
+                @Suppress("DEPRECATION")
+                val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/HexPatch")
+                outDir.mkdirs()
+                val base = apk.name.removeSuffix(".apk").removeSuffix(".APK")
+                val out = File(outDir, "${base}_patched.apk")
+                ApkRepacker.repackReplaceLib(this, apk, entryPath, soFile, out, keystoreId) { }
+                runOnUiThread {
+                    binding.btnSave.isEnabled = true
+                    binding.hexView.refresh()
+                    refreshTitle()
+                    afterEdit()
+                    onRepackSuccess(out, keystoreId)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    binding.btnSave.isEnabled = true
+                    toast("Repack failed: ${e.message ?: "unknown error"}")
+                }
+            }
+        }.start()
+    }
+
+    private fun onRepackSuccess(outputApk: File, keystoreId: String) {
+        val pm = packageManager
+        val pkg = try {
+            pm.getPackageArchiveInfo(outputApk.absolutePath, 0)?.packageName
+        } catch (_: Exception) {
+            null
+        }
+        if (pkg.isNullOrBlank()) {
+            toast("Patched APK saved: ${outputApk.name}")
+            return
+        }
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+        }
+        val installed = try {
+            pm.getPackageInfo(pkg, flags)
+        } catch (_: Exception) {
+            null
+        }
+        if (installed == null) {
+            toast("Patched APK saved: ${outputApk.name}")
+            ToolUiHelper.launchSystemInstaller(this, outputApk)
+            return
+        }
+        val installedSha = installedCertSha256(installed)
+        val activeSha = ApkSigningHelper.certificateSha256(this, keystoreId)
+        if (installedSha != null && activeSha != null && installedSha.equals(activeSha, ignoreCase = true)) {
+            toast("Patched APK saved: ${outputApk.name}")
+            ToolUiHelper.launchSystemInstaller(this, outputApk)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Different signing key")
+            .setMessage(
+                "$pkg is already installed with a different signing key. " +
+                    "Uninstall it first, then install the patched APK?"
+            )
+            .setPositiveButton("Uninstall & install") { _, _ ->
+                pendingInstallApk = outputApk
+                pendingInstallPkg = pkg
+                registerPackageReceiver()
+                try {
+                    startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
+                } catch (_: Exception) {
+                    pendingInstallApk = null
+                    pendingInstallPkg = null
+                    unregisterPackageReceiver()
+                    toast("Cannot open uninstall screen")
+                }
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun installedCertSha256(info: PackageInfo): String? {
+        val certBytes = try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION") info.signatures?.firstOrNull()?.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        return ApkSigningHelper.sha256Hex(certBytes)
+    }
+
+    private fun registerPackageReceiver() {
+        if (packageReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply {
+            addDataScheme("package")
+        }
+        registerReceiver(packageRemovedReceiver, filter)
+        packageReceiverRegistered = true
+    }
+
+    private fun unregisterPackageReceiver() {
+        if (!packageReceiverRegistered) return
+        try {
+            unregisterReceiver(packageRemovedReceiver)
+        } catch (_: Exception) {
+        }
+        packageReceiverRegistered = false
     }
 
     private fun showHexGenDialog() {
@@ -693,7 +1017,10 @@ class HexEditorActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        unregisterPackageReceiver()
         document?.close()
+        tempSoFile?.delete()
+        copiedApkFile?.delete()
         super.onDestroy()
     }
 

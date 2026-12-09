@@ -39,6 +39,29 @@ object ApkSigningHelper {
             .sign()
     }
 
+    /** SHA-256 fingerprint (lowercase hex) of the signing certificate for [keystoreId]. */
+    fun certificateSha256(context: Context, keystoreId: String): String? {
+        return try {
+            val (_, creds) = loadCredentials(context, keystoreId)
+            val cert = creds.second.firstOrNull() ?: return null
+            sha256Hex(cert.encoded)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0xF])
+        }
+        return sb.toString()
+    }
+
+    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+
     private fun loadCredentials(
         context: Context,
         keystoreId: String
