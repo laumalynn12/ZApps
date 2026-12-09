@@ -629,22 +629,26 @@ pub(super) fn x86_cond_code(suffix: &str) -> Option<CondCode> {
     })
 }
 
-/// ARM VFP register (`s0`..`s31`, `d0`..`d31`) to (register, bits).
-/// `dN` shares the versioning slot of `sN` (its low half in hardware).
+/// ARM VFP register (`s0`..`s31`, `d0`..`d31`, `q0`..`q15`) to
+/// (register, bits). `dN` shares the versioning slot of `sN` (its low
+/// half in hardware); `qN` maps to slot `2N` with 128 bits.
 pub(super) fn parse_arm_fp_reg(tok: &str) -> Option<(u8, u8)> {
     let t = tok.trim().trim_end_matches(',').to_ascii_lowercase();
-    let (num, bits) = if let Some(n) = t.strip_prefix('s') {
-        (n, 32)
+    let (num, bits, scale) = if let Some(n) = t.strip_prefix('s') {
+        (n, 32, 1u32)
     } else if let Some(n) = t.strip_prefix('d') {
-        (n, 64)
+        (n, 64, 1)
+    } else if let Some(n) = t.strip_prefix('q') {
+        (n, 128, 2)
     } else {
         return None;
     };
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let n: u8 = num.parse().ok()?;
-    (n <= 31).then_some((n, bits))
+    let n: u32 = num.parse().ok()?;
+    let reg = n.checked_mul(scale)?;
+    (reg <= 31).then_some((reg as u8, bits))
 }
 
 /// Parse an ARM register name to its IR number (`pc` stays 15).

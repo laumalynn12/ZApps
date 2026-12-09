@@ -71,7 +71,7 @@ where
                 base,
                 "vldr" | "vstr" | "vmov" | "vadd" | "vsub" | "vmul" | "vdiv" | "vmla" | "vmls"
                     | "vcvt" | "vcmp" | "vcmpe" | "vmovgt" | "vmovge" | "vmovlt" | "vmovle"
-                    | "vmoveq" | "vmovne" | "vmrs"
+                    | "vmoveq" | "vmovne" | "vmrs" | "vld1" | "vst1"
             );
         if !is_vfp {
             return None;
@@ -144,6 +144,62 @@ where
             }
             return Some(false);
         }
+        if base == "vld1" || base == "vst1" {
+            // NEON single-structure load/store: modelled as a load/store
+            // of the first listed register; the writeback (`!`) and any
+            // additional listed registers are not modelled.
+            if ops.len() >= 2 {
+                if let Some(mem) = insn.mem_op {
+                    let ir = |d: u8| {
+                        if d == 13 {
+                            REG_SP
+                        } else if d == 14 {
+                            REG_LR
+                        } else if d == 11 {
+                            REG_FP
+                        } else {
+                            d
+                        }
+                    };
+                    let pm = ParsedMem {
+                        base_reg: ir(mem.base),
+                        index: mem.index.map(|i| (ir(i), 32)),
+                        disp: mem.disp,
+                        scale: 1,
+                        extend: None,
+                    };
+                    let first_tok = ops[0]
+                        .trim()
+                        .trim_start_matches('{')
+                        .split(',')
+                        .next()
+                        .unwrap_or("");
+                    if base == "vld1" {
+                        if let Some((fd, _fb)) = parse_arm_fp_reg(first_tok) {
+                            let w = mem.width_bytes.max(4);
+                            let ty = ValType::from_fp_width(w);
+                            stmts.push(Stmt::Assign {
+                                va: insn.va,
+                                dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                                src: self.make_load_expr(insn.va, pm, w, false),
+                                ty,
+                            });
+                            return Some(true);
+                        }
+                    } else if let Some(src) = fp_op(first_tok) {
+                        let w = mem.width_bytes.max(4);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: self.make_store_lval(insn.va, pm, w),
+                            src,
+                            ty: ValType::from_fp_width(w),
+                        });
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
         if base.starts_with("vmov") {
             if ops.len() >= 2 {
                 if let Some((fd, fb)) = parse_arm_fp_reg(ops[0]) {
@@ -167,7 +223,25 @@ where
                         return Some(true);
                     }
                 } else if let Some(dst) = parse_arm_reg(ops[0]) {
-                    if let Some(src) = fp_op(ops[1]) {
+                    // Lane extract (`vmov.32 r2, d16[1]`): model the lane
+                    // as a field of the whole register.
+                    let lane_src = ops[1].split_once('[').and_then(|(reg_tok, lane_tok)| {
+                        let (r, bits) = parse_arm_fp_reg(reg_tok)?;
+                        let lane: i64 = lane_tok.trim_end_matches(']').parse().ok()?;
+                        let lanew = mn_full
+                            .split('.')
+                            .nth(1)
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .filter(|b| matches!(b, 8 | 16 | 32 | 64))
+                            .unwrap_or(32);
+                        Some(Expr::Field {
+                            base: Box::new(fp_read_expr(fp_versions, r, bits)),
+                            off: lane * (lanew as i64 / 8),
+                            width: (lanew / 8).max(1),
+                            signed: false,
+                        })
+                    });
+                    if let Some(src) = fp_op(ops[1]).or(lane_src) {
                         push_assign32(stmts, insn.va, dst, src, ValType::U32);
                         return Some(true);
                     }

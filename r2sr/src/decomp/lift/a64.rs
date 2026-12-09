@@ -765,6 +765,26 @@ where
 
         match mn.as_str() {
             "nop" | "hint" | "bti" | "autiasp" | "paciasp" | "clrex" => return,
+            "addv" | "fmaxv" | "fminv" | "fmaxnmv" | "fminnmv" if ops.len() >= 2 => {
+                // Horizontal reduction: scalar dst (`s0`) over a vector src.
+                if let (Some((fd, fb)), Some(src)) = (
+                    parse_arm_fp_reg(ops[0]),
+                    simd_operand_expr(fp_versions, ops[1]),
+                ) {
+                    let fp_ty = ValType::from_fp_width(fb / 8);
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                        src: Expr::Call {
+                            target_va: None,
+                            target: mn.clone(),
+                            args: vec![src],
+                        },
+                        ty: fp_ty,
+                    });
+                    return;
+                }
+            }
             "cmp" if ops.len() >= 2 => {
                 if let (Some(lhs), Some(rhs)) = (operand_to_expr(ops[0]), operand_to_expr(ops[1])) {
                     *last_cmp = Some(CmpFlags::plain(lhs, rhs, false));

@@ -673,10 +673,11 @@ where
                     } else {
                         (ops[0], ops[1])
                     };
-                    if let (Some(a), Some(b)) = (
-                        x86_operand_expr(a_tok, regs_read),
-                        x86_operand_expr(b_tok, regs_read),
-                    ) {
+                    let a = x86_operand_expr(a_tok, regs_read)
+                        .or_else(|| if a_tok.contains('[') { mem_load.clone() } else { None });
+                    let b = x86_operand_expr(b_tok, regs_read)
+                        .or_else(|| if b_tok.contains('[') { mem_load.clone() } else { None });
+                    if let (Some(a), Some(b)) = (a, b) {
                         push_assign_bits(
                             stmts,
                             insn.va,
@@ -842,6 +843,134 @@ where
                             );
                             return;
                         }
+                    }
+                }
+            }
+            "movd" | "movq" if ops.len() >= 2 && parse_x86_reg(ops[0]).is_some() => {
+                let (dst, dbits) = parse_x86_reg(ops[0]).unwrap();
+                let src = parse_x86_fp_reg(ops[1])
+                    .map(|(sr, sb)| fp_read_expr(fp_versions, sr, sb))
+                    .or_else(|| if ops[1].contains('[') { mem_load.clone() } else { None });
+                if let Some(src) = src {
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        dst,
+                        dbits,
+                        src,
+                        ValType::from_bits(dbits, false),
+                    );
+                    return;
+                }
+            }
+            _ if ops.len() >= 2
+                && (mn.starts_with("padd")
+                    || mn.starts_with("psub")
+                    || mn.starts_with("pmul")
+                    || mn.starts_with("pand")
+                    || mn.starts_with("por")
+                    || mn.starts_with("pxor")
+                    || mn.starts_with("addp")
+                    || mn.starts_with("subp")
+                    || mn.starts_with("mulp")
+                    || mn.starts_with("divp")
+                    || mn.starts_with("andp")
+                    || mn.starts_with("orps")
+                    || mn.starts_with("orpd")
+                    || mn.starts_with("xorp")) =>
+            {
+                // Packed SSE integer/FP arithmetic and logic: modelled
+                // whole-register (lane semantics not tracked), like the
+                // AArch64 NEON path.
+                if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
+                    let lhs = fp_read_expr(fp_versions, fd, fb);
+                    if let Some(rhs) = x86_fp_operand_expr(fp_versions, ops[1], &mem_load) {
+                        let expr = if mn.starts_with("padd") || mn.starts_with("addp") {
+                            Expr::Binary(BinOp::Add, Box::new(lhs), Box::new(rhs))
+                        } else if mn.starts_with("psub") || mn.starts_with("subp") {
+                            Expr::Binary(BinOp::Sub, Box::new(lhs), Box::new(rhs))
+                        } else if mn.starts_with("pmul") || mn.starts_with("mulp") {
+                            Expr::Binary(BinOp::Mul, Box::new(lhs), Box::new(rhs))
+                        } else if mn.starts_with("divp") {
+                            Expr::Binary(BinOp::SDiv, Box::new(lhs), Box::new(rhs))
+                        } else if mn.starts_with("pandn") || mn.starts_with("andnp") {
+                            Expr::Binary(
+                                BinOp::And,
+                                Box::new(lhs),
+                                Box::new(Expr::Unary(UnaryOp::BitNot, Box::new(rhs))),
+                            )
+                        } else if mn.starts_with("pand") || mn.starts_with("andp") {
+                            Expr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs))
+                        } else if mn.starts_with("por") || mn.starts_with("orp") {
+                            Expr::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs))
+                        } else {
+                            Expr::Binary(BinOp::Xor, Box::new(lhs), Box::new(rhs))
+                        };
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: expr,
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
+                }
+            }
+            _ if ops.len() >= 2
+                && mn.len() >= 7
+                && mn.starts_with("cmp")
+                && matches!(
+                    &mn[3..mn.len() - 2],
+                    "lt" | "le" | "gt" | "ge" | "eq" | "neq"
+                ) =>
+            {
+                // Packed/scalar FP compare: result lanes are all-ones or
+                // zero. Modelled whole-register as a ternary mask.
+                if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
+                    let lhs = fp_read_expr(fp_versions, fd, fb);
+                    if let Some(rhs) = x86_fp_operand_expr(fp_versions, ops[1], &mem_load) {
+                        let cop = match &mn[3..mn.len() - 2] {
+                            "lt" => BinOp::SLt,
+                            "le" => BinOp::SLe,
+                            "gt" => BinOp::SGt,
+                            "ge" => BinOp::SGe,
+                            "eq" => BinOp::Eq,
+                            _ => BinOp::Ne,
+                        };
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: Expr::Ternary {
+                                cond: Box::new(Expr::Binary(cop, Box::new(lhs), Box::new(rhs))),
+                                t: Box::new(Expr::SImm(-1)),
+                                f: Box::new(Expr::Imm(0)),
+                            },
+                            ty: fp_ty,
+                        });
+                        return;
+                    }
+                }
+            }
+            "blendvpd" | "blendvps" | "pblendvb" if ops.len() >= 3 => {
+                if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
+                    let lhs = fp_read_expr(fp_versions, fd, fb);
+                    let rhs = x86_fp_operand_expr(fp_versions, ops[1], &mem_load);
+                    let mask = x86_fp_operand_expr(fp_versions, ops[2], &mem_load);
+                    if let (Some(rhs), Some(mask)) = (rhs, mask) {
+                        let fp_ty = ValType::from_fp_width(fb / 8);
+                        stmts.push(Stmt::Assign {
+                            va: insn.va,
+                            dst: fp_write_lval(insn.va, fp_versions, fd, fp_ty),
+                            src: Expr::Call {
+                                target_va: None,
+                                target: mn.clone(),
+                                args: vec![lhs, rhs, mask],
+                            },
+                            ty: fp_ty,
+                        });
+                        return;
                     }
                 }
             }
