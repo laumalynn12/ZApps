@@ -139,5 +139,3 @@ where
         return_val,
     }
 }
-
-/// The vtable address (`_ZTV...`) of the class a (member) function belongs

@@ -47,7 +47,6 @@ pub fn demangle_symbol_with_scratch(name: &str, scratch: &mut DemangleScratch) -
 }
 
 impl<'a, 'b> Parser<'a, 'b> {
-impl<'a, 'b> Parser<'a, 'b> {
     pub(super) fn peek(&self) -> Option<u8> {
         self.buf.get(self.pos).copied()
     }
