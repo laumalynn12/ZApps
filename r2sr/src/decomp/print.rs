@@ -1145,24 +1145,26 @@ mod tests {
 
     #[test]
     fn raw_prints_comment_placeholder_not_identifier() {
-        // `cond_b.hi` is not valid C at all; `switch_idx` /
-        // `indirect_target` are undefined identifiers. All print as a
-        // comment-marked `0`, keeping the text visible.
+        // `cond_b.hi` is not valid C at all and keeps the
+        // comment-marked `0` form. Bare identifiers (`switch_idx`,
+        // `indirect_target`, `stxr_status`) print verbatim: they are
+        // undefined names, but conditions like `stxr_status != 0`
+        // stay readable instead of collapsing to `0 != 0`.
         assert_eq!(
             render_expr(&Expr::Raw("cond_b.hi".to_string())),
             "/* raw: cond_b.hi */ 0"
         );
         assert_eq!(
             render_expr(&Expr::Raw("switch_idx".to_string())),
-            "/* raw: switch_idx */ 0"
+            "switch_idx"
         );
         assert_eq!(
             render_expr(&Expr::Raw("indirect_target".to_string())),
-            "/* raw: indirect_target */ 0"
+            "indirect_target"
         );
         assert_eq!(
             render_expr(&Expr::Raw("stxr_status".to_string())),
-            "/* raw: stxr_status */ 0"
+            "stxr_status"
         );
         // A comment terminator inside the text must not break out.
         assert_eq!(
