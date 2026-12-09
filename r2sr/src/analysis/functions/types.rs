@@ -95,3 +95,4 @@ impl FunctionEntry {
             Cow::Owned(format!("sub_{:X}", self.va))
         }
     }
+}
