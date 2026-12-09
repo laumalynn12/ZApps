@@ -387,10 +387,21 @@ def main():
             report.append(f"- reloc oracle-only offsets ({label}): " + ", ".join(f"{o:#x}" for o in miss_offs) + f" (oracle={len(oracle_offs)} r2sr={len(r2_slots)})")
         if undef_names:
             M.put(label, "relocs", "got_name_recall", frac(len(undef_names & got_names), len(undef_names)))
-            M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
-            if undef_names and not plt_names:
+            # PLT denominator: only symbols that actually have a PLT stub
+            # (a JUMP_SLOT reloc). Weak undefs referenced only via GOT
+            # (e.g. __gmon_start__, _ITM_*) have no stub by construction.
+            jump_names = {
+                strip_at(m.group(1))
+                for ln in rel_out.splitlines()
+                if "JUMP_SLOT" in ln
+                for m in [re.search(r"JUMP_SLOT\s+[0-9a-f]+\s+(\S+)", ln)]
+                if m
+            }
+            if jump_names:
+                M.put(label, "relocs", "plt_name_recall", frac(len(jump_names & plt_names), len(jump_names)))
+            if jump_names and not plt_names:
                 plt_secs = [n for n in sorted(r2_secs) if "plt" in n]
-                report.append(f"- plt rows empty ({label}): undef={sorted(undef_names)[:6]} plt_sections={plt_secs}")
+                report.append(f"- plt rows empty ({label}): jump={sorted(jump_names)[:6]} plt_sections={plt_secs}")
 
         # ---- Strings ----
         # Denominator restricted to oracle strings inside the sections r2sr

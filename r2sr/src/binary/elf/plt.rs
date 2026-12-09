@@ -16,6 +16,18 @@ impl ElfBinary {
 
         let mut got_to_stub: HashMap<u64, (u64, u64)> = HashMap::new();
         let pac_plt = self.dyn_info(data).map(|di| di.pac_plt).unwrap_or(false);
+        // 32-bit x86 PLT stubs jump via the GOT base in %ebx
+        // (`jmp *disp(%ebx)`); resolve that base from the
+        // `_GLOBAL_OFFSET_TABLE_` symbol when present.
+        let got_base = if self.arch == Arch::X86 {
+            self.symbols
+                .iter()
+                .find(|s| self.sym_raw_name(data, s) == "_GLOBAL_OFFSET_TABLE_")
+                .map(|s| s.va)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         for plt_name in [".plt.sec", ".plt.got", ".plt"] {
             let Some(plt) = self.section_by_name(plt_name) else {
                 continue;
@@ -23,14 +35,22 @@ impl ElfBinary {
             let Some(plt_bytes) = slice_range(data, plt.offset, plt.size) else {
                 continue;
             };
-            self.scan_plt_bytes(plt_bytes, plt.addr, pac_plt, true, None, &mut got_to_stub);
+            self.scan_plt_bytes(
+                plt_bytes,
+                plt.addr,
+                pac_plt,
+                true,
+                None,
+                got_base,
+                &mut got_to_stub,
+            );
         }
 
         if got_to_stub.is_empty() {
             // No.plt/.plt.sec section (e.g. section headers stripped):
             // derive the PLT from DT_JMPREL + DT_PLTRELSZ / DT_PLTGOT and
             // scan the stubs out of the executable PT_LOAD segments.
-            self.scan_plt_from_load_segments(data, pac_plt, &mut got_to_stub);
+            self.scan_plt_from_load_segments(data, pac_plt, got_base, &mut got_to_stub);
         }
 
         if got_to_stub.is_empty() {
@@ -116,6 +136,7 @@ impl ElfBinary {
         pac_plt: bool,
         contiguous: bool,
         got_filter: Option<&HashSet<u64>>,
+        got_base: u64,
         got_to_stub: &mut HashMap<u64, (u64, u64)>,
     ) {
         let keep = |got_va: u64| got_filter.map(|f| f.contains(&got_va)).unwrap_or(true);
@@ -217,8 +238,16 @@ impl ElfBinary {
             Arch::X86 => {
                 let mut pos = 0usize;
                 while pos + 6 <= bytes.len() {
-                    if bytes[pos] == 0xFF && bytes[pos + 1] == 0x25 {
-                        let got_va = read_u32(bytes, pos + 2, true).unwrap_or(0) as u64;
+                    // `jmp *disp(%ebx)` (FF A3) is the usual 32-bit PLT
+                    // stub; `jmp *abs` (FF 25) is the sectionless form.
+                    let ebx_rel = bytes[pos] == 0xFF && bytes[pos + 1] == 0xA3 && got_base != 0;
+                    if (bytes[pos] == 0xFF && bytes[pos + 1] == 0x25) || ebx_rel {
+                        let disp = read_u32(bytes, pos + 2, true).unwrap_or(0) as u64;
+                        let got_va = if ebx_rel {
+                            got_base.wrapping_add(disp)
+                        } else {
+                            disp
+                        };
                         let stub_off =
                             if pos >= 4 && bytes[pos - 4..pos] == [0xF3, 0x0F, 0x1E, 0xFB] {
                                 pos - 4
@@ -249,6 +278,7 @@ impl ElfBinary {
         &self,
         data: &[u8],
         pac_plt: bool,
+        got_base: u64,
         got_to_stub: &mut HashMap<u64, (u64, u64)>,
     ) {
         let Some(di) = self.dyn_info(data) else {
@@ -307,6 +337,7 @@ impl ElfBinary {
                         pac_plt,
                         false,
                         Some(&slots),
+                        got_base,
                         got_to_stub,
                     );
                 }
