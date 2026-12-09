@@ -86,6 +86,13 @@ struct AbsState {
     prepared_gpr: u32,
     /// Same as `prepared_gpr`, for `fp_regs`.
     prepared_fp: u32,
+    /// Bit i set when `regs[i]` was written since function entry or
+    /// since the last call, regardless of whether the value is
+    /// statically known. Unlike `prepared_gpr`, a write of `Unknown`
+    /// (e.g. a load through an unknown base) still sets the bit, so
+    /// call-site recording can emit a placeholder slot for arguments
+    /// whose exact value the analysis could not determine.
+    written_gpr: u32,
     stack: [(i64, AbsVal); ABS_STACK_SLOTS],
     stack_used: usize,
     /// Set when a `stack_store` had to evict the oldest slot (more than
@@ -103,6 +110,7 @@ impl AbsState {
             fp_regs: [AbsVal::Unknown; 32],
             prepared_gpr: 0,
             prepared_fp: 0,
+            written_gpr: 0,
             stack: [(0, AbsVal::Unknown); ABS_STACK_SLOTS],
             stack_used: 0,
             stack_evicted: false,
@@ -141,6 +149,7 @@ impl AbsState {
             return;
         }
         self.regs[idx] = val;
+        self.written_gpr |= 1u32 << idx;
         if val == AbsVal::Unknown {
             self.prepared_gpr &= !(1u32 << idx);
         } else {
@@ -155,6 +164,7 @@ impl AbsState {
         }
         self.regs[idx] = AbsVal::Unknown;
         self.prepared_gpr &= !(1u32 << idx);
+        self.written_gpr &= !(1u32 << idx);
     }
 
     /// Writes an FP register value, maintaining its prepared bit.
@@ -211,6 +221,11 @@ impl AbsState {
         let prepared_fp = self.prepared_fp & other.prepared_fp;
         if prepared_fp != self.prepared_fp {
             self.prepared_fp = prepared_fp;
+            changed = true;
+        }
+        let written = self.written_gpr & other.written_gpr;
+        if written != self.written_gpr {
+            self.written_gpr = written;
             changed = true;
         }
         if other.stack_evicted && !self.stack_evicted {
@@ -1077,6 +1092,14 @@ where
             let rname = arg_reg_label(elf.arch, slot_i, r);
             args.push(format!("{rname}={txt}"));
             args_prepared.push(state.is_prepared(r as usize));
+        } else if state.written_gpr & (1u32 << r) != 0 {
+            // Written by this function but not statically known (e.g.
+            // loaded in both arms of a branch with different values):
+            // still emit the slot so the register flow into the call
+            // survives lifting instead of dropping the argument.
+            let rname = arg_reg_label(elf.arch, slot_i, r);
+            args.push(format!("{rname}=?"));
+            args_prepared.push(true);
         }
     }
     if elf.arch == Arch::AArch64 {

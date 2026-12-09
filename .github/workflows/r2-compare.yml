@@ -154,6 +154,7 @@ jobs:
             grep -q "cond_lt" fire_pseudo.txt && echo "FIRECHECK: FAIL cond_lt present" >> report.md || echo "FIRECHECK: cond_lt absent" >> report.md
             grep -q "field_0x618" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x618 present" >> report.md || echo "FIRECHECK: field_0x618 absent" >> report.md
             grep -q "field_0x610" fire_pseudo.txt && echo "FIRECHECK: FAIL field_0x610 present" >> report.md || echo "FIRECHECK: field_0x610 absent" >> report.md
+            grep -q "PlayWeaponAnimation3p(a1," fire_pseudo.txt && echo "FIRECHECK: anim3p montage arg present" >> report.md || echo "FIRECHECK: FAIL anim3p montage arg missing" >> report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
