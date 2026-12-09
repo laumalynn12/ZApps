@@ -106,9 +106,17 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let enc_text = if self.peek() == Some(b'E') {
                     enc.text.clone()
                 } else {
-                    let (_, params, _) =
+                    let (ret, params, _) =
                         self.parse_bare_function_type(enc.fn_is_template, enc.fn_is_template)?;
-                    format!("{}({})", enc.text, params.join(", "))
+                    let params_s = if params.len() == 1 && params[0] == "void" {
+                        String::new()
+                    } else {
+                        params.join(", ")
+                    };
+                    match ret {
+                        Some(r) => format!("{r} {}({params_s})", enc.text),
+                        None => format!("{}({params_s})", enc.text),
+                    }
                 };
                 // CV/ref qualifiers on the enclosing function print after
                 // the parameter list (`GetTypeHash() const::UniquePointer`).
@@ -162,6 +170,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             _ if self.peek()?.is_ascii_digit() => {
                 let name = self.read_source_name()?;
+                let tags = self.parse_abi_tags()?;
                 if self.peek() == Some(b'I') {
                     // Template-id: the template name is a candidate.
                     self.push_sub(name.clone());
@@ -173,11 +182,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                         self.tpl_stack.push((arg_vals, pack_range));
                     }
                     return Some(NameInfo {
-                        text: format!("{name}{targs}"),
+                        text: format!("{name}{tags}{targs}"),
                         fn_is_template: true,
                         ..NameInfo::plain(String::new())
                     });
                 }
+                let name = format!("{name}{tags}");
                 Some(NameInfo {
                     text: name,
                     ..NameInfo::plain(String::new())
@@ -421,12 +431,14 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 _ if b.is_ascii_digit() => {
                     let name = self.read_source_name()?;
+                    let tags = self.parse_abi_tags()?;
+                    let name_tagged = format!("{name}{tags}");
                     // The template name is a candidate: push the prefix
                     // accumulated so far (without arguments) when this is not
                     // the last component; a following `I` guarantees that.
                     if self.peek() == Some(b'I') {
                         let mut acc = parts.clone();
-                        acc.push(name.clone());
+                        acc.push(name_tagged.clone());
                         self.push_sub(acc.join("::"));
                         let (targs, (arg_vals, pack_range)) = self.parse_template_args()?;
                         // A template-id resets the last parsed name to its
@@ -435,9 +447,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                         if name_ctx {
                             self.tpl_stack.push((arg_vals, pack_range));
                         }
-                        (format!("{name}{targs}"), false, true)
+                        (format!("{name_tagged}{targs}"), false, true)
                     } else {
-                        (name, false, false)
+                        (name_tagged, false, false)
                     }
                 }
                 _ => {
@@ -636,12 +648,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             && self.buf.get(self.pos + 1) == Some(&b'_')
             && self.buf.get(self.pos + 2) == Some(&b'Z')
         {
-            // `c++filt` rejects a bare `L_Z` with a nested name as a
-            // template argument (`_Z1fIL_ZN1A1gEEvv` fails), while a plain
-            // name works (`_Z1fIL_Z1gPiEEvv` -> `g(int*)`).
+            // llvm-cxxfilt accepts a bare `L_Z` with a nested name as a
+            // template argument and prints the name only (parameters
+            // dropped); a plain name keeps them (`_Z1fIL_Z1gPiEEvv` ->
+            // `g(int*)`, DelegateTask-style `...::instance` bare).
             let (name, params, is_nested, _) = self.parse_address_literal()?;
             if is_nested {
-                return None;
+                return Some(name);
             }
             return Some(format!("{}({})", name, params.join(", ")));
         }

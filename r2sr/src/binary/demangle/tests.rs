@@ -179,7 +179,7 @@
         // with params -> `&(name(params))`; no params -> `&name`.
         assert_eq!(
             demangle_symbol("_Z1fIXadL_Z1gPiEEEvv"),
-            "void f<&(g(int*))>()"
+            "void f<&g(int*)>()"
         );
         assert_eq!(
             demangle_symbol("_Z1fIXadL_ZN1A1gEPiEEEvv"),
@@ -529,5 +529,15 @@
         assert_eq!(
             demangle_symbol("_ZL5cause.llvm.12345"),
             "cause (.llvm.12345)"
+        );
+        // ABI tags print after the name, before template arguments.
+        assert_eq!(
+            demangle_symbol("_ZNSt6__ndk127__insertion_sort_incompleteB8ne210000INS_17_ClassicAlgPolicyENS_6ranges4lessEPcEEbT1_S5_T0_"),
+            "bool std::__ndk1::__insertion_sort_incomplete[abi:ne210000]<std::__ndk1::_ClassicAlgPolicy, std::__ndk1::ranges::less, char*>(char*, char*, std::__ndk1::ranges::less)"
+        );
+        // Local name in a template function keeps the return type.
+        assert_eq!(
+            demangle_symbol("_ZZNSt6__ndk112_GLOBAL__N_14makeINS_7collateIcEEJjEEERT_DpT0_E3buf"),
+            "std::__ndk1::collate<char>& std::__ndk1::(anonymous namespace)::make<std::__ndk1::collate<char>, unsigned int>(unsigned int)::buf"
         );
     }

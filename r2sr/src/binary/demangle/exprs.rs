@@ -67,9 +67,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             _ => {
                 let two = self.buf.get(self.pos..self.pos.checked_add(2)?)?;
                 // `ad` applied to an address literal prints `&name(params)`
-                // for a nested name, `&(name(params))` for a plain name
-                // with parameters, and `&name` with no parameters
-                // (`_Z1fIXadL_Z1gPiEEEvv` -> `void f<&(g(int*))>()`;
+                // (llvm-cxxfilt form, no outer parens), and `&name` with no
+                // parameters (`_Z1fIXadL_Z1gPiEEEvv` -> `void f<&g(int*)>()`;
                 // DelegateTask member functions print
                 // `&physx::Pt::Collision::mergeResults(physx::PxBaseTask*)`).
                 if two == b"ad"
@@ -78,7 +77,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     && self.buf.get(self.pos + 4) == Some(&b'Z')
                 {
                     self.pos += 2;
-                    let (name, params, is_nested, is_bare_sub) = self.parse_address_literal()?;
+                    let (name, params, _is_nested, is_bare_sub) = self.parse_address_literal()?;
                     // `c++filt` rejects `ad` + `L_Z` with a bare-substitution
                     // name that has parameters
                     // (`_ZN1A1fIXadL_ZS0_PiEEEvv` fails).
@@ -87,10 +86,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     }
                     let formatted = if params.is_empty() {
                         format!("&{name}")
-                    } else if is_nested {
-                        format!("&{}({})", name, params.join(", "))
                     } else {
-                        format!("&({}({}))", name, params.join(", "))
+                        format!("&{}({})", name, params.join(", "))
                     };
                     return Some((formatted, ExprKind::Other));
                 }
@@ -231,6 +228,51 @@ impl<'a, 'b> Parser<'a, 'b> {
                             ExprKind::Ternary,
                         ))
                     }
+                    b"dt" | b"pt" => {
+                        // Member access: `a.b` / `a->b`, second operand is
+                        // an unqualified name.
+                        self.pos += 2;
+                        let (a, ka) = self.parse_expression()?;
+                        let n = self.parse_unqualified_name()?;
+                        let sep = if two == b"dt" { "." } else { "->" };
+                        Some((
+                            format!("{}{}{}", paren_operand(a, ka), sep, n),
+                            ExprKind::Other,
+                        ))
+                    }
+                    b"pm" => {
+                        self.pos += 2;
+                        let (a, ka) = self.parse_expression()?;
+                        let (b, kb) = self.parse_expression()?;
+                        Some((
+                            format!("{}->*{}", paren_operand(a, ka), paren_operand(b, kb)),
+                            ExprKind::Other,
+                        ))
+                    }
+                    b"cl" => {
+                        self.pos += 2;
+                        let (callee, kc) = self.parse_expression()?;
+                        let mut args: Vec<String> = Vec::new();
+                        while self.peek() != Some(b'E') {
+                            let (arg, _) = self.parse_expression()?;
+                            args.push(arg);
+                            if args.len() > 64 {
+                                return None;
+                            }
+                        }
+                        self.pos += 1;
+                        Some((
+                            format!("{}({})", paren_operand(callee, kc), args.join(", ")),
+                            ExprKind::Other,
+                        ))
+                    }
+                    b"fp" => {
+                        self.pos += 2;
+                        if self.peek() == Some(b'_') {
+                            self.pos += 1;
+                        }
+                        Some(("fp".to_string(), ExprKind::Other))
+                    }
                     _ => {
                         let binop: Option<&str> = match two {
                             b"pl" => Some("+"),
@@ -289,14 +331,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         match self.peek()? {
             _ if self.peek()?.is_ascii_digit() => {
                 let name = self.read_source_name()?;
+                let tags = self.parse_abi_tags()?;
                 if self.peek() == Some(b'I') {
                     let (targs, (_, _)) = self.parse_template_args()?;
                     // A template-id resets the last parsed name to its
                     // template name (`X<B>` -> `X`).
                     self.last_name = Some(name.clone());
-                    return Some(format!("{name}{targs}"));
+                    return Some(format!("{name}{tags}{targs}"));
                 }
-                Some(name)
+                Some(format!("{name}{tags}"))
             }
             b'S' => {
                 // A substitution is a complete unqualified name on its

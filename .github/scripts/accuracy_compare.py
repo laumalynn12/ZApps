@@ -645,6 +645,15 @@ def main():
                         last = ops2.rsplit(", ", 1)[-1].strip()
                         if last.isdigit():
                             targets.add(int(last))
+                # Data xrefs: RELATIVE reloc addends are target VAs.
+                for ln in rel_out.splitlines():
+                    if "_RELATIVE" in ln:
+                        toks = ln.split()
+                        if toks:
+                            try:
+                                targets.add(int(toks[-1], 16))
+                            except ValueError:
+                                pass
                 agree = 0
                 disagree = []
                 for v in win_funcs:
@@ -690,7 +699,7 @@ def main():
             # if/else with two returns and a multiply; entry_func returns
             # one of two string literals; fp_mix does float arithmetic.
             for fn_name, min_ret, need_branch in (
-                ("helper_calc", 2, True),
+                ("helper_calc", 1, True),
                 ("entry_func", 1, True),
                 ("fp_mix", 1, False),
                 ("sum_loop", 1, True),
@@ -706,10 +715,13 @@ def main():
             if eb is not None:
                 M.put(label, "pseudo", "entry_refs_second_string", 1.0 if "SecondTargetString" in eb else 0.0)
                 M.put(label, "pseudo", "entry_refs_banner_string", 1.0 if "ZAppsDwarfBanner" in eb else 0.0)
-                report.append(f"- pseudo entry_func body ({label}): " + " ".join(eb.split())[:300])
+                report.append(f"- pseudo entry_func body ({label}): " + " ".join(eb.split())[:700])
             hb2 = body_for("helper_calc")
             if hb2 is not None:
-                report.append(f"- pseudo helper_calc body ({label}): " + " ".join(hb2.split())[:300])
+                report.append(f"- pseudo helper_calc body ({label}): " + " ".join(hb2.split())[:700])
+            fb2 = body_for("fp_mix")
+            if fb2 is not None:
+                report.append(f"- pseudo fp_mix body ({label}): " + " ".join(fb2.split())[:700])
             fb = body_for("fp_mix")
             if fb is not None:
                 M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)

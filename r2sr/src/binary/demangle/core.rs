@@ -105,6 +105,20 @@ impl<'a, 'b> Parser<'a, 'b> {
         Some(s)
     }
 
+    /// ABI tags following a name (`B8ne210000` -> `[abi:ne210000]`),
+    /// printed after the name and before any template arguments.
+    pub(super) fn parse_abi_tags(&mut self) -> Option<String> {
+        let mut out = String::new();
+        while self.peek() == Some(b'B')
+            && self.buf.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            self.pos += 1;
+            let tag = self.read_source_name()?;
+            out.push_str(&format!("[abi:{tag}]"));
+        }
+        Some(out)
+    }
+
     pub(super) fn parse_encoding(&mut self) -> Option<String> {
         if self.depth >= MAX_DEPTH {
             return None;
