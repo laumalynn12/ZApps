@@ -2277,6 +2277,8 @@ fn a64_fp_reg_index(reg: RegId) -> Option<u8> {
         Some((r - Arm64Reg::ARM64_REG_D0) as u8)
     } else if (Arm64Reg::ARM64_REG_Q0..=Arm64Reg::ARM64_REG_Q31).contains(&r) {
         Some((r - Arm64Reg::ARM64_REG_Q0) as u8)
+    } else if (Arm64Reg::ARM64_REG_V0..=Arm64Reg::ARM64_REG_V31).contains(&r) {
+        Some((r - Arm64Reg::ARM64_REG_V0) as u8)
     } else {
         None
     }
