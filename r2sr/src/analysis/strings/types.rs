@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringEncoding {
     Ascii,
     Utf16Le,

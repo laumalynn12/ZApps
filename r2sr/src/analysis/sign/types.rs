@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignGraph {
     pub cc: i32,
     pub nbbs: i32,

@@ -144,6 +144,3 @@ pub(super) fn scan_ascii_range(
     }
 }
 
-/// True when a UTF-16 unit may appear inside a string: any BMP unit except
-/// NUL and controls (the old scanner only accepted ASCII
-/// units, so non-ASCII text was cut off or missed entirely). Surrogates,

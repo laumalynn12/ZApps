@@ -1,4 +1,6 @@
 
+    use super::*;
+
     fn graph() -> SignGraph {
         SignGraph {
             cc: 3,

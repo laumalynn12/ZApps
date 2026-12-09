@@ -2,7 +2,6 @@
 
 use crate::binary::elf::ElfBinary;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 
 mod ascii;
 mod scan;

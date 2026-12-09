@@ -1,5 +1,9 @@
 use super::*;
 
+/// True when a UTF-16 unit may appear inside a string: any BMP unit except
+/// NUL and controls (the old scanner only accepted ASCII units, so
+/// non-ASCII text was cut off or missed entirely). Surrogates,
+/// 0xFFFE/0xFFFF and 0x007F are handled by the caller / ratio check.
 pub(super) fn is_utf16_text_unit(unit: u16) -> bool {
     unit != 0
         && (unit >= 0x20 || matches!(unit, 0x09 | 0x0A | 0x0D))

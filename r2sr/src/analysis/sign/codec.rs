@@ -216,4 +216,3 @@ pub fn parse_signatures(text: &str) -> Result<Vec<SignItem>, String> {
     Ok(items)
 }
 
-#[cfg(test)]

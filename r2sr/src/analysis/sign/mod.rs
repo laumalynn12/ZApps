@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 
 mod codec;
 mod generate;
@@ -33,4 +32,5 @@ pub use index::SignIndex;
 pub use types::{SignGraph, SignItem, SignMatch, SignOptions};
 
 use codec::*;
+use generate::*;
 use mask::*;
