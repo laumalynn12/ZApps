@@ -202,8 +202,8 @@ class TabChromeController(
         val muted = ContextCompat.getColor(ctx, R.color.text_secondary)
 
         val selected = when (ReStudioStore.currentTab) {
-            Tab.FUNCTIONS -> functionFilter
-            Tab.SYMBOLS -> symbolFilter
+            Tab.FUNCTIONS -> ReStudioStore.functionFilter
+            Tab.SYMBOLS -> ReStudioStore.symbolFilter
             else -> 0
         }
         val labels = when (ReStudioStore.currentTab) {
