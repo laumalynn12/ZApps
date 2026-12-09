@@ -72,6 +72,10 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
     if mips:
         s = re.sub(r"\$([a-z0-9])", r"\1", s)
         s = re.sub(r"\bfp\b", "s8", s)
+        s = re.sub(r"(^|[\s,])0\(", r"\1(", s)
+    if mnem in ("sar", "shl", "shr", "rol", "ror", "rcl", "rcr") and s.count(",") == 1 and s.endswith(", 1"):
+        s = s[:-3]  # llvm-objdump omits the implicit shift-by-1 operand
+    s = re.sub(r"\b([a-z][a-z0-9]*)\*(\d+)\b", r"\2*\1", s)  # lea scale placement
     s = re.sub(r"[#$](-?0x[0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
     s = re.sub(r"[#$](-?\d+)", r"\1", s)
     s = re.sub(r"\b0x([0-9a-fA-F]+)", lambda m: str(int(m.group(1), 16)), s)
@@ -112,6 +116,10 @@ def canon_insn(mnem, ops):
     if mnem in ("rep", "repz", "repe", "repne", "lock") and ops:
         first, _, rest = ops.partition(" ")
         return (f"{mnem} {first}", rest)
+    if mnem == "li" and ", " in ops:
+        # GNU assembler alias: li rd, imm == addiu rd, zero, imm.
+        rd, _, imm = ops.partition(", ")
+        return ("addiu", f"{rd}, zero, {imm}")
     return (mnem, ops)
 
 
@@ -339,7 +347,8 @@ def main():
         dump_relocs = parse_r2sr_dump(run([args.elf_dump, path, "relocs"]))
         r2_slots = {hx(r[0]) for r in dump_relocs.get("SLOT", []) if r}
         r2_slots |= {hx(r[0]) for r in dump_relocs.get("GOT", []) if r}
-        M.put(label, "relocs", "offset_recall", frac(len(oracle_offs & r2_slots), len(oracle_offs)))
+        if oracle_offs:
+            M.put(label, "relocs", "offset_recall", frac(len(oracle_offs & r2_slots), len(oracle_offs)))
         undef_names = {strip_at(s["name"]) for s in oracle_syms if s["ndx"] == "UND" and s["name"]}
         got_names = {strip_at(r[1]) for r in dump_relocs.get("GOT", []) if len(r) >= 2 and r[1]}
         plt_names = {strip_at(r[1]) for r in dump_relocs.get("PLT", []) if len(r) >= 2 and r[1]}
@@ -359,8 +368,9 @@ def main():
         miss_offs = sorted(oracle_offs - r2_slots)[:6]
         if miss_offs:
             report.append(f"- reloc oracle-only offsets ({label}): " + ", ".join(f"{o:#x}" for o in miss_offs) + f" (oracle={len(oracle_offs)} r2sr={len(r2_slots)})")
-        M.put(label, "relocs", "got_name_recall", frac(len(undef_names & got_names), len(undef_names)))
-        M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
+        if undef_names:
+            M.put(label, "relocs", "got_name_recall", frac(len(undef_names & got_names), len(undef_names)))
+            M.put(label, "relocs", "plt_name_recall", frac(len(undef_names & plt_names), len(undef_names)))
 
         # ---- Strings ----
         # Denominator restricted to oracle strings inside the sections r2sr
@@ -384,8 +394,12 @@ def main():
                 ora_strs.add(text)
         dump_strs = parse_r2sr_dump(run([args.elf_dump, path, "strings"]))
         r2_strs = {clean(r[1]) for r in dump_strs.get("STR", []) if len(r) >= 2 and clean(r[1])}
-        M.put(label, "strings", "recall", frac(len(ora_strs & r2_strs), len(ora_strs)))
-        M.put(label, "strings", "precision", frac(len(ora_strs & r2_strs), len(r2_strs)))
+        if ora_strs:
+            M.put(label, "strings", "recall", frac(len(ora_strs & r2_strs), len(ora_strs)))
+        if r2_strs:
+            M.put(label, "strings", "precision", frac(len(ora_strs & r2_strs), len(r2_strs)))
+        if not ora_strs:
+            report.append(f"- strings oracle empty ({label}): scan_ranges={len(scan_ranges)} r2sr={len(r2_strs)}")
         miss_strs = sorted(ora_strs - r2_strs)[:5]
         if miss_strs:
             report.append(f"- strings oracle-only ({label}): " + " | ".join(s[:60] for s in miss_strs))
@@ -431,6 +445,9 @@ def main():
                     r2_rows += 1
             sub_va_hit = sum(1 for va in oracle_subs if va in r2_subs)
             M.put(label, "dwarf", "subprogram_va_recall", frac(sub_va_hit, len(oracle_subs)))
+            if oracle_subs and not r2_subs:
+                summ = next((ln.strip() for ln in dwarf_out.splitlines() if ln.startswith("SUMMARY")), "(no SUMMARY line)")
+                report.append(f"- dwarf r2sr parsed nothing ({label}): {summ[:200]}")
             dd_lines = run([args.dwarfdump, "--debug-line", path])
             ora_rows = len(re.findall(r"0x[0-9a-f]+\s+\d+\s+\d+\s+\d+\s+", dd_lines))
             if ora_rows:
@@ -451,7 +468,9 @@ def main():
         if first_exec:
             start = first_exec["addr"]
             stop = start + args.disasm_window
-            is_x86 = any(k in label for k in ("x86", "rust", "sys_"))
+            hdr_arch = dump_hdr.get("HDR", [["", "", "", ""]])[0]
+            arch_name = hdr_arch[2] if len(hdr_arch) > 2 else ""
+            is_x86 = arch_name in ("X86", "X86_64") or "i686" in label
             od_cmd_base = [args.objdump, "-d"] + (["--x86-asm-syntax=intel"] if is_x86 else [])
             od = run(od_cmd_base + [f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
 
