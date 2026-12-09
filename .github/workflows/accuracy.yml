@@ -1,0 +1,209 @@
+name: r2sr Accuracy vs LLVM (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_bench_asset:
+        description: "Also measure on the bench-assets release binary (libUE4.so)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  accuracy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust host toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build r2sr dump examples
+        run: |
+          (cd r2sr && cargo build --release --example elf_dump --example disasm_dump --example pseudo_dump --example dwarf_check)
+          echo "ELF_BIN=$PWD/r2sr/target/release/examples/elf_dump" >> "$GITHUB_ENV"
+          echo "DISASM_BIN=$PWD/r2sr/target/release/examples/disasm_dump" >> "$GITHUB_ENV"
+          echo "PSEUDO_BIN=$PWD/r2sr/target/release/examples/pseudo_dump" >> "$GITHUB_ENV"
+          echo "DWARF_BIN=$PWD/r2sr/target/release/examples/dwarf_check" >> "$GITHUB_ENV"
+
+      - name: Download bench asset
+        if: ${{ inputs.run_bench_asset }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_SECRET_PASS: ${{ secrets.BENCH_ARCHIVE_PASS }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/bench_target
+          mkdir -p /tmp/bench_target/dl /tmp/bench_target/out
+          gh release download bench-assets -R "${{ github.repository }}" -p "asset_1e8c57674981.zip" -D /tmp/bench_target/dl
+          dl="/tmp/bench_target/dl/asset_1e8c57674981.zip"
+          if [ -n "${BENCH_SECRET_PASS:-}" ]; then
+            unzip -q -o -P "$BENCH_SECRET_PASS" "$dl" -d /tmp/bench_target/out
+          else
+            unzip -q -o "$dl" -d /tmp/bench_target/out
+          fi
+          so=$(find /tmp/bench_target/out -type f -name '*.so' -printf '%s\t%p\n' | sort -nr | head -n1 | cut -f2-)
+          test -f "$so" || { echo "No extracted binary found"; exit 1; }
+          echo "BENCH_SO=$so" >> "$GITHUB_ENV"
+
+      - name: Generate fixture matrix
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/acc_fixtures
+          cat > /tmp/acc_fixtures/t.c <<'EOF'
+          #include <stddef.h>
+          static const char *kBanner = "ZAppsDwarfBanner_Long_Enough";
+          __attribute__((noinline)) static int helper_calc(int a, int b) {
+              if (a > b) return a * 3 + 7;
+              return b - a + 1;
+          }
+          __attribute__((visibility("default"))) const char *entry_func(int x) {
+              int v = helper_calc(x, 12);
+              return (v & 1) ? kBanner : "SecondTargetString_XrefCheck";
+          }
+          __attribute__((visibility("default"))) float fp_mix(float a, float b, int n) {
+              float s = a * b + 1.5f;
+              double d = (double)n * 0.25 + (double)a;
+              double diff = d > (double)s ? d - (double)s : (double)s - d;
+              return (float)diff + (float)n;
+          }
+          __attribute__((visibility("default"))) int sum_loop(const int *a, int n) {
+              int s = 0;
+              for (int i = 0; i < n; i++) s += a[i];
+              return s;
+          }
+          EOF
+          cat > /tmp/acc_fixtures/t2.cpp <<'EOF'
+          namespace dwarftest {
+          class Counter {
+            int v_;
+          public:
+            explicit Counter(int v) : v_(v) {}
+            void increment(int d) { v_ += d; }
+            int get() const { return v_; }
+          };
+          }
+          extern "C" int dt_counter_demo2() {
+            dwarftest::Counter c(1);
+            c.increment(2);
+            return c.get();
+          }
+          EOF
+          F=/tmp/acc_fixtures
+          # Host gcc matrix (x86_64)
+          for opt in O0 O2 Os; do
+            gcc -g3 -$opt -fPIC -shared -o "$F/lib_x86_64_gcc_$opt.so" "$F/t.c"
+          done
+          gcc -g3 -O0 -gdwarf-4 -fPIC -shared -o "$F/lib_x86_64_gcc_dwarf4.so" "$F/t.c"
+          gcc -g3 -O0 -gz=zlib -fPIC -shared -o "$F/lib_x86_64_gcc_gz.so" "$F/t.c"
+          if command -v g++ >/dev/null 2>&1; then
+            g++ -g3 -O0 -fPIC -shared -nostdlib -o "$F/libspec_x86_64.so" "$F/t2.cpp"
+            g++ -g3 -O0 -gdwarf-4 -fPIC -shared -nostdlib -o "$F/libspec_x86_64_dwarf4.so" "$F/t2.cpp"
+            g++ -g3 -O0 -gz=zlib -fPIC -shared -nostdlib -o "$F/libspec_x86_64_gz.so" "$F/t2.cpp"
+          fi
+
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          clangxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          llvmstrip="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ -x "$clang" ]; then
+            A64="--target=aarch64-linux-android24"
+            for opt in O0 O2 Os; do
+              "$clang" $A64 -g3 -$opt -fPIC -shared -o "$F/lib_aarch64_$opt.so" "$F/t.c"
+            done
+            "$clang" $A64 -g3 -O2 -flto -fPIC -shared -o "$F/lib_aarch64_lto.so" "$F/t.c"
+            "$clang" $A64 -g3 -O0 -mbranch-protection=standard -fPIC -shared -o "$F/lib_aarch64_bp.so" "$F/t.c"
+            "$clang" $A64 -g3 -O2 -Wl,--pack-dyn-relocs=android -fPIC -shared -o "$F/lib_aarch64_androidreloc.so" "$F/t.c"
+            "$clang" $A64 -g3 -O0 -gz=zlib -fPIC -shared -o "$F/lib_aarch64_gz.so" "$F/t.c"
+            "$clang" $A64 -gdwarf-4 -g3 -O0 -gz=zlib -fPIC -shared -o "$F/lib_aarch64_dwarf4gz.so" "$F/t.c"
+            "$clang" $A64 -g3 -O0 -gsplit-dwarf -fPIC -shared -o "$F/lib_aarch64_splitdwarf.so" "$F/t.c"
+            cp "$F/lib_aarch64_O0.so" "$F/lib_aarch64_stripped.so"
+            "$llvmstrip" "$F/lib_aarch64_stripped.so"
+            for opt in O0 O2; do
+              "$clang" --target=armv7a-linux-androideabi24 -g3 -$opt -fPIC -shared -o "$F/lib_arm32_$opt.so" "$F/t.c"
+              "$clang" --target=armv7a-linux-androideabi24 -marm -g3 -$opt -fPIC -shared -o "$F/lib_arm32arm_$opt.so" "$F/t.c"
+            done
+            for opt in O0 O2; do
+              "$clang" --target=i686-linux-android24 -g3 -$opt -fPIC -shared -o "$F/lib_x86_$opt.so" "$F/t.c"
+              "$clang" --target=x86_64-linux-android24 -g3 -$opt -fPIC -shared -o "$F/lib_x86_64_clang_$opt.so" "$F/t.c"
+            done
+            "$clang" --target=mipsel-linux-gnu -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mipsel_O0.so" "$F/t.c"
+            "$clang" --target=mips-linux-gnu -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips_O0.so" "$F/t.c"
+            "$clang" --target=mips64el-linux-gnuabi64 -g3 -O0 -fPIC -shared -nostdlib -o "$F/lib_mips64_O0.so" "$F/t.c"
+          fi
+          if [ -x "$clangxx" ]; then
+            "$clangxx" --target=aarch64-linux-android24 -g3 -O0 -fPIC -shared -nostdlib -o "$F/libspec_aarch64.so" "$F/t2.cpp"
+            "$clangxx" --target=aarch64-linux-android24 -g3 -O0 -gz=zlib -fPIC -shared -nostdlib -o "$F/libspec_aarch64_gz.so" "$F/t2.cpp"
+          fi
+
+          # NDK sysroot libraries for every ABI
+          sysroot="$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
+          for abi in aarch64-linux-android arm-linux-androideabi i686-linux-android x86_64-linux-android; do
+            for lib in libc.so libm.so libdl.so; do
+              src="$sysroot/$abi/24/$lib"
+              [ -f "$src" ] && cp "$src" "$F/ndk_${abi%%-*}_$lib" || true
+            done
+          done
+          for so in $(find "$ndk" -name 'libc++_shared.so' 2>/dev/null | head -8); do
+            dir=$(basename "$(dirname "$(dirname "$so")")")
+            cp "$so" "$F/ndk_cxx_${dir}_libc++_shared.so" || true
+          done
+
+          # Runner system libraries
+          for lib in libstdc++.so.6 libc.so.6 libz.so.1 libsqlite3.so.0 libcrypto.so.3; do
+            src=$(find /usr/lib/x86_64-linux-gnu -maxdepth 1 -name "$lib" 2>/dev/null | head -1)
+            [ -n "$src" ] && cp "$src" "$F/sys_$lib" || true
+          done
+
+          # Rust cdylibs: default (v0) and legacy mangling
+          mkdir -p /tmp/rustfix
+          cat > /tmp/rustfix/lib.rs <<'EOF'
+          #[no_mangle]
+          pub extern "C" fn rust_anchor(x: i32) -> i32 { x * 3 + 1 }
+          pub fn rust_mangled_compute(input: &[i32]) -> i32 { input.iter().sum() }
+          pub struct Widget { pub v: i32 }
+          impl Widget {
+              pub fn doubled(&self) -> i32 { self.v * 2 }
+          }
+          EOF
+          rustc --crate-type cdylib -g -O1 -o "$F/librust_v0.so" /tmp/rustfix/lib.rs
+          rustc --crate-type cdylib -g -O1 -C symbol-mangling-version=legacy -o "$F/librust_legacy.so" /tmp/rustfix/lib.rs
+          ls -la "$F" | head -50
+
+      - name: Run accuracy comparison
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          L="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 .github/scripts/accuracy_compare.py \
+            --fixture-dir /tmp/acc_fixtures \
+            --bench-so "${BENCH_SO:-}" \
+            --elf-dump "$ELF_BIN" \
+            --disasm-bin "$DISASM_BIN" \
+            --pseudo-bin "$PSEUDO_BIN" \
+            --dwarf-bin "$DWARF_BIN" \
+            --readelf "$L/llvm-readelf" \
+            --objdump "$L/llvm-objdump" \
+            --dwarfdump "$L/llvm-dwarfdump" \
+            --cxxfilt "$L/llvm-cxxfilt" \
+            --strings "$L/llvm-strings" \
+            --baseline .github/baselines/accuracy.json \
+            --out accuracy-report.md \
+            --metrics-out accuracy-metrics.json
+          cat accuracy-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accuracy-report
+          path: |
+            accuracy-report.md
+            accuracy-metrics.json
+          if-no-files-found: warn

@@ -313,6 +313,14 @@ impl RelocTable {
         }
     }
 
+    pub fn entries(&self) -> &[(u64, u64)] {
+        &self.entries
+    }
+
+    pub fn got_imports(&self) -> &[(u64, u32)] {
+        &self.got_imports
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
