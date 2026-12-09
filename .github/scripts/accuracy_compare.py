@@ -185,12 +185,17 @@ def main():
                 r2_secs[r[0]] = {"addr": hx(r[1]), "size": hx(r[2]), "type_num": r[3], "flags": hx(r[4]), "off": hx(r[5])}
         sec_exact = 0
         sec_total = 0
+        sec_mismatch = []
         for name, o in oracle_secs.items():
             sec_total += 1
             r = r2_secs.get(name)
             if r and r["addr"] == o["addr"] and r["size"] == o["size"]:
                 sec_exact += 1
+            elif len(sec_mismatch) < 6:
+                sec_mismatch.append(f"{name}(oracle addr={o['addr']:#x} size={o['size']:#x}, r2sr={r})")
         M.put(label, "elf", "sections_recall", frac(sec_exact, sec_total))
+        if sec_mismatch:
+            report.append(f"- section mismatches ({label}): " + "; ".join(sec_mismatch))
 
         oracle_segs = set(parse_readelf_segments(seg_out))
         r2_seg_set = set()
@@ -211,7 +216,9 @@ def main():
         for r in dump_syms.get("SYM", []):
             if len(r) >= 6:
                 r2_by_va.setdefault(hx(r[0]), []).append(r)
-        oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"]]
+        # ARM mapping symbols ($a/$t/$d...) are synthetic mode markers, tracked
+        # by r2sr separately as arm_map entries, not as symbols.
+        oracle_live = [s for s in oracle_syms if s["va"] != 0 and s["name"] and not s["name"].startswith("$")]
         va_hit = sum(1 for s in oracle_live if s["va"] in r2_by_va)
         M.put(label, "symbols", "va_recall", frac(va_hit, len(oracle_live)))
         missing_syms = [f"{s['name']}@{s['va']:#x}({s['type']})" for s in oracle_live if s["va"] not in r2_by_va][:8]
@@ -348,17 +355,27 @@ def main():
         if first_exec:
             start = first_exec["addr"]
             stop = start + args.disasm_window
-            od = run([args.objdump, "-d", "--show-raw-insn", f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
+            od = run([args.objdump, "-d", f"--start-address={start:#x}", f"--stop-address={stop:#x}", path], timeout=900)
             ora_insns = {}
             for line in od.splitlines():
-                m = re.match(r"\s*([0-9a-f]+):\s+(?:[0-9a-f]{2} )+\s*(\S+)\s*(.*?)\s*$", line)
-                if m:
-                    addr = int(m.group(1), 16)
-                    mnem = m.group(2)
-                    ops = re.sub(r"<[^>]*>", "", m.group(3))
-                    ops = ops.split(";")[0].strip()
-                    ops = re.sub(r"\s+", " ", ops)
-                    ora_insns[addr] = (mnem, ops)
+                m = re.match(r"\s*([0-9a-f]+):\s+(.*)$", line)
+                if not m:
+                    continue
+                addr = int(m.group(1), 16)
+                toks = m.group(2).split()
+                # Consume raw byte tokens (even-length hex, up to 8 bytes);
+                # the first non-byte token is the mnemonic.
+                i = 0
+                while i < len(toks) and re.fullmatch(r"(?:[0-9a-f]{2}){1,8}", toks[i]):
+                    i += 1
+                if i >= len(toks):
+                    continue
+                mnem = toks[i]
+                ops = " ".join(toks[i + 1:])
+                ops = re.sub(r"<[^>]*>", "", ops)
+                ops = ops.split(";")[0].strip()
+                ops = re.sub(r"\s+", " ", ops)
+                ora_insns[addr] = (mnem, ops)
             dd_out = run([args.disasm_bin, path], timeout=900)
             r2_insns = {}
             for line in dd_out.splitlines():
