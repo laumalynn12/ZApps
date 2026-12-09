@@ -22,7 +22,7 @@ impl FunctionSource {
         }
     }
 
-    fn priority(self) -> u8 {
+    pub(super) fn priority(self) -> u8 {
         match self {
             FunctionSource::Symbol => 5,
             FunctionSource::Plt => 4,

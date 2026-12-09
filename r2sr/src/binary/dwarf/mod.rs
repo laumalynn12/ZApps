@@ -51,3 +51,4 @@ use forms::*;
 use lineprog::*;
 use ranges::*;
 use reader::*;
+use types::*;

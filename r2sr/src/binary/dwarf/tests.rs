@@ -1,4 +1,6 @@
 
+    use super::*;
+
     fn synthetic_v4() -> (DwarfSections<'static>, Vec<u8>, Vec<u8>, Vec<u8>) {
         // .debug_abbrev: CU(1) + subprogram(2)
         let mut abbrev: Vec<u8> = Vec::new();
