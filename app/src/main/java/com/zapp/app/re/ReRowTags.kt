@@ -1,5 +1,8 @@
 package com.zapp.app.re
 
+internal const val DISASM_CHUNK_INSNS = 160
+internal const val SCROLL_PREFETCH_THRESHOLD = 30
+
 internal const val TAG_EXEC_SECTION = 1
 internal const val TAG_DATA_SECTION = 2
 internal const val TAG_STRING = 3
