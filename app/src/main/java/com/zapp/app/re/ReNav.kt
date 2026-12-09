@@ -1,0 +1,190 @@
+package com.zapp.app.re
+
+import android.net.Uri
+import android.os.Handler
+import androidx.fragment.app.Fragment
+import com.zapp.app.databinding.FragmentReStudioBinding
+import java.util.concurrent.ExecutorService
+
+/** Disasm/xref navigation, nav-history buttons, and saved-state reopen. */
+class NavController(
+    private val fragment: Fragment,
+    private val worker: ExecutorService,
+    private val mainHandler: Handler,
+    private val getBinding: () -> FragmentReStudioBinding?,
+    private val hideKeyboard: () -> Unit,
+    private val removeSearchCallbacks: () -> Unit,
+    private val saveScrollCb: () -> Unit,
+    private val incQueryGeneration: () -> Unit,
+    private val getQueryGeneration: () -> Int,
+    private val setIsFetchingMore: (Boolean) -> Unit,
+    private val setLoadingCb: (Boolean) -> Unit,
+    private val applyChromeCb: () -> Unit,
+    private val restoreTabCb: () -> Unit,
+    private val invalidateCacheCb: (Tab) -> Unit,
+    private val refreshTabCb: () -> Unit,
+    private val restoreDisasmCb: (startVa: Long, highlightVa: Long, gen: Int, restoreCachedScroll: Boolean) -> Unit,
+    private val startTimer: (String) -> Unit,
+    private val stopTimer: () -> Unit,
+    private val updateHeaderCb: (String, LibrarySummary?, DwarfSummary?) -> Unit,
+) {
+    fun openPseudoFor(va: Long, label: String) {
+        if (va == 0L) return
+        ReStudioStore.isDisasmPseudoMode = true
+        navigateToDisasm(va, va, label, true)
+    }
+
+    fun openXrefsForTarget(targetVa: Long, label: String) {
+        hideKeyboard()
+        removeSearchCallbacks()
+        saveScrollCb()
+        val sameTarget = ReStudioStore.xrefTargetVa == targetVa && ReStudioStore.tabListCache[Tab.XREFS]?.xrefTargetVa == targetVa
+        ReStudioStore.xrefTargetVa = targetVa
+        ReStudioStore.xrefTargetLabel = label
+        incQueryGeneration()
+        setIsFetchingMore(false)
+        setLoadingCb(false)
+        ReStudioStore.currentTab = Tab.XREFS
+        applyChromeCb()
+        if (sameTarget || ReStudioStore.xrefHistoryCache.containsKey(targetVa)) {
+            restoreTabCb()
+        } else {
+            invalidateCacheCb(Tab.XREFS)
+            refreshTabCb()
+        }
+    }
+
+    fun navigateToDisasm(startVa: Long, highlightVa: Long, label: String, pushHistory: Boolean) {
+        if (startVa == 0L) return
+        hideKeyboard()
+        removeSearchCallbacks()
+        saveScrollCb()
+        val isBackForward = !pushHistory
+        if (pushHistory) {
+            while (ReStudioStore.navHistory.size > ReStudioStore.navIndex + 1) {
+                ReStudioStore.navHistory.removeAt(ReStudioStore.navHistory.lastIndex)
+            }
+            val top = ReStudioStore.navHistory.lastOrNull()
+            if (top == null || top.va != startVa || top.highlightVa != highlightVa) {
+                ReStudioStore.navHistory.add(NavSpot(startVa, highlightVa, label))
+                ReStudioStore.navIndex = ReStudioStore.navHistory.lastIndex
+            }
+        }
+        ReStudioStore.disasmStartVa = startVa
+        ReStudioStore.disasmHighlightVa = highlightVa
+        ReStudioStore.currentTab = Tab.DISASM
+        applyChromeCb()
+        updateNavButtonsUi()
+        incQueryGeneration()
+        restoreDisasmCb(startVa, highlightVa, getQueryGeneration(), restoreCachedScroll = isBackForward)
+    }
+
+    fun updateNavButtonsUi() {
+        val b = getBinding() ?: return
+        b.btnNavBack.alpha = if (ReStudioStore.navIndex > 0) 1f else 0.35f
+        b.btnNavForward.alpha = if (ReStudioStore.navIndex + 1 < ReStudioStore.navHistory.size) 1f else 0.35f
+    }
+
+
+    fun reopenFromSavedState(
+        cachedPath: String,
+        sourceUri: String,
+        apkEntry: ReLibraryLoader.ApkSoEntry?,
+        displayName: String,
+        restoredTab: Tab,
+        savedDisasmVa: Long,
+        savedDisasmHl: Long,
+        savedScope: Boolean,
+        savedXrefVa: Long,
+        savedXrefLabel: String,
+    ) {
+        val appCtx = fragment.context?.applicationContext
+        startTimer(displayName)
+        setLoadingCb(true)
+        val t0 = System.nanoTime()
+        worker.execute {
+            var opened: Result<ReSession> = if (cachedPath.isNotEmpty() && ReStudioStore.isDurableFilePath(cachedPath)) {
+                ReSession.open(displayName, cachedPath)
+            } else {
+                Result.failure(IllegalStateException("No cached path"))
+            }
+            if (opened.isFailure && sourceUri.isNotEmpty() && appCtx != null) {
+                val parsedUri = Uri.parse(sourceUri)
+                if (apkEntry != null) {
+                    val extracted = ReLibraryLoader.extractApkEntry(appCtx, parsedUri, apkEntry)
+                    val ready = extracted.getOrNull()
+                    if (ready != null) {
+                        opened = try {
+                            if (ready.pfd != null) {
+                                if (ready.mmapLen > 0L) {
+                                    ReSession.openFdRange(displayName, ready.cachedPath, ready.pfd.fd, ready.mmapOffset, ready.mmapLen)
+                                } else {
+                                    ReSession.openFd(displayName, ready.cachedPath, ready.pfd.fd)
+                                }
+                            } else {
+                                ReSession.open(displayName, ready.cachedPath)
+                            }
+                        } finally {
+                            runCatching { ready.pfd?.close() }
+                        }
+                    }
+                } else {
+                    val inspected = ReLibraryLoader.inspectPickedUri(appCtx, parsedUri).getOrNull()
+                    if (inspected is ReLibraryLoader.PickInspection.ReadyElf) {
+                        opened = try {
+                            if (inspected.pfd != null) {
+                                ReSession.openFd(displayName, inspected.cachedPath, inspected.pfd.fd)
+                            } else {
+                                ReSession.open(displayName, inspected.cachedPath)
+                            }
+                        } finally {
+                            runCatching { inspected.pfd?.close() }
+                        }
+                    }
+                }
+            }
+            val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
+            val newSession = opened.getOrNull()
+            val newSummary = newSession?.getSummary()
+            val newDwarf = newSession?.getDwarfSummary()
+            mainHandler.post {
+                opened.onSuccess { sess ->
+                    ReStudioStore.session = sess
+                    ReStudioStore.summary = newSummary
+                    lastOpenedCachedPath = if (ReStudioStore.isDurableFilePath(sess.filePath)) sess.filePath else ""
+                    lastOpenedDisplayName = sess.displayName
+                    ReStudioStore.lastSourceUri = sourceUri
+                    ReStudioStore.lastApkEntryPath = apkEntry?.zipEntryPath.orEmpty()
+                    ReStudioStore.lastApkEntryLabel = apkEntry?.displayLabel.orEmpty()
+                    ReStudioStore.lastApkEntrySize = apkEntry?.sizeBytes ?: 0L
+                    ReStudioStore.lastApkEntryZipMethod = apkEntry?.zipMethod ?: -1
+                    ReMcpController.attachSession(sess)
+                    lastLoadTimingBadge = String.format(Locale.US, "%.2fs (restored)", openMs / 1000.0)
+                    resetSessionViewState()
+                    if (savedDisasmVa != 0L) {
+                        disasmStartVa = savedDisasmVa
+                        disasmHighlightVa = if (savedDisasmHl != 0L) savedDisasmHl else savedDisasmVa
+                    }
+                    disasmScopeFunc = savedScope
+                    xrefTargetVa = savedXrefVa
+                    xrefTargetLabel = savedXrefLabel
+                    ReStudioStore.currentTab = restoredTab
+                    if (fragment.isAdded && getBinding() != null) {
+                        stopTimer()
+                        setLoadingCb(false)
+                        updateHeaderCb(sess.displayName, newSummary, newDwarf)
+                        applyChromeCb()
+                        restoreTabCb()
+                    }
+                }.onFailure {
+                    if (fragment.isAdded && getBinding() != null) {
+                        stopTimer()
+                        setLoadingCb(false)
+                        applyChromeCb()
+                        renderEmptyState()
+                    }
+                }
+            }
+        }
+    }
+}
