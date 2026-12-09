@@ -394,7 +394,7 @@ def main():
                 strip_at(m.group(1))
                 for ln in rel_out.splitlines()
                 if "JUMP_SLOT" in ln
-                for m in [re.search(r"JUMP_SLOT\s+[0-9a-f]+\s+(\S+)", ln)]
+                for m in [re.search(r"JUMP_SLOT\s+\S+\s+\S+\s+(\S+)", ln)]
                 if m
             }
             if jump_names:
