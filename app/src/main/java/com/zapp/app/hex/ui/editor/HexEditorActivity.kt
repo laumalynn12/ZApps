@@ -60,30 +60,43 @@ class HexEditorActivity : AppCompatActivity() {
     private var baseFileName = ""
     private val inspectorValues = ArrayList<TextView>()
 
-    // APK container mode: editing one lib extracted from an APK; Save repacks.
-    private var apkContainerFile: File? = null
-    private var copiedApkFile: File? = null
-    private var apkLibs: List<ApkLibScanner.LibEntry> = emptyList()
-    private var libraryChosen = false
-    private var apkEntryPath: String? = null
-    private var tempSoFile: File? = null
-    private var apkOverlay: View? = null
-    private var pendingInstallApk: File? = null
-    private var pendingInstallPkg: String? = null
-    private var packageReceiverRegistered = false
-
-    private val packageRemovedReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != Intent.ACTION_PACKAGE_REMOVED) return
-            val pkg = intent.data?.schemeSpecificPart ?: return
-            if (pkg != pendingInstallPkg) return
-            val apk = pendingInstallApk ?: return
-            pendingInstallApk = null
-            pendingInstallPkg = null
-            unregisterPackageReceiver()
-            ToolUiHelper.launchSystemInstaller(context, apk)
-        }
+    private val apkController: ApkHexController by lazy {
+        ApkHexController(
+            activity = this,
+            getBinding = { if (::binding.isInitialized) binding else null },
+            getDocument = { document },
+            setDocument = { document = it },
+            setBaseFileName = { baseFileName = it },
+            onLibraryOpened = {
+                binding.hexView.document = document
+                refreshTitle()
+                binding.hexView.refresh()
+                updateStatus()
+                updateUndoRedo()
+            },
+            onDocumentSaved = {
+                binding.hexView.refresh()
+                refreshTitle()
+                afterEdit()
+            },
+        )
     }
+
+    private val hexGenController: HexGenDialogController by lazy { HexGenDialogController(this) }
+
+    private val hexDropdowns: HexDropdowns by lazy {
+        HexDropdowns(this) { if (::binding.isInitialized) binding else null }
+    }
+
+    private fun showMenuDialog(icons: List<Int>, labels: List<String>, onPick: (Int) -> Unit) =
+        hexDropdowns.showMenuDialog(icons, labels, onPick)
+
+    private fun showListDialog(
+        title: String,
+        items: List<String>,
+        matchAnchorWidth: Boolean = false,
+        onPick: (String) -> Unit,
+    ) = hexDropdowns.showListDialog(title, items, matchAnchorWidth, onPick)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -101,7 +114,7 @@ class HexEditorActivity : AppCompatActivity() {
         if (openedName.endsWith(".apk", ignoreCase = true) ||
             uriPath.endsWith(".apk", ignoreCase = true)
         ) {
-            showApkOverlay("Reading APK libraries...")
+            apkController.showApkOverlay("Reading APK libraries...")
         }
         if (!openDocument(uri)) {
             toast("Cannot open file")
@@ -135,7 +148,7 @@ class HexEditorActivity : AppCompatActivity() {
         if (document?.writable != true) {
             toast("Opened read-only")
         }
-        maybeEnterApkMode(uri, baseFileName)
+        apkController.maybeEnterApkMode(uri, baseFileName)
         val openOffset = intent.getLongExtra(EXTRA_OFFSET, -1L)
         val openedDoc = document
         if (openOffset >= 0L && openedDoc != null && openedDoc.size > 0L) {
@@ -274,8 +287,8 @@ class HexEditorActivity : AppCompatActivity() {
             }
         }
         binding.btnSave.setOnClickListener {
-            if (apkContainerFile != null && tempSoFile != null && apkEntryPath != null) {
-                savePatchedApk()
+            if (apkController.isApkMode()) {
+                apkController.savePatchedApk()
                 return@setOnClickListener
             }
             try {
@@ -288,7 +301,7 @@ class HexEditorActivity : AppCompatActivity() {
             }
         }
         binding.btnMore.setOnClickListener { view ->
-            menuAnchor = view
+            hexDropdowns.menuAnchor = view
             showMainMenu()
         }
         binding.btnKeyboardMode.setOnClickListener {
@@ -297,7 +310,7 @@ class HexEditorActivity : AppCompatActivity() {
         }
         // Only the value segment is tappable; the highlight covers just that segment.
         binding.btnDataType.setOnClickListener {
-            menuAnchor = binding.rowDataType
+            hexDropdowns.menuAnchor = binding.rowDataType
             showListDialog("Data type", HexFormat.searchTypes, matchAnchorWidth = true) { chosen ->
                 searchType = chosen
                 binding.tvDataType.text = chosen
@@ -353,11 +366,8 @@ class HexEditorActivity : AppCompatActivity() {
         binding.tvFileName.text = if (document?.dirty == true) baseFileName + " *" else baseFileName
     }
 
-    // Anchor for dropdown menus; they open next to the tapped button, not centered.
-    private var menuAnchor: View? = null
-
     private fun showMainMenu() {
-        val apkMode = apkContainerFile != null
+        val apkMode = apkController.isApkMode()
         val icons = ArrayList<Int>().apply {
             add(R.drawable.ic_search)
             add(R.drawable.ic_eye)
@@ -385,9 +395,9 @@ class HexEditorActivity : AppCompatActivity() {
                 }
                 2 -> showGotoDialog()
                 3 -> showPasteMenu()
-                4 -> showHexGenDialog()
+                4 -> hexGenController.show()
                 else -> if (apkMode && index == labels.lastIndex - 1) {
-                    showApkLibraryDialog()
+                    apkController.showApkLibraryDialog()
                 } else {
                     requestExit()
                 }
@@ -396,431 +406,6 @@ class HexEditorActivity : AppCompatActivity() {
     }
 
     // ---- APK container mode ----
-
-    private fun showApkOverlay(text: String) {
-        hideApkOverlay()
-        val container = FrameLayout(this)
-        container.setBackgroundColor(ContextCompat.getColor(this, R.color.grid_bg))
-        val label = TextView(this)
-        label.text = text
-        label.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        label.gravity = Gravity.CENTER
-        container.addView(
-            label,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        (window.decorView as? ViewGroup)?.addView(
-            container,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        apkOverlay = container
-    }
-
-    private fun hideApkOverlay() {
-        apkOverlay?.let { overlay -> (overlay.parent as? ViewGroup)?.removeView(overlay) }
-        apkOverlay = null
-    }
-
-    private fun maybeEnterApkMode(uri: Uri, displayName: String) {
-        val pathName = uri.path ?: ""
-        val isApk = displayName.endsWith(".apk", ignoreCase = true) ||
-            pathName.endsWith(".apk", ignoreCase = true)
-        if (!isApk) return
-        Thread {
-            val apkFile = resolveApkFile(uri)
-            if (apkFile == null) {
-                runOnUiThread {
-                    hideApkOverlay()
-                    toast("Cannot read APK")
-                }
-                return@Thread
-            }
-            val libs = try {
-                ApkLibScanner.listLibs(apkFile)
-            } catch (_: Exception) {
-                emptyList()
-            }
-            runOnUiThread {
-                hideApkOverlay()
-                if (libs.isEmpty()) {
-                    toast("No native libraries in this APK")
-                    return@runOnUiThread
-                }
-                apkContainerFile = apkFile
-                apkLibs = libs
-                showApkLibraryDialog()
-            }
-        }.start()
-    }
-
-    private fun resolveApkFile(uri: Uri): File? {
-        if (uri.scheme == "file") {
-            val file = File(uri.path ?: return null)
-            return if (file.canRead()) file else null
-        }
-        return try {
-            val tmp = File(cacheDir, "hex_src_${System.currentTimeMillis()}.apk")
-            val input = contentResolver.openInputStream(uri) ?: return null
-            input.use { stream -> tmp.outputStream().use { out -> stream.copyTo(out) } }
-            if (tmp.length() > 0L) {
-                copiedApkFile = tmp
-                tmp
-            } else {
-                tmp.delete()
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun showApkLibraryDialog() {
-        val libs = apkLibs
-        if (libs.isEmpty()) return
-        val container = LinearLayout(this)
-        container.orientation = LinearLayout.VERTICAL
-        container.setBackgroundResource(R.drawable.bg_dialog)
-        container.setPadding(dp(16), dp(18), dp(16), dp(12))
-
-        val titleView = TextView(this)
-        titleView.text = "Select a library"
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-        titleView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        titleView.setTypeface(titleView.typeface, android.graphics.Typeface.BOLD)
-        container.addView(titleView)
-
-        val subView = TextView(this)
-        subView.text = apkContainerFile?.name ?: ""
-        subView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        subView.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-        subView.setPadding(0, dp(2), 0, dp(6))
-        container.addView(subView)
-
-        val scroller = ScrollView(this)
-        val listLayout = LinearLayout(this)
-        listLayout.orientation = LinearLayout.VERTICAL
-        scroller.addView(listLayout)
-        scroller.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            (resources.displayMetrics.heightPixels * 0.55).toInt(),
-        )
-        container.addView(scroller)
-
-        val dialog = AlertDialog.Builder(this).setView(container).create()
-        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        dialog.setOnDismissListener {
-            if (!libraryChosen && tempSoFile == null) finish()
-        }
-
-        var lastAbi: String? = null
-        for (lib in libs) {
-            if (lib.abi != lastAbi) {
-                lastAbi = lib.abi
-                val header = TextView(this)
-                header.text = lib.abi
-                header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                header.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-                header.setTypeface(header.typeface, android.graphics.Typeface.BOLD)
-                header.setPadding(dp(4), dp(12), dp(4), dp(4))
-                listLayout.addView(header)
-            }
-            val row = LinearLayout(this)
-            row.orientation = LinearLayout.HORIZONTAL
-            row.gravity = Gravity.CENTER_VERTICAL
-            row.setPadding(dp(8), dp(10), dp(8), dp(10))
-            val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
-            row.background = ContextCompat.getDrawable(this, out.resourceId)
-
-            val texts = LinearLayout(this)
-            texts.orientation = LinearLayout.VERTICAL
-            texts.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            val nameView = TextView(this)
-            nameView.text = lib.name
-            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            nameView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            nameView.typeface = android.graphics.Typeface.MONOSPACE
-            nameView.maxLines = 1
-            nameView.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-            val metaView = TextView(this)
-            metaView.text = SplitSelector.formatSize(lib.size)
-            metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            metaView.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            texts.addView(nameView)
-            texts.addView(metaView)
-            row.addView(texts)
-
-            val chevron = TextView(this)
-            chevron.text = "›"
-            chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            chevron.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            row.addView(chevron)
-
-            row.setOnClickListener {
-                if (document?.dirty == true) {
-                    toast("Unsaved changes - save first")
-                    dialog.dismiss()
-                    return@setOnClickListener
-                }
-                libraryChosen = true
-                dialog.dismiss()
-                openLibraryEntry(lib)
-            }
-            listLayout.addView(row)
-
-            val divider = View(this)
-            divider.setBackgroundColor(ContextCompat.getColor(this, R.color.divider))
-            divider.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
-            )
-            listLayout.addView(divider)
-        }
-        dialog.show()
-        dialog.window?.attributes = dialog.window?.attributes?.apply { dimAmount = 0.65f }
-    }
-
-    private fun openLibraryEntry(lib: ApkLibScanner.LibEntry) {
-        val apk = apkContainerFile ?: return
-        showApkOverlay("Extracting ${lib.name}...")
-        Thread {
-            try {
-                val tmp = File(cacheDir, "hex_lib_${System.currentTimeMillis()}.so")
-                ApkLibScanner.extract(apk, lib.path, tmp)
-                runOnUiThread {
-                    hideApkOverlay()
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    tempSoFile?.delete()
-                    tempSoFile = tmp
-                    apkEntryPath = lib.path
-                    document?.close()
-                    document = HexDocument(FileByteSource(tmp), tmp.canWrite())
-                    binding.hexView.document = document
-                    baseFileName = "${apk.name} · ${lib.name}"
-                    refreshTitle()
-                    binding.hexView.refresh()
-                    updateStatus()
-                    updateUndoRedo()
-                }
-            } catch (_: Exception) {
-                runOnUiThread {
-                    hideApkOverlay()
-                    toast("Cannot extract library")
-                }
-            }
-        }.start()
-    }
-
-    private fun savePatchedApk() {
-        val apk = apkContainerFile ?: return
-        val entryPath = apkEntryPath ?: return
-        val soFile = tempSoFile ?: return
-        try {
-            document?.save()
-        } catch (_: Exception) {
-            toast("Save failed")
-            return
-        }
-        binding.btnSave.isEnabled = false
-        toast("Repacking APK...")
-        Thread {
-            try {
-                val keystoreId = AntiSplitConfig(this).activeKeystoreId
-                @Suppress("DEPRECATION")
-                val outDir = File(Environment.getExternalStorageDirectory(), "ZApp/HexPatch")
-                outDir.mkdirs()
-                val base = apk.name.removeSuffix(".apk").removeSuffix(".APK")
-                val out = File(outDir, "${base}_patched.apk")
-                ApkRepacker.repackReplaceLib(this, apk, entryPath, soFile, out, keystoreId) { }
-                runOnUiThread {
-                    binding.btnSave.isEnabled = true
-                    binding.hexView.refresh()
-                    refreshTitle()
-                    afterEdit()
-                    onRepackSuccess(out, keystoreId)
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    binding.btnSave.isEnabled = true
-                    toast("Repack failed: ${e.message ?: "unknown error"}")
-                }
-            }
-        }.start()
-    }
-
-    private fun onRepackSuccess(outputApk: File, keystoreId: String) {
-        val pm = packageManager
-        val pkg = try {
-            pm.getPackageArchiveInfo(outputApk.absolutePath, 0)?.packageName
-        } catch (_: Exception) {
-            null
-        }
-        if (pkg.isNullOrBlank()) {
-            toast("Patched APK saved: ${outputApk.name}")
-            return
-        }
-        val flags = if (Build.VERSION.SDK_INT >= 28) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
-        }
-        val installed = try {
-            pm.getPackageInfo(pkg, flags)
-        } catch (_: Exception) {
-            null
-        }
-        if (installed == null) {
-            toast("Patched APK saved: ${outputApk.name}")
-            ToolUiHelper.launchSystemInstaller(this, outputApk)
-            return
-        }
-        val installedSha = installedCertSha256(installed)
-        val activeSha = ApkSigningHelper.certificateSha256(this, keystoreId)
-        if (installedSha != null && activeSha != null && installedSha.equals(activeSha, ignoreCase = true)) {
-            toast("Patched APK saved: ${outputApk.name}")
-            ToolUiHelper.launchSystemInstaller(this, outputApk)
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Different signing key")
-            .setMessage(
-                "$pkg is already installed with a different signing key. " +
-                    "Uninstall it first, then install the patched APK?"
-            )
-            .setPositiveButton("Uninstall & install") { _, _ ->
-                pendingInstallApk = outputApk
-                pendingInstallPkg = pkg
-                registerPackageReceiver()
-                try {
-                    startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
-                } catch (_: Exception) {
-                    pendingInstallApk = null
-                    pendingInstallPkg = null
-                    unregisterPackageReceiver()
-                    toast("Cannot open uninstall screen")
-                }
-            }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
-    private fun installedCertSha256(info: PackageInfo): String? {
-        val certBytes = try {
-            if (Build.VERSION.SDK_INT >= 28) {
-                info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
-            } else {
-                @Suppress("DEPRECATION") info.signatures?.firstOrNull()?.toByteArray()
-            }
-        } catch (_: Exception) {
-            null
-        } ?: return null
-        return ApkSigningHelper.sha256Hex(certBytes)
-    }
-
-    private fun registerPackageReceiver() {
-        if (packageReceiverRegistered) return
-        val filter = IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply {
-            addDataScheme("package")
-        }
-        registerReceiver(packageRemovedReceiver, filter)
-        packageReceiverRegistered = true
-    }
-
-    private fun unregisterPackageReceiver() {
-        if (!packageReceiverRegistered) return
-        try {
-            unregisterReceiver(packageRemovedReceiver)
-        } catch (_: Exception) {
-        }
-        packageReceiverRegistered = false
-    }
-
-    private fun showHexGenDialog() {
-        val genBinding = DialogHexGenBinding.inflate(layoutInflater)
-        val dialog = AlertDialog.Builder(this)
-            .setView(genBinding.root)
-            .create()
-        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-
-        val kinds = HexGen.Kind.values()
-        genBinding.spKind.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            HexGen.kindLabels(),
-        )
-
-        fun currentArch(): HexGen.Arch =
-            if (genBinding.rbArmv7.isChecked) HexGen.Arch.ARMV7 else HexGen.Arch.ARM64
-
-        fun currentKind(): HexGen.Kind = kinds[genBinding.spKind.selectedItemPosition.coerceIn(0, kinds.lastIndex)]
-
-        fun runGenerate() {
-            val kind = currentKind()
-            val result = HexGen.generate(
-                currentArch(),
-                kind,
-                genBinding.etValue.text.toString(),
-                genBinding.rbTrue.isChecked,
-            )
-            genBinding.tvResult.text = result ?: "Invalid value"
-            genBinding.tvResult.tag = result
-        }
-
-        fun applyKindVisibility() {
-            val kind = currentKind()
-            when (kind) {
-                HexGen.Kind.BOOL -> {
-                    genBinding.etValue.visibility = View.GONE
-                    genBinding.rgBool.visibility = View.VISIBLE
-                    genBinding.btnGenerate.visibility = View.VISIBLE
-                }
-                HexGen.Kind.NOP, HexGen.Kind.RET -> {
-                    genBinding.etValue.visibility = View.GONE
-                    genBinding.rgBool.visibility = View.GONE
-                    genBinding.btnGenerate.visibility = View.GONE
-                    runGenerate()
-                }
-                else -> {
-                    genBinding.etValue.visibility = View.VISIBLE
-                    genBinding.rgBool.visibility = View.GONE
-                    genBinding.btnGenerate.visibility = View.VISIBLE
-                }
-            }
-        }
-
-        genBinding.spKind.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                applyKindVisibility()
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-        genBinding.rgArch.setOnCheckedChangeListener { _, _ ->
-            if (currentKind() == HexGen.Kind.NOP || currentKind() == HexGen.Kind.RET) runGenerate()
-        }
-        genBinding.btnGenerate.setOnClickListener { runGenerate() }
-        genBinding.btnGenCopy.setOnClickListener {
-            val result = genBinding.tvResult.tag as? String
-            if (result.isNullOrEmpty()) {
-                Toast.makeText(this, "Nothing to copy - generate first", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("hex", result))
-            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
-        }
-        genBinding.btnGenClose.setOnClickListener { dialog.dismiss() }
-
-        applyKindVisibility()
-        dialog.show()
-    }
-
     private fun showPasteMenu() {
         val labels = listOf(
             "Paste from Hex Text",
@@ -959,109 +544,6 @@ class HexEditorActivity : AppCompatActivity() {
         inspectorValues[9].text = buffer.getDouble(0).toString()
     }
 
-    private fun showMenuDialog(icons: List<Int>, labels: List<String>, onPick: (Int) -> Unit) {
-        val container = LinearLayout(this)
-        container.orientation = LinearLayout.VERTICAL
-        container.setBackgroundResource(R.drawable.bg_dialog)
-        container.setPadding(dp(8), dp(8), dp(8), dp(8))
-        val popup = dropdownPopup(container)
-        var i = 0
-        while (i < labels.size) {
-            val index = i
-            val rowLayout = LinearLayout(this)
-            rowLayout.orientation = LinearLayout.HORIZONTAL
-            rowLayout.gravity = Gravity.CENTER_VERTICAL
-            rowLayout.setPadding(dp(12), dp(11), dp(12), dp(11))
-            val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
-            rowLayout.setBackgroundResource(out.resourceId)
-            val iconView = ImageView(this)
-            iconView.setImageResource(icons[i])
-            val iconParams = LinearLayout.LayoutParams(dp(24), dp(24))
-            iconView.layoutParams = iconParams
-            val textView = TextView(this)
-            textView.text = labels[i]
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            textView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            val textParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            textParams.marginStart = dp(16)
-            textView.layoutParams = textParams
-            rowLayout.addView(iconView)
-            rowLayout.addView(textView)
-            rowLayout.setOnClickListener {
-                popup.dismiss()
-                onPick(index)
-            }
-            container.addView(rowLayout)
-            i++
-        }
-        showDropdown(popup, container)
-    }
-
-    private fun showListDialog(title: String, items: List<String>, matchAnchorWidth: Boolean = false, onPick: (String) -> Unit) {
-        val container = LinearLayout(this)
-        container.orientation = LinearLayout.VERTICAL
-        container.setBackgroundResource(R.drawable.bg_dialog)
-        container.setPadding(dp(10), dp(12), dp(10), dp(12))
-        val titleView = TextView(this)
-        titleView.text = title
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        titleView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        titleView.setPadding(dp(12), dp(2), dp(12), dp(8))
-        container.addView(titleView)
-        // Long lists scroll inside a capped dropdown instead of filling the screen.
-        val listLayout = LinearLayout(this)
-        listLayout.orientation = LinearLayout.VERTICAL
-        val scroller = ScrollView(this)
-        scroller.addView(listLayout)
-        if (items.size > 6) {
-            scroller.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(264)
-            )
-        }
-        container.addView(scroller)
-        val popup = dropdownPopup(container)
-        for (item in items) {
-            val textView = TextView(this)
-            textView.text = item
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            textView.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-            textView.setPadding(dp(12), dp(11), dp(12), dp(11))
-            val out = TypedValue()
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
-            textView.setBackgroundResource(out.resourceId)
-            textView.setOnClickListener {
-                popup.dismiss()
-                onPick(item)
-            }
-            listLayout.addView(textView)
-        }
-        showDropdown(popup, container, matchAnchorWidth)
-    }
-
-    private fun dropdownPopup(content: View): PopupWindow {
-        val popup = PopupWindow(content, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, true)
-        popup.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        popup.elevation = dp(8).toFloat()
-        return popup
-    }
-
-    // Right-aligns the dropdown under its anchor, like an overflow menu.
-    private fun showDropdown(popup: PopupWindow, content: View, matchAnchorWidth: Boolean = false) {
-        val anchor = menuAnchor ?: binding.btnMore
-        if (matchAnchorWidth) {
-            popup.width = anchor.width
-            popup.showAsDropDown(anchor, 0, dp(4))
-        } else {
-            content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            val xOffset = anchor.width - content.measuredWidth
-            popup.showAsDropDown(anchor, xOffset, dp(4))
-        }
-    }
-
     private fun requestExit() {
         if (document?.dirty == true) {
             AlertDialog.Builder(this)
@@ -1112,11 +594,8 @@ class HexEditorActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        hideApkOverlay()
-        unregisterPackageReceiver()
+        apkController.onDestroy()
         document?.close()
-        tempSoFile?.delete()
-        copiedApkFile?.delete()
         super.onDestroy()
     }
 
