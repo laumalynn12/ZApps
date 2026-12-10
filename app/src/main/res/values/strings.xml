@@ -42,6 +42,21 @@
     <string name="terminal_theme_preset_applied">Preset %1$s applied.</string>
     <string name="terminal_theme_toggle_on">%1$s enabled for new sessions.</string>
     <string name="terminal_theme_toggle_off">%1$s disabled for new sessions.</string>
+    <string name="terminal_tab_files">Files</string>
+    <string name="terminal_files_up">Up</string>
+    <string name="terminal_files_refresh">Refresh</string>
+    <string name="terminal_files_no_distro">Install a distro in Settings first.</string>
+    <string name="terminal_files_empty">Empty folder.</string>
+    <string name="terminal_files_folder">Folder</string>
+    <string name="terminal_files_file">File</string>
+    <string name="terminal_files_path_label">Path</string>
+    <string name="terminal_files_type">Type</string>
+    <string name="terminal_files_link">Link</string>
+    <string name="terminal_files_size">Size</string>
+    <string name="terminal_files_modified">Modified</string>
+    <string name="terminal_files_copy_path">Copy path</string>
+    <string name="terminal_files_cd">cd in terminal</string>
+    <string name="terminal_files_ls">Show in terminal</string>
     <string name="terminal_starting">Starting terminal…</string>
     <string name="terminal_create_failed">Could not start a terminal session.</string>
 </resources>

@@ -79,6 +79,16 @@ class TerminalFragment : Fragment() {
         )
     }
 
+    private val filesController: FilesTabController by lazy {
+        FilesTabController(
+            fragment = this,
+            scope = lifecycleScope,
+            getBinding = { binding },
+            getCurrentSession = { currentSession() },
+            runCommand = { runInCurrentSession(it) },
+        )
+    }
+
     private val notificationLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) service?.refreshNotification()
@@ -492,6 +502,8 @@ class TerminalFragment : Fragment() {
         b.tabSessions.setOnClickListener { selectDrawerTab(TAB_SESSIONS) }
         b.tabTools.setOnClickListener { selectDrawerTab(TAB_TOOLS) }
         b.tabTheme.setOnClickListener { selectDrawerTab(TAB_THEME) }
+        b.tabFiles.setOnClickListener { selectDrawerTab(TAB_FILES) }
+        filesController.setup()
         b.btnDrawerNewSession.setOnClickListener {
             closeRightDrawer()
             newSession()
@@ -516,7 +528,8 @@ class TerminalFragment : Fragment() {
         b.panelSessions.visibility = if (tab == TAB_SESSIONS) View.VISIBLE else View.GONE
         b.panelTools.visibility = if (tab == TAB_TOOLS) View.VISIBLE else View.GONE
         b.panelTheme.visibility = if (tab == TAB_THEME) View.VISIBLE else View.GONE
-        val tabs = listOf(b.tabSessions, b.tabTools, b.tabTheme)
+        b.panelFiles.visibility = if (tab == TAB_FILES) View.VISIBLE else View.GONE
+        val tabs = listOf(b.tabSessions, b.tabTools, b.tabTheme, b.tabFiles)
         tabs.forEachIndexed { index, view ->
             val active = index == tab
             view.setBackgroundResource(
@@ -532,6 +545,7 @@ class TerminalFragment : Fragment() {
         when (tab) {
             TAB_TOOLS -> refreshAiTools()
             TAB_THEME -> themeController.refreshTheme()
+            TAB_FILES -> filesController.refresh()
             else -> refreshSessionList()
         }
     }
@@ -707,6 +721,7 @@ class TerminalFragment : Fragment() {
         private const val TAB_SESSIONS = 0
         private const val TAB_TOOLS = 1
         private const val TAB_THEME = 2
+        private const val TAB_FILES = 3
         private const val MENU_COPY_ALL = 1
         private const val MENU_SHARE_TRANSCRIPT = 2
 

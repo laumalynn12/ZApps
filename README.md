@@ -31,7 +31,10 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
     (OpenCode, Claude Code, Google Antigravity, Hermes Agent, Codex —
     install in the current session, open installed tools in a new
     session), Theme (terminal color palettes, Starship prompt presets,
-    zsh autosuggestion + syntax highlighting toggle).
+    zsh autosuggestion + syntax highlighting toggle), Files (read-only
+    browser for the current session's distro rootfs; guest symlinks
+    resolve inside the rootfs, tap a folder to enter it, long-press for
+    details with copy-path / `cd` / `ls -l` in the terminal).
   - Install commands run hidden behind an "Installing …" line and clear
     the screen on success.
   - Files app / MT Manager access via one SAF root `ZApp/` with a folder
