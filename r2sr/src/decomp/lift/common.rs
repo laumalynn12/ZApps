@@ -40,7 +40,7 @@ where
                             Arch::Arm => i.arm_regs_written & 1 != 0,
                             Arch::X86_64 | Arch::X86 => i.x86_regs_written & 1 != 0,
                             Arch::Mips32 | Arch::Mips64 => {
-                                mips_reg_masks(i).1 & (1u32 << 2) != 0
+                                super::mips::mips_reg_masks(i).1 & (1u32 << 2) != 0
                             }
                             _ => false,
                         }) =>
