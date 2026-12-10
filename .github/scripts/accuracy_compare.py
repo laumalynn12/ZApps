@@ -69,7 +69,7 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
     s = re.sub(r"\s+#\s+.*$", "", s)  # trailing target/shuffle annotation
     if mnem in ("movsb", "movsw", "movsl", "movsq", "stosb", "stosw", "stosl", "stosq",
                 "lodsb", "lodsw", "lodsl", "lodsq", "scasb", "scasw", "scasl", "scasq",
-                "cmpsb", "cmpsw", "cmpsl", "cmpsq"):
+                "cmpsb", "cmpsw", "cmpsl", "cmpsq", "rep", "repz", "repe", "repne"):
         # Implicit/default segment on string ops is presentational only;
         # explicit segment overrides elsewhere are semantic and kept.
         s = re.sub(r"\b(?:es|cs|ss|ds|fs|gs):(?=\[)", "", s)
@@ -96,7 +96,9 @@ def norm_ops(s, mips=False, mnem="", mips_hex=False):
         return str(v - 18446744073709551616) if v >= 9223372036854775808 else m.group(0)
 
     s = re.sub(r"(?<![0-9a-z_-])(\d+)(?![0-9a-z_])", signed64, s)
-    if mnem in ("cmp", "add", "sub", "and", "or", "xor"):
+    if mnem in ("cmp", "add", "sub", "and", "or", "xor") or (
+        mnem == "mov" and "[" in s.split(", ", 1)[0]
+    ):
 
         def signed8(m):
             v = int(m.group(1))
@@ -549,6 +551,7 @@ def main():
 
             def parse_objdump(text):
                 insns = {}
+                pending_prefix_va = None
                 for line in text.splitlines():
                     m = re.match(r"\s*([0-9a-f]+):\s+(.*)$", line)
                     if not m:
@@ -575,7 +578,13 @@ def main():
                         continue  # data directives, not instructions
                     ops = norm_ops(" ".join(toks[i + 1:]), mips=("mips" in label), mnem=toks[i], mips_hex=("mips" in label))
                     if toks[i] in ("rep", "repz", "repe", "repne", "lock") and not ops:
-                        continue  # bare prefix continuation line, not an instruction
+                        # Bare prefix continuation line: llvm-objdump puts
+                        # the real mnemonic on the next line at addr+1.
+                        pending_prefix_va = addr
+                        continue
+                    if pending_prefix_va is not None and addr == pending_prefix_va + 1:
+                        addr = pending_prefix_va
+                    pending_prefix_va = None
                     insns[addr] = canon_insn(toks[i], ops)
                 return insns
 
@@ -678,8 +687,18 @@ def main():
         fn_count = pseudo_out.count("<<<FUNC")
         M.put(label, "pseudo", "asm_fallback_rate", frac(asm_count, max(fn_count, 1)))
         if asm_count:
-            samples = sorted({ln.strip()[:110] for ln in pseudo_out.splitlines() if 'asm("' in ln})[:4]
-            for smp in samples:
+            cur_func = ""
+            asm_samples = []
+            samples_seen = set()
+            for ln in pseudo_out.splitlines():
+                if ln.startswith("<<<FUNC"):
+                    cur_func = ln.strip()[:60]
+                if 'asm("' in ln:
+                    key = ln.strip()[:110]
+                    if key not in samples_seen:
+                        samples_seen.add(key)
+                        asm_samples.append(f"{cur_func} :: {key}")
+            for smp in asm_samples[:10]:
                 report.append(f"- asm sample ({label}): {smp}")
         if is_g_fixture and label.endswith(".so") and "libspec" not in label:
             entry_vas = [s["va"] for s in oracle_syms if s["name"] == "entry_func"]

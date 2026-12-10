@@ -904,6 +904,27 @@ where
                     }
                 }
             }
+            "clc" => {
+                *last_cmp = None;
+                return;
+            }
+            "bswap" if ops.len() >= 1 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        dst,
+                        dbits,
+                        Expr::Call {
+                            target_va: None,
+                            target: "bswap".to_string(),
+                            args: vec![Expr::Reg { reg: dst, bits: dbits }],
+                        },
+                        ValType::from_bits(dbits, false),
+                    );
+                    return;
+                }
+            }
             "bsf" | "bsr" | "tzcnt" | "lzcnt" | "popcnt" if ops.len() >= 2 => {
                 if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
                     let src = x86_operand_expr(ops[1], regs_read)
