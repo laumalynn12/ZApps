@@ -308,6 +308,19 @@ pub fn jni_disasm_window(
     to_jstring(&mut env, &text)
 }
 
+pub fn jni_read_bytes(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    va: jlong,
+    len: jint,
+) -> jstring {
+    let text = with_session(handle, String::new(), |s| {
+        s.read_bytes_text(va as u64, len.clamp(1, 4096) as usize)
+    });
+    to_jstring(&mut env, &text)
+}
+
 pub fn jni_offset_to_va(_env: JNIEnv, _cls: JClass, handle: jlong, file_offset: jlong) -> jlong {
     if file_offset < 0 {
         return -1;

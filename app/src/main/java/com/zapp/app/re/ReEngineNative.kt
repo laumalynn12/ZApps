@@ -71,6 +71,9 @@ object ReEngineNative {
     external fun nativeLookupDwarfLine(handle: Long, targetVa: Long): String
 
     @JvmStatic
+    external fun nativeReadBytes(handle: Long, va: Long, len: Int): String
+
+    @JvmStatic
     external fun nativeDecompileFunction(handle: Long, targetVa: Long, flags: Int): String
 
     @JvmStatic
@@ -173,6 +176,12 @@ class ReSession private constructor(
     fun lookupDwarfLine(targetVa: Long): DwarfLine? = lock.read {
         if (!isOpen) return null
         ReTsvParser.parseDwarfLine(ReEngineNative.nativeLookupDwarfLine(handle, targetVa))
+    }
+
+    /** Raw hex dump text at [va] (already formatted by the native side). */
+    fun readBytes(va: Long, len: Int): String = lock.read {
+        if (!isOpen) return ""
+        ReEngineNative.nativeReadBytes(handle, va, len)
     }
 
     fun decompileFunction(targetVa: Long, flags: Int = 0): Result<String> = lock.read {

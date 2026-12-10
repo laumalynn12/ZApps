@@ -72,6 +72,15 @@ object ReMcpToolDefinitions {
             required = listOf("start_va"),
         ),
         toolSchema(
+            name = "read_bytes",
+            desc = "Read raw bytes at a VA as a hex dump (16 bytes/line with ASCII side column). Use to inspect data structures, tables, and relocation slots that disassembly cannot show.",
+            props = mapOf(
+                "va" to mapOf("type" to "string", "description" to "Virtual address in hex (e.g. 0x12340)"),
+                "len" to mapOf("type" to "integer", "description" to "Number of bytes 1..1024 (default 64)"),
+            ),
+            required = listOf("va"),
+        ),
+        toolSchema(
             name = "inspect_cfg",
             desc = "Build lazy per-function CFG (basic blocks, conditional/loop/tail-call edges, and resolved switch tables).",
             props = mapOf(

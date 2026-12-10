@@ -338,6 +338,17 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeDisasmWindow(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeReadBytes(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    va: jlong,
+    len: jint,
+) -> jstring {
+    r2sr::jni::jni_read_bytes(env, cls, handle, va, len)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa(
     env: JNIEnv,
     cls: JClass,

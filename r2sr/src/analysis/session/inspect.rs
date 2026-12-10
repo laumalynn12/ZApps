@@ -395,4 +395,39 @@ impl AnalysisSession {
         }
         out
     }
+
+    /// Raw bytes at a VA as a hex dump (16 bytes/line with ASCII side
+    /// column). Length is clamped to 1..=4096 and to the mapped range.
+    pub fn read_bytes_text(&self, va: u64, len: usize) -> String {
+        let len = len.clamp(1, 4096);
+        let Some(off) = self.elf.va_to_offset(va) else {
+            return format!("No bytes at {va:#x}: address is not mapped in any segment\n");
+        };
+        let end = off.saturating_add(len).min(self.mmap.len());
+        if end <= off {
+            return format!("No bytes at {va:#x}: outside the mapped file range\n");
+        }
+        let bytes = &self.mmap[off..end];
+        let mut out = String::new();
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            let addr = va.wrapping_add((i * 16) as u64);
+            out.push_str(&format!("{addr:#010x}  "));
+            for b in chunk {
+                out.push_str(&format!("{b:02x} "));
+            }
+            for _ in chunk.len()..16 {
+                out.push_str("   ");
+            }
+            out.push_str(" |");
+            for &b in chunk {
+                out.push(if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                });
+            }
+            out.push_str("|\n");
+        }
+        out
+    }
 }

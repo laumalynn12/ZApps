@@ -15,7 +15,8 @@ Android app in Kotlin. App icon: the Z logo (GTA VI Vice Neon palette).
   for AArch64, ARM32/Thumb, x86-64/x86, and MIPS; DWARF debug info including
   zlib/zstd-compressed and split (`.dwo`) sections; disassembly and pseudo-code
   accuracy measured against LLVM tools in the manual `accuracy` workflow and
-  against radare2 in the manual `r2-compare` workflow).
+  against radare2 in the manual `r2-compare` workflow; the built-in MCP server
+  exposes the session to external tools, including raw byte reads at any VA).
 - Terminal: proot Linux distros on a non-root phone, Termux terminal
   view/emulator, PTY ported to Rust inside `libTools.so` (no separate
   `libtermux.so`).

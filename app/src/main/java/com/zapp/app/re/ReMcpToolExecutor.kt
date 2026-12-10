@@ -59,6 +59,12 @@ internal object ReMcpToolExecutor {
                     val count = asInt(args["count"], 120).coerceIn(1, 200)
                     backend.disasmWindowText(va, count)
                 }
+                "read_bytes" -> {
+                    val va = parseVaArg(args["va"] ?: args["address"])
+                        ?: return toolResult("Invalid or missing 'va' address", isError = true)
+                    val len = asInt(args["len"], 64).coerceIn(1, 1024)
+                    backend.readBytesText(va, len)
+                }
                 "inspect_cfg" -> {
                     val va = parseVaArg(args["va"] ?: args["address"])
                         ?: return toolResult("Invalid or missing 'va' address", isError = true)

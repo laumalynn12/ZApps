@@ -165,6 +165,12 @@ class ReSessionMcpBackend(private val session: ReSession) : ReMcpServer.McpReBac
         }
     }
 
+    override fun readBytesText(va: Long, len: Int): String {
+        val text = session.readBytes(va, len)
+        if (text.isBlank()) return "No bytes readable at ${ReTsvParser.formatHex(va)}"
+        return text.trimEnd()
+    }
+
     override fun lookupDwarfLineText(targetVa: Long): String {
         val loc = session.lookupDwarfLine(targetVa)
             ?: return "No DWARF line info at ${ReTsvParser.formatHex(targetVa)}"

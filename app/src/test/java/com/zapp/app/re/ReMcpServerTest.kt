@@ -34,6 +34,7 @@ class ReMcpServerTest {
         override fun queryDwarfFunctionsText(query: String, offset: Int, limit: Int) =
             "DWARF functions q=$query off=$offset lim=$limit"
         override fun lookupDwarfLineText(targetVa: Long) = "DwarfLine 0x${targetVa.toString(16)}"
+        override fun readBytesText(va: Long, len: Int) = "Bytes 0x${va.toString(16)} x$len"
     }
 
     @Test
