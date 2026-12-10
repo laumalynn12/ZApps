@@ -23,15 +23,6 @@ jobs:
           (cd r2sr && cargo test --lib -- --nocapture)
           (cd il2cpp && cargo test --workspace --lib)
 
-      - name: Upload generated Cargo.lock files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: cargo-locks
-          path: |
-            r2sr/Cargo.lock
-            il2cpp/Cargo.lock
-          if-no-files-found: warn
 
   build-native:
     needs: rust-test
