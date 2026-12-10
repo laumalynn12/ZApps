@@ -744,6 +744,19 @@ def main():
                 if need_branch:
                     M.put(label, "pseudo", f"{fn_name}_branches", 1.0 if ("if (" in fbody or "for (" in fbody or "while (" in fbody) else 0.0)
             eb = body_for("entry_func")
+            if eb is not None and entry_vas:
+                eva = va_norm(entry_vas[0])
+                win = []
+                for ln in dd_out.splitlines():
+                    p = ln.split("\t")
+                    if len(p) >= 4 and p[0].startswith("0x"):
+                        try:
+                            va2 = hx(p[0])
+                        except ValueError:
+                            continue
+                        if eva <= va2 < eva + 0x60:
+                            win.append(f"{va2:#x} {p[2]} {p[3]}")
+                report.append(f"- disasm entry_func ({label}): " + " ; ".join(win[:24]))
             if eb is not None:
                 M.put(label, "pseudo", "entry_refs_second_string", 1.0 if "SecondTargetString" in eb else 0.0)
                 M.put(label, "pseudo", "entry_refs_banner_string", 1.0 if "ZAppsDwarfBanner" in eb else 0.0)
