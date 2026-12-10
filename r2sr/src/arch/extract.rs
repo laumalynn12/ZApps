@@ -519,35 +519,13 @@ pub(super) fn extract_decoded(
             if writes_pc && !same_mode_branch {
                 out.toggles_thumb = true;
             }
-            // Epilogue returns capstone does not put in the RET group:
-            // `bx lr`, `mov pc, lr`, `ldr pc, [sp/fp...]` (not
-            // pc-relative jump tables). `pop {..., pc}` is deliberately
-            // not classified here: treating it as a return currently
-            // exposes a prop folding bug on the reachable epilogue
-            // block (garbage constants), worse than the truncated
-            // pseudo-code it replaces.
-            if !out.is_ret && !out.is_call && writes_pc {
-                let reg_idx = |i: usize| {
-                    ops.get(i).and_then(|op| match op.op_type {
-                        ArmOperandType::Reg(r) => arm_gpr_index(r),
-                        _ => None,
-                    })
-                };
-                out.is_ret = match id {
-                    x if x == ArmInsn::ARM_INS_BX as u32 => reg_idx(0) == Some(14),
-                    x if x == ArmInsn::ARM_INS_MOV as u32 => {
-                        reg_idx(0) == Some(15) && reg_idx(1) == Some(14)
-                    }
-                    x if x == ArmInsn::ARM_INS_LDR as u32 => {
-                        reg_idx(0) == Some(15)
-                            && !ops.iter().any(|op| match op.op_type {
-                                ArmOperandType::Mem(m) => arm_gpr_index(m.base()) == Some(15),
-                                _ => false,
-                            })
-                    }
-                    _ => false,
-                };
-            }
+            // NOTE: epilogue forms capstone does not put in the RET
+            // group (`bx lr`, `pop {..., pc}`, `mov pc, lr`,
+            // `ldr pc, ...`) are deliberately not reclassified as
+            // returns here: doing so changes CFG tails in ways that
+            // currently break prop folding/structuring for ARM loops
+            // (sum_loop folds to `return 0`), which is worse than the
+            // truncated epilogue pseudo-code it would replace.
             if id == ArmInsn::ARM_INS_ADR as u32 && ops.len() >= 2 {
                 if let ArmOperandType::Imm(off) = ops[1].op_type {
                     let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };
