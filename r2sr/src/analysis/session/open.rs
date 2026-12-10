@@ -175,7 +175,7 @@ impl AnalysisSession {
                 continue;
             };
             let dwo_info = DwarfInfo::parse(&bytes, &dwo_elf);
-            if dwo_info.functions.is_empty() && dwo_info.rows.is_empty() {
+            if dwo_info.functions.is_empty() && dwo_info.line_row_count() == 0 {
                 continue;
             }
             info.merge_split(dwo_info);
