@@ -96,6 +96,10 @@ pub(super) struct Parser<'a, 'b> {
     /// current nested name's prefix from names parsed in earlier
     /// sibling template arguments.
     pub(super) base_name: Option<String>,
+    /// Argument lists currently being parsed (innermost last), for
+    /// resolving `T_` references to sibling arguments parsed so far
+    /// in the same list (SFINAE `enable_if<is_signed<T>>` patterns).
+    pub(super) args_frames: Vec<Vec<String>>,
 }
 
 /// What kind of substitution was parsed. Only `St` is a *prefix* (a

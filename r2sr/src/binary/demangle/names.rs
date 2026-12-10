@@ -546,6 +546,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         // Range in the flattened argument list covered by the first `J`
         // pack's elements (`Dp` pack expansion resolves against it).
         let mut pack_range: Option<(usize, usize)> = None;
+        self.args_frames.push(Vec::new());
         while let Some(b) = self.peek() {
             if b == b'E' {
                 self.pos += 1;
@@ -564,11 +565,15 @@ impl<'a, 'b> Parser<'a, 'b> {
                 total_len = total_len.saturating_add(a.len() + 2);
                 args.push(a);
             }
+            if let Some(frame) = self.args_frames.last_mut() {
+                *frame = args.clone();
+            }
             if total_len > MAX_OUTPUT_BYTES || args.len() > 128 {
                 self.depth -= 1;
                 return None;
             }
         }
+        self.args_frames.pop();
         self.tpl_stack.truncate(base_scope);
         self.depth -= 1;
         if !closed {
@@ -652,7 +657,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             n.checked_add(1)?
         };
-        let resolved = self.tpl_stack.last()?.0.get(idx)?.clone();
+        let resolved = match self.tpl_stack.last().and_then(|s| s.0.get(idx)).cloned() {
+            Some(r) => r,
+            None => self
+                .args_frames
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(idx).cloned())?,
+        };
         if push {
             self.push_sub(resolved.clone());
         }

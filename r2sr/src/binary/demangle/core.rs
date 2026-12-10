@@ -19,6 +19,7 @@ pub fn demangle_symbol_with_scratch(name: &str, scratch: &mut DemangleScratch) -
         tpl_stack: Vec::new(),
         last_name: None,
         base_name: None,
+        args_frames: Vec::new(),
     };
     let Some(demangled) = parser.parse_encoding() else {
         return name.to_string();
