@@ -519,6 +519,34 @@ pub(super) fn extract_decoded(
             if writes_pc && !same_mode_branch {
                 out.toggles_thumb = true;
             }
+            // Epilogue returns capstone does not put in the RET group:
+            // `bx lr`, `pop {..., pc}`, `ldm {..., pc}`, `mov pc, lr`,
+            // `ldr pc, [sp/fp...]` (not pc-relative jump tables).
+            if !out.is_ret && !out.is_call && writes_pc {
+                let reg_idx = |i: usize| {
+                    ops.get(i).and_then(|op| match op.op_type {
+                        ArmOperandType::Reg(r) => arm_gpr_index(r),
+                        _ => None,
+                    })
+                };
+                out.is_ret = match id {
+                    x if x == ArmInsn::ARM_INS_BX as u32 => reg_idx(0) == Some(14),
+                    x if x == ArmInsn::ARM_INS_POP as u32 || x == ArmInsn::ARM_INS_LDM as u32 => {
+                        true
+                    }
+                    x if x == ArmInsn::ARM_INS_MOV as u32 => {
+                        reg_idx(0) == Some(15) && reg_idx(1) == Some(14)
+                    }
+                    x if x == ArmInsn::ARM_INS_LDR as u32 => {
+                        reg_idx(0) == Some(15)
+                            && !ops.iter().any(|op| match op.op_type {
+                                ArmOperandType::Mem(m) => arm_gpr_index(m.base()) == Some(15),
+                                _ => false,
+                            })
+                    }
+                    _ => false,
+                };
+            }
             if id == ArmInsn::ARM_INS_ADR as u32 && ops.len() >= 2 {
                 if let ArmOperandType::Imm(off) = ops[1].op_type {
                     let pc_base = if thumb { (va + 4) & !3 } else { va + 8 };

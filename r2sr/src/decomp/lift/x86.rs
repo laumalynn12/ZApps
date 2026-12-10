@@ -721,6 +721,72 @@ where
                     }
                 }
             }
+            "mul" if ops.len() >= 1 => {
+                // Single-operand mul: accumulator (rax/eax/ax/al) *= src.
+                let src = x86_operand_expr(ops[0], regs_read)
+                    .or_else(|| if ops[0].contains('[') { mem_load.clone() } else { None });
+                let dbits = parse_x86_reg(ops[0]).map(|(_, b)| b).unwrap_or(64);
+                if let Some(src) = src {
+                    push_assign_bits(
+                        stmts,
+                        insn.va,
+                        0,
+                        dbits,
+                        Expr::Binary(
+                            BinOp::Mul,
+                            Box::new(Expr::Reg { reg: 0, bits: dbits }),
+                            Box::new(src),
+                        ),
+                        ValType::from_bits(dbits, true),
+                    );
+                    return;
+                }
+            }
+            "shrd" | "shld" if ops.len() >= 3 => {
+                if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
+                    let src = x86_operand_expr(ops[1], regs_read);
+                    let amt = x86_operand_expr(ops[2], regs_read);
+                    if let (Some(src), Some(amt)) = (src, amt) {
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            dbits,
+                            Expr::Call {
+                                target_va: None,
+                                target: mn.clone(),
+                                args: vec![
+                                    Expr::Reg { reg: dst, bits: dbits },
+                                    src,
+                                    amt,
+                                ],
+                            },
+                            ValType::from_bits(dbits, false),
+                        );
+                        return;
+                    }
+                }
+            }
+            _ if matches!(
+                mn.split(' ').last().unwrap_or(""),
+                "movsb" | "movsw" | "movsd" | "movsq" | "stosb" | "stosw" | "stosl" | "stosq"
+                    | "lodsb" | "lodsw" | "lodsl" | "lodsq" | "scasb" | "scasw" | "scasl"
+                    | "scasq" | "cmpsb" | "cmpsw" | "cmpsl" | "cmpsq"
+            ) =>
+            {
+                // String instructions: modelled as an opaque call so the
+                // memory/clobber side effects stay visible in pseudo-code.
+                stmts.push(Stmt::Call {
+                    va: insn.va,
+                    ret_reg: None,
+                    ret_var: None,
+                    target_va: None,
+                    target: mn.clone(),
+                    args: Vec::new(),
+                    is_tail: false,
+                });
+                return;
+            }
             "imul" if ops.len() >= 2 => {
                 if let Some((dst, dbits)) = parse_x86_reg(ops[0]) {
                     let (a_tok, b_tok) = if ops.len() >= 3 {
@@ -1053,11 +1119,19 @@ where
                     return;
                 }
             }
-            _ if mn.starts_with("pshuf") && ops.len() >= 3 => {
+            _ if (mn.starts_with("pshuf")
+                || mn.starts_with("punpck")
+                || mn.starts_with("shufp"))
+                && ops.len() >= 2 =>
+            {
                 if let Some((fd, fb)) = parse_x86_fp_reg(ops[0]) {
                     let lhs = fp_read_expr(fp_versions, fd, fb);
                     let rhs = x86_fp_operand_expr(fp_versions, ops[1], &mem_load);
-                    let imm = x86_operand_expr(ops[2], regs_read);
+                    let imm = if ops.len() >= 3 {
+                        x86_operand_expr(ops[2], regs_read)
+                    } else {
+                        Some(Expr::Imm(0))
+                    };
                     if let (Some(rhs), Some(imm)) = (rhs, imm) {
                         let fp_ty = ValType::from_fp_width(fb / 8);
                         stmts.push(Stmt::Assign {

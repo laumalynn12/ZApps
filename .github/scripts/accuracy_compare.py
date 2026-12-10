@@ -132,10 +132,19 @@ def norm_dem(s):
 
 def canon_insn(mnem, ops):
     # Disassemblers differ on prefix placement (`rep movsb` vs `rep` +
-    # `movsb ...`); canonicalize to the joined form.
+    # `movsb ...`); canonicalize to the joined form, then normalize the
+    # joined form by dropping a leading `lock` (both disassemblers agree
+    # on the encoding; placement of the prefix word is presentational)
+    # and x86 size suffixes on common mnemonics (`incq` vs `inc`).
     if mnem in ("rep", "repz", "repe", "repne", "lock") and ops:
         first, _, rest = ops.partition(" ")
-        return (f"{mnem} {first}", rest)
+        mnem = f"{mnem} {first}"
+        ops = rest
+    if mnem.startswith("lock "):
+        mnem = mnem[5:]
+    m = re.fullmatch(r"(inc|dec|add|sub|and|or|xor|cmp|test|mov|push|pop|call|jmp)(b|w|l|q)", mnem)
+    if m:
+        mnem = m.group(1)
     if mnem == "li" and ", " in ops:
         # GNU assembler alias: li rd, imm == addiu rd, zero, imm.
         rd, _, imm = ops.partition(", ")
@@ -738,13 +747,13 @@ def main():
             if eb is not None:
                 M.put(label, "pseudo", "entry_refs_second_string", 1.0 if "SecondTargetString" in eb else 0.0)
                 M.put(label, "pseudo", "entry_refs_banner_string", 1.0 if "ZAppsDwarfBanner" in eb else 0.0)
-                report.append(f"- pseudo entry_func body ({label}): " + " ".join(eb.split())[:700])
+                report.append(f"- pseudo entry_func body ({label}): " + " ".join(eb.split())[:1400])
             hb2 = body_for("helper_calc")
             if hb2 is not None:
-                report.append(f"- pseudo helper_calc body ({label}): " + " ".join(hb2.split())[:700])
+                report.append(f"- pseudo helper_calc body ({label}): " + " ".join(hb2.split())[:1400])
             fb2 = body_for("fp_mix")
             if fb2 is not None:
-                report.append(f"- pseudo fp_mix body ({label}): " + " ".join(fb2.split())[:700])
+                report.append(f"- pseudo fp_mix body ({label}): " + " ".join(fb2.split())[:1400])
             fb = body_for("fp_mix")
             if fb is not None:
                 M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)
