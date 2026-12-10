@@ -118,8 +118,13 @@ Focused tests:
   `llvm-dwarfdump --debug-line` data rows. Disasm rows get a
   `file:line:col` comment when the DWARF line changes. Compressed sections are decompressed
   by the built-in inflate in `dwarf/inflate.rs` (legacy `.zdebug_*` and `SHF_COMPRESSED`
-  ELFCOMPRESS_ZLIB; `DwarfSections` owns its bytes). ELFCOMPRESS_ZSTD (NDK sysroot libs) is
-  not supported. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
+  ELFCOMPRESS_ZLIB) and the pinned pure-Rust `ruzstd =0.9.1` decoder
+  (`dwarf/zstd.rs`, ELFCOMPRESS_ZSTD as in NDK sysroot libs; `default-features = false` +
+  explicit `std` only — adding it required the Cargo.lock update in both crates, and its
+  StreamingDecoder is the only decoder API used). `DwarfSections` owns its bytes.
+  Split-DWARF `.dwo` siblings are loaded and merged in `session::dwarf_info`
+  (`merge_split_dwarf`, via `DW_AT_dwo_name`/`DW_AT_GNU_dwo_name` or conventional sibling
+  names); `.dwp` packages are not read. Accuracy vs real binaries is gated in `benchmark.yml` ("DWARF accuracy check"
   step + `.github/scripts/dwarf_compare.py`) and `accuracy.yml` against `llvm-dwarfdump` on
   CI-generated `-g` fixtures and on the `bench-assets` release binary; synthetic unit tests
   are in `dwarf/tests.rs`.
@@ -135,6 +140,16 @@ Focused tests:
   bench-less run after a genuine improvement. Operand normalization in the script is
   presentational only (whitespace, annotation comments, immediate markers, numeral radix,
   disassembler alias spellings) and is documented in the script header.
+- Known accuracy gaps (measured, not hidden): ARM `pop {..., pc}` epilogues are not
+  classified as returns in `arch/extract.rs` (reclassifying them breaks prop folding on
+  ARM loops — sum_loop folds to `return 0` — so ARM pseudo-code truncates at such
+  epilogues); string-literal references through pointer variables are not folded to
+  literals on ARM/MIPS/x86 (only AArch64 prints them); the MIPS lifter does not reorder
+  branch delay slots (CFG-level fix pending); `std::_Bind` function-pointer merging in
+  the demangler is not reproduced (llvm prints bound args inside the declarator);
+  `decltype` pack-expansion (`Forward<...>(fp)` in TMemberFunctionCaller) is not expanded.
+  Rust cdylib pseudo-code still has `.byte` fallbacks where scan ranges include
+  data-in-text; disassembly there remains ≥99.9%.
 - `ZappDocumentsProvider` must honor the caller's `projection` in
   `queryDocument`/`queryChildDocuments`/`querySearchDocuments`/`queryRoots` and write row
   values in the requested column order. Rigid clients (MT Manager) read columns by requested
