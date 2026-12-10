@@ -1,7 +1,8 @@
 use super::*;
 
 pub(super) fn is_printable_ascii(b: u8) -> bool {
-    (0x20..=0x7E).contains(&b) || b == b'\t' || b == b'\n'
+    // Same character class as llvm-strings (printable ASCII only).
+    (0x20..=0x7E).contains(&b)
 }
 
 /// Scans `[start, end)` for strings. `sec_start` is the file offset of the

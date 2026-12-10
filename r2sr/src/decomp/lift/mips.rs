@@ -378,7 +378,8 @@ where
                     return;
                 }
             }
-            "sll" | "srl" | "sra" | "sllv" | "srlv" | "srav" if ops.len() >= 3 => {
+            "sll" | "srl" | "sra" | "sllv" | "srlv" | "srav" | "dsll" | "dsrl" | "dsra"
+            | "dsllv" | "dsrlv" | "dsrav" | "dsll32" | "dsrl32" | "dsra32" if ops.len() >= 3 => {
                 if let (Some(dst), Some(a), Some(amt)) = (
                     reg_of(ops[0]),
                     expr_of(ops[1], regs_read),
@@ -386,8 +387,8 @@ where
                 ) {
                     if dst != REG_ZERO {
                         let op = match mn.as_str() {
-                            "sll" | "sllv" => BinOp::Shl,
-                            "srl" | "srlv" => {
+                            "sll" | "sllv" | "dsll" | "dsllv" | "dsll32" => BinOp::Shl,
+                            "srl" | "srlv" | "dsrl" | "dsrlv" | "dsrl32" => {
                                 if bits == 32 {
                                     BinOp::UShr32
                                 } else {

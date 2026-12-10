@@ -109,15 +109,20 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: A
     }
     let mut entry_kind: Vec<Option<X0Def>> = vec![None; n];
     entry_kind[0] = Some(X0Def::Entry);
+    // Return-value register per arch (MIPS $v0 is IR register 2).
+    let ret_reg: u8 = match arch {
+        Arch::Mips32 | Arch::Mips64 => 2,
+        _ => 0,
+    };
     let block_exit_kind = |entry: X0Def, b: &LiftedBlock| -> X0Def {
         let mut kind = entry;
         for st in &b.stmts {
             match st {
                 Stmt::Assign {
-                    dst: LVal::Reg { reg: 0, .. },
+                    dst: LVal::Reg { reg, .. },
                     src,
                     ..
-                } => {
+                } if *reg == ret_reg => {
                     // `mov x0, x19` restoring `this` for a following
                     // call is argument setup, not a computed return —
                     // unless the block returns with nothing between.
@@ -127,9 +132,10 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: A
                     }
                 }
                 Stmt::Call {
-                    ret_reg: Some(0), ..
-                } => kind = X0Def::Call,
-                Stmt::Asm { writes, .. } if (writes & 1) != 0 => kind = X0Def::Call,
+                    ret_reg: Some(r),
+                    ..
+                } if *r == ret_reg => kind = X0Def::Call,
+                Stmt::Asm { writes, .. } if (writes & (1u32 << ret_reg)) != 0 => kind = X0Def::Call,
                 _ => {}
             }
         }
