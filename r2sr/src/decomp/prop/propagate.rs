@@ -131,15 +131,6 @@ pub fn propagate_function(cfg: &FunctionCfg, blocks: &mut [LiftedBlock], arch: A
                         kind = X0Def::NonCall;
                     }
                 }
-                Stmt::Assign {
-                    dst: LVal::Var { ty, .. },
-                    ..
-                } if matches!(ty, ValType::F32 | ValType::F64 | ValType::F128) => {
-                    // FP-register define in this block: counts like a
-                    // computed return for FP-returning functions (the
-                    // FP slot-0 version flows into the Return term).
-                    kind = X0Def::NonCall;
-                }
                 Stmt::Call {
                     ret_reg: Some(r),
                     ..
