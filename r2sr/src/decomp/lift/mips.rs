@@ -84,6 +84,8 @@ where
             let (tva, tname, args) = self.resolve_call_info(insn);
             stmts.push(Stmt::Call {
                 va: insn.va,
+                ret_reg: Some(2),
+                ret_var: None,
                 target_va: tva,
                 target: tname,
                 args,
