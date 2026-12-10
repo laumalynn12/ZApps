@@ -84,6 +84,9 @@ where
         if matches!(self.elf.arch, Arch::X86_64 | Arch::X86) {
             return self.lift_x86_block(blk, entry_cmp);
         }
+        if matches!(self.elf.arch, Arch::Mips32 | Arch::Mips64) {
+            return self.lift_mips_block(blk, entry_cmp);
+        }
         if self.elf.arch != Arch::AArch64 {
             return (self.lift_fallback_arch_block(blk), None);
         }
@@ -216,6 +219,7 @@ where
 mod a64;
 mod arm;
 mod common;
+mod mips;
 mod operands;
 mod x86;
 

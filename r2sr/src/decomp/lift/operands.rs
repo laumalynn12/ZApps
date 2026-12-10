@@ -651,6 +651,117 @@ pub(super) fn parse_arm_fp_reg(tok: &str) -> Option<(u8, u8)> {
     (reg <= 31).then_some((reg as u8, bits))
 }
 
+/// MIPS GPR name (`$v0`, `$a1`, `$sp`, ...) to IR register number.
+/// `$sp`/`$fp`/`$ra`/`$zero` map to the shared IR constants; the rest
+/// use their ABI numbers (so `$s8` and `$fp` would collide, hence the
+/// alias table below the numeric ranges).
+pub(super) fn parse_mips_reg(tok: &str) -> Option<u8> {
+    let t = tok.trim().trim_end_matches(',').trim_start_matches('$');
+    let r = match t {
+        "zero" => return Some(REG_ZERO),
+        "at" => 1,
+        "v0" => 2,
+        "v1" => 3,
+        "a0" => 4,
+        "a1" => 5,
+        "a2" => 6,
+        "a3" => 7,
+        "t0" => 8,
+        "t1" => 9,
+        "t2" => 10,
+        "t3" => 11,
+        "t4" => 12,
+        "t5" => 13,
+        "t6" => 14,
+        "t7" => 15,
+        "s0" => 16,
+        "s1" => 17,
+        "s2" => 18,
+        "s3" => 19,
+        "s4" => 20,
+        "s5" => 21,
+        "s6" => 22,
+        "s7" => 23,
+        "t8" => 24,
+        "t9" => 25,
+        "k0" => 26,
+        "k1" => 27,
+        "gp" => 28,
+        "sp" => return Some(REG_SP),
+        "fp" | "s8" => return Some(REG_FP),
+        "ra" => return Some(REG_LR),
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// MIPS FP register (`$f0`..`$f31`) to its FP versioning slot.
+pub(super) fn parse_mips_fp_reg(tok: &str) -> Option<u8> {
+    let t = tok.trim().trim_end_matches(',').trim_start_matches('$');
+    let n = t.strip_prefix('f')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u8 = n.parse().ok()?;
+    (v <= 31).then_some(v)
+}
+
+/// MIPS immediate (`12`, `0xc`, `-8`, `-0x10`) to a signed value.
+pub(super) fn parse_mips_imm(tok: &str) -> Option<i64> {
+    let t = tok.trim().trim_end_matches(',');
+    if let Some(neg) = t.strip_prefix('-') {
+        return parse_imm_u64(neg).map(|v| -(v as i64));
+    }
+    parse_imm_u64(t).map(|v| v as i64)
+}
+
+/// MIPS memory operand (`0x10($sp)`, `-4($fp)`, `($gp)`) to ParsedMem.
+pub(super) fn parse_mips_mem(tok: &str) -> Option<ParsedMem> {
+    let open = tok.find('(')?;
+    let close = tok.find(')')?;
+    if close <= open {
+        return None;
+    }
+    let base = parse_mips_reg(&tok[open + 1..close])?;
+    let disp_s = tok[..open].trim();
+    let disp = if disp_s.is_empty() {
+        0
+    } else {
+        parse_mips_imm(disp_s)?
+    };
+    Some(ParsedMem {
+        base_reg: base,
+        index: None,
+        disp,
+        scale: 1,
+        extend: None,
+    })
+}
+
+/// MIPS register-or-immediate operand to IR expr.
+pub(super) fn mips_operand_expr(
+    tok: &str,
+    regs_read: &mut u32,
+    is64: bool,
+) -> Option<Expr> {
+    if let Some(r) = parse_mips_reg(tok) {
+        if (r as u32) < 32 {
+            *regs_read |= 1u32 << r;
+        }
+        return Some(Expr::Reg {
+            reg: r,
+            bits: if is64 { 64 } else { 32 },
+        });
+    }
+    parse_mips_imm(tok).map(|v| {
+        if v < 0 {
+            Expr::SImm(v)
+        } else {
+            Expr::Imm(v as u64)
+        }
+    })
+}
+
 /// Parse an ARM register name to its IR number (`pc` stays 15).
 pub(super) fn parse_arm_reg(tok: &str) -> Option<u8> {
     let t = tok.trim().trim_end_matches(',').to_ascii_lowercase();

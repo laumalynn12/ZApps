@@ -289,7 +289,7 @@
         // parsed name, not the prefix's last component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZN10TGraphTaskI31TEnqueueUniqueRenderCommandTypeIZN26FLandscapeMobileRenderDataD1EvE15InitCommandNameZNS1_D1EvEUlR24FRHICommandListImmediateE_EE10CreateTaskEPK6TArrayI12TRefCountPtrI11FGraphEventE16TInlineAllocatorILj4E17FDefaultAllocatorEEN13ENamedThreads4TypeE"),
-            "TGraphTask<TEnqueueUniqueRenderCommandType<FLandscapeMobileRenderData::~FLandscapeMobileRenderData()::InitCommandName, FLandscapeMobileRenderData::~InitCommandName()::'lambda'(FRHICommandListImmediate&)> >::CreateTask(TArray<TRefCountPtr<FGraphEvent>, TInlineAllocator<4u, FDefaultAllocator> > const*, ENamedThreads::Type)"
+            "TGraphTask<TEnqueueUniqueRenderCommandType<FLandscapeMobileRenderData::~FLandscapeMobileRenderData()::InitCommandName, FLandscapeMobileRenderData::~FLandscapeMobileRenderData()::'lambda'(FRHICommandListImmediate&)> >::CreateTask(TArray<TRefCountPtr<FGraphEvent>, TInlineAllocator<4u, FDefaultAllocator> > const*, ENamedThreads::Type)"
         );
         assert_eq!(
             demangle_symbol("_Z1fN1A1BE1CNS0_D1Ev"),

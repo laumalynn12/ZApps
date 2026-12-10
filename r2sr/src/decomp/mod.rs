@@ -208,6 +208,7 @@ pub fn decompile(
         crate::binary::elf::Arch::Arm => 1,
         crate::binary::elf::Arch::X86_64 => 2,
         crate::binary::elf::Arch::X86 => 3,
+        crate::binary::elf::Arch::Mips32 | crate::binary::elf::Arch::Mips64 => 4,
         _ => 0,
     });
     let code = render_function(

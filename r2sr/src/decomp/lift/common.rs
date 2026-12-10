@@ -24,6 +24,8 @@ where
                 let val = match self.elf.arch {
                     Arch::AArch64 | Arch::X86_64 => Some(Expr::Reg { reg: 0, bits: 64 }),
                     Arch::Arm | Arch::X86 => Some(Expr::Reg { reg: 0, bits: 32 }),
+                    Arch::Mips32 => Some(Expr::Reg { reg: 2, bits: 32 }),
+                    Arch::Mips64 => Some(Expr::Reg { reg: 2, bits: 64 }),
                     _ => None,
                 };
                 BlockTerm::Return {
@@ -179,6 +181,37 @@ where
         let mn = insn.mnemonic.to_ascii_lowercase();
         let ops = split_operands(&insn.operands);
 
+        if matches!(self.elf.arch, Arch::Mips32 | Arch::Mips64) {
+            // MIPS branches encode the comparison in the mnemonic/opcode.
+            let is64 = self.elf.is_64;
+            let mut sink = 0u32;
+            let arg = |i: usize, sink: &mut u32| {
+                ops.get(i).and_then(|t| mips_operand_expr(t, sink, is64))
+            };
+            let zero = || Expr::Imm(0);
+            let pair = |op: BinOp, sink: &mut u32| {
+                let a = arg(0, sink)?;
+                let b = arg(1, sink)?;
+                Some(Expr::Binary(op, Box::new(a), Box::new(b)))
+            };
+            let single = |op: BinOp, sink: &mut u32| {
+                let a = arg(0, sink)?;
+                Some(Expr::Binary(op, Box::new(a), Box::new(zero())))
+            };
+            let res = match mn.as_str() {
+                "beq" => pair(BinOp::Eq, &mut sink),
+                "bne" => pair(BinOp::Ne, &mut sink),
+                "beqz" => single(BinOp::Eq, &mut sink),
+                "bnez" => single(BinOp::Ne, &mut sink),
+                "blez" => single(BinOp::SLe, &mut sink),
+                "bgtz" => single(BinOp::SGt, &mut sink),
+                "bltz" | "bltzal" => single(BinOp::SLt, &mut sink),
+                "bgez" | "bgezal" => single(BinOp::SGe, &mut sink),
+                "bal" => Some(Expr::Imm(1)),
+                _ => None,
+            };
+            return res.unwrap_or_else(|| Expr::Raw(format!("cond_{mn}")));
+        }
         if self.elf.arch == Arch::Arm && matches!(mn.as_str(), "cbz" | "cbnz") && !ops.is_empty() {
             let mut sink = 0u32;
             if let Some(op) = arm_operand_expr(ops[0], insn, &mut sink) {

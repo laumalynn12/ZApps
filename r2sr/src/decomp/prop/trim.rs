@@ -194,6 +194,7 @@ pub(super) fn arg_slot_of(arch: Arch, reg: u8) -> Option<u8> {
     match arch {
         Arch::AArch64 => (reg < 8).then_some(reg),
         Arch::Arm => (reg < 4).then_some(reg),
+        Arch::Mips32 | Arch::Mips64 => (4..=7).contains(&reg).then_some(reg - 4),
         Arch::X86_64 => match reg {
             7 => Some(0),
             6 => Some(1),
