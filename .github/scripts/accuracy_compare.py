@@ -767,6 +767,9 @@ def main():
             fb2 = body_for("fp_mix")
             if fb2 is not None:
                 report.append(f"- pseudo fp_mix body ({label}): " + " ".join(fb2.split())[:1400])
+            sb2 = body_for("sum_loop")
+            if sb2 is not None:
+                report.append(f"- pseudo sum_loop body ({label}): " + " ".join(sb2.split())[:1400])
             fb = body_for("fp_mix")
             if fb is not None:
                 M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)
