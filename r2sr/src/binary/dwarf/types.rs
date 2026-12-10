@@ -6,6 +6,9 @@ pub struct CuInfo {
     pub comp_dir: String,
     pub producer: String,
     pub version: u16,
+    /// External debug-info file name for skeleton/split CUs
+    /// (`DW_AT_dwo_name` / `DW_AT_GNU_dwo_name`); empty otherwise.
+    pub dwo_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +85,25 @@ impl DwarfInfo {
         }
         let file = self.files.get(row.file_idx as usize)?;
         Some((file.as_str(), row.line, row.col))
+    }
+
+    /// Merge a parsed split-DWARF `.dwo` unit set into this info
+    /// (functions carry resolved file names; line rows get their
+    /// file indices rebased onto the merged file table).
+    pub fn merge_split(&mut self, other: DwarfInfo) {
+        let file_base = self.files.len() as u32;
+        self.files.extend(other.files.iter().cloned());
+        for mut row in other.rows {
+            row.file_idx += file_base;
+            self.rows.push(row);
+        }
+        self.functions.extend(other.functions);
+        self.cus.extend(other.cus);
+        self.functions.sort_by_key(|f| f.va);
+        self.rows.sort_by_key(|r| r.addr);
+        if !self.cus.is_empty() {
+            self.has_dwarf = true;
+        }
     }
 
     pub fn function_at(&self, va: u64) -> Option<&DwarfFunction> {

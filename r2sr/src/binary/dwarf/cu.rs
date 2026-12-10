@@ -92,6 +92,11 @@ pub(super) fn parse_one_cu(
             if let Some(s) = attr_str(&attrs, AT_PRODUCER) {
                 cu.producer = s;
             }
+            if let Some(s) = attr_str(&attrs, AT_DWO_NAME)
+                .or_else(|| attr_str(&attrs, AT_GNU_DWO_NAME))
+            {
+                cu.dwo_name = s;
+            }
             stmt_list = attr_secoff(&attrs, AT_STMT_LIST);
             if let Some(v) = attr_secoff(&attrs, AT_ADDR_BASE) {
                 ctx.addr_base = usize::try_from(v).unwrap_or(usize::MAX);

@@ -26,6 +26,8 @@ const AT_LINKAGE_NAME: u16 = 0x6e;
 const AT_STR_OFFSETS_BASE: u16 = 0x72;
 const AT_ADDR_BASE: u16 = 0x73;
 const AT_RNGLISTS_BASE: u16 = 0x74;
+const AT_DWO_NAME: u16 = 0x76;
+const AT_GNU_DWO_NAME: u16 = 0x2131;
 
 const TAG_SUBPROGRAM: u16 = 0x2e;
 const TAG_NAMESPACE: u16 = 0x39;

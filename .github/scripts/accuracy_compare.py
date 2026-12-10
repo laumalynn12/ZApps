@@ -462,7 +462,11 @@ def main():
 
         # ---- DWARF ----
         r2_subs = {}
-        dd = run([args.dwarfdump, "--debug-info", path])
+        dwo_cands = []
+        for cand in (path + ".dwo", (path[:-3] + ".dwo") if path.endswith(".so") else path + ".dwo"):
+            if os.path.isfile(cand) and cand not in dwo_cands:
+                dwo_cands.append(cand)
+        dd = run([args.dwarfdump, "--debug-info", path] + dwo_cands)
         if "DW_TAG_compile_unit" in dd or "DW_TAG_partial_unit" in dd or "DW_TAG_subprogram" in dd:
             oracle_subs = {}
             cur = {}
@@ -507,7 +511,7 @@ def main():
                     if "debug" in n
                 )
                 report.append(f"- dwarf r2sr parsed nothing ({label}): {summ[:160]} sections: {dbg_secs[:300]}")
-            dd_lines = run([args.dwarfdump, "--debug-line", path])
+            dd_lines = run([args.dwarfdump, "--debug-line", path] + dwo_cands)
             ora_rows = len(re.findall(r"0x[0-9a-f]+\s+\d+\s+\d+\s+\d+\s+", dd_lines))
             if ora_rows:
                 M.put(label, "dwarf", "line_rows_ratio", min(float(r2_rows) / float(ora_rows), 1.0))

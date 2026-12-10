@@ -128,6 +128,7 @@ jobs:
             "$clang" $A64 -g3 -O0 -gz=zlib -fPIC -shared -o "$F/lib_aarch64_gz.so" "$F/t.c"
             "$clang" $A64 -gdwarf-4 -g3 -O0 -gz=zlib -fPIC -shared -o "$F/lib_aarch64_dwarf4gz.so" "$F/t.c"
             "$clang" $A64 -g3 -O0 -gsplit-dwarf -fPIC -shared -o "$F/lib_aarch64_splitdwarf.so" "$F/t.c"
+            for dwo in "$F"/*.dwo ./*.dwo; do [ -f "$dwo" ] && cp "$dwo" "$F/lib_aarch64_splitdwarf.dwo"; done
             cp "$F/lib_aarch64_O0.so" "$F/lib_aarch64_stripped.so"
             "$llvmstrip" "$F/lib_aarch64_stripped.so"
             for opt in O0 O2; do

@@ -4,6 +4,9 @@ pub struct AnalysisSession {
     pub mmap: Mmap,
     pub file_size: u64,
     pub elf: ElfBinary,
+    /// Filesystem path when opened by name (fd-opened sessions have
+    /// none); used to locate split-DWARF `.dwo` siblings.
+    pub source_path: Option<String>,
     pub strings: Vec<StringEntry>,
     pub(super) functions: RwLock<Arc<Vec<FunctionEntry>>>,
     // Lazily built on first use: the index is a pure cache over

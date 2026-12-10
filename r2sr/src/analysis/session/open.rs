@@ -3,7 +3,9 @@ use super::*;
 impl AnalysisSession {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open library: {e}"))?;
-        Self::open_file_range(file, 0, None)
+        let mut session = Self::open_file_range(file, 0, None)?;
+        session.source_path = Some(path.to_string());
+        Ok(session)
     }
 
     #[cfg(unix)]
@@ -95,6 +97,7 @@ impl AnalysisSession {
             mmap,
             file_size,
             elf,
+            source_path: None,
             strings,
             functions: RwLock::new(Arc::new(final_funcs)),
             symbol_va_index: OnceLock::new(),
@@ -122,8 +125,61 @@ impl AnalysisSession {
     pub fn dwarf_info(&self) -> &DwarfInfo {
         self.dwarf.get_or_init(|| {
             let secs = DwarfSections::from_elf(&self.mmap, &self.elf);
-            DwarfInfo::parse_sections(&secs, self.elf.is_le)
+            let mut info = DwarfInfo::parse_sections(&secs, self.elf.is_le);
+            self.merge_split_dwarf(&mut info);
+            info
         })
+    }
+
+    /// Load external split-DWARF `.dwo` siblings when the skeleton
+    /// CUs name them (or the conventional sibling names exist).
+    /// `.dwp` package files are not read. Any failure is silent:
+    /// skeleton-only info remains.
+    fn merge_split_dwarf(&self, info: &mut DwarfInfo) {
+        let Some(src) = &self.source_path else {
+            return;
+        };
+        let srcp = std::path::Path::new(src);
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_unique = |p: std::path::PathBuf| {
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        };
+        for cu in &info.cus {
+            if cu.dwo_name.is_empty() {
+                continue;
+            }
+            let p = std::path::Path::new(&cu.dwo_name);
+            if p.is_absolute() {
+                push_unique(p.to_path_buf());
+            } else {
+                if let Some(dir) = srcp.parent() {
+                    push_unique(dir.join(p));
+                }
+                if !cu.comp_dir.is_empty() {
+                    push_unique(std::path::Path::new(&cu.comp_dir).join(p));
+                }
+            }
+        }
+        push_unique(srcp.with_extension("dwo"));
+        push_unique(std::path::PathBuf::from(format!("{src}.dwo")));
+        for cand in candidates {
+            if cand == srcp {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&cand) else {
+                continue;
+            };
+            let Ok(dwo_elf) = ElfBinary::parse(&bytes) else {
+                continue;
+            };
+            let dwo_info = DwarfInfo::parse(&bytes, &dwo_elf);
+            if dwo_info.functions.is_empty() && dwo_info.rows.is_empty() {
+                continue;
+            }
+            info.merge_split(dwo_info);
+        }
     }
 
     pub fn dwarf_summary_tsv(&self) -> String {

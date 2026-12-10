@@ -285,7 +285,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub(super) fn parse_nested_name(&mut self, name_ctx: bool) -> Option<NameInfo> {
+        // Inherit the enclosing last-parsed name as the initial base
+        // (a leading ctor/dtor component uses it, e.g. `_Z1f1AND1Ev`),
+        // then let this nested name's own components take over.
         let saved_base = self.base_name.take();
+        self.base_name = self.last_name.clone();
         let result = self.parse_nested_name_inner(name_ctx);
         self.base_name = saved_base;
         result
