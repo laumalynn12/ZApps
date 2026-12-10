@@ -563,12 +563,13 @@
             };
             let r = p.parse_encoding();
             eprintln!(
-                "DBG {} ok={} pos={} len={} rest={:?}",
+                "DBG {} ok={} pos={} len={} rest={:?} result={:?}",
                 raw,
                 r.is_some(),
                 p.pos,
                 bytes.len(),
-                &raw[p.pos..]
+                &raw[p.pos..],
+                r
             );
         }
         // Local name in a template function keeps the return type.

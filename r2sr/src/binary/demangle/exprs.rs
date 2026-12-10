@@ -415,14 +415,22 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         // Lambda discriminator (llvm-cxxfilt spelling): absent or bare
         // `_` prints no number (`'lambda'`); `N_` prints `N`
-        // (`UliE1_` -> `'lambda1'`, `UlS1_E3_` -> `'lambda3'`). `_`
-        // followed by digits is rejected.
+        // (`UliE1_` -> `'lambda1'`, `UlS1_E3_` -> `'lambda3'`). A bare
+        // `_` followed by `<digits>_` is a malformed discriminator and
+        // rejected; `_` followed by a source-name length (a following
+        // nested-name component like `8__invoke`) is the bare form.
         let mut disc = 0usize;
         match self.peek() {
             Some(b'_') => {
                 self.pos += 1;
                 if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    return None;
+                    let mut look = self.pos;
+                    while self.buf.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                        look += 1;
+                    }
+                    if self.buf.get(look) == Some(&b'_') {
+                        return None;
+                    }
                 }
             }
             Some(c) if c.is_ascii_digit() => {
