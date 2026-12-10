@@ -396,6 +396,33 @@ impl AnalysisSession {
         out
     }
 
+    /// One pointer-sized word at a VA with its relocated value applied
+    /// (the value the loader would write there, e.g. a RELATIVE reloc
+    /// addend for a `.data.rel.ro` slot), plus a string/symbol
+    /// annotation for the target when known.
+    pub fn read_relocated_text(&self, va: u64) -> String {
+        let Some(raw) = self.elf.read_ptr_at_va(&self.mmap, va) else {
+            return format!("No word at {va:#x}: address is not mapped in any segment\n");
+        };
+        let relocated = self.elf.relocs(&self.mmap).relocated_value(va);
+        let value = relocated.unwrap_or(raw);
+        let mut out = format!(
+            "{va:#x}: raw={raw:#x}{}",
+            match relocated {
+                Some(v) => format!(" relocated={v:#x}"),
+                None => String::new(),
+            }
+        );
+        if let Some(se) = self.lookup_string(value) {
+            let preview = se.read_preview(&self.mmap, 96).replace('\n', " ");
+            out.push_str(&format!(" \"{preview}\""));
+        } else if let Some(sym) = self.lookup_symbol_cow(value) {
+            out.push_str(&format!(" {sym}"));
+        }
+        out.push('\n');
+        out
+    }
+
     /// Raw bytes at a VA as a hex dump (16 bytes/line with ASCII side
     /// column). Length is clamped to 1..=4096 and to the mapped range.
     pub fn read_bytes_text(&self, va: u64, len: usize) -> String {

@@ -321,6 +321,18 @@ pub fn jni_read_bytes(
     to_jstring(&mut env, &text)
 }
 
+pub fn jni_read_relocated(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    va: jlong,
+) -> jstring {
+    let text = with_session(handle, String::new(), |s| {
+        s.read_relocated_text(va as u64)
+    });
+    to_jstring(&mut env, &text)
+}
+
 pub fn jni_offset_to_va(_env: JNIEnv, _cls: JClass, handle: jlong, file_offset: jlong) -> jlong {
     if file_offset < 0 {
         return -1;

@@ -310,7 +310,7 @@ impl ElfBinary {
         }
     }
 
-    pub(super) fn read_ptr_at_va(&self, data: &[u8], va: u64) -> Option<u64> {
+    pub(crate) fn read_ptr_at_va(&self, data: &[u8], va: u64) -> Option<u64> {
         let off = self.va_to_offset(va)?;
         if self.is_64 {
             read_u64(data, off, self.is_le).ok()

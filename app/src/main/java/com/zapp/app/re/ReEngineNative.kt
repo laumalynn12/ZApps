@@ -74,6 +74,9 @@ object ReEngineNative {
     external fun nativeReadBytes(handle: Long, va: Long, len: Int): String
 
     @JvmStatic
+    external fun nativeReadRelocated(handle: Long, va: Long): String
+
+    @JvmStatic
     external fun nativeDecompileFunction(handle: Long, targetVa: Long, flags: Int): String
 
     @JvmStatic
@@ -182,6 +185,12 @@ class ReSession private constructor(
     fun readBytes(va: Long, len: Int): String = lock.read {
         if (!isOpen) return ""
         ReEngineNative.nativeReadBytes(handle, va, len)
+    }
+
+    /** One pointer word at [va] with its relocated value applied. */
+    fun readRelocated(va: Long): String = lock.read {
+        if (!isOpen) return ""
+        ReEngineNative.nativeReadRelocated(handle, va)
     }
 
     fun decompileFunction(targetVa: Long, flags: Int = 0): Result<String> = lock.read {

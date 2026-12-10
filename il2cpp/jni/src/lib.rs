@@ -349,6 +349,16 @@ pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeReadBytes(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeReadRelocated(
+    env: JNIEnv,
+    cls: JClass,
+    handle: jlong,
+    va: jlong,
+) -> jstring {
+    r2sr::jni::jni_read_relocated(env, cls, handle, va)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_zapp_app_re_ReEngineNative_nativeOffsetToVa(
     env: JNIEnv,
     cls: JClass,

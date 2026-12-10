@@ -48,6 +48,7 @@ class ReMcpServer(
         fun queryDwarfFunctionsText(query: String, offset: Int, limit: Int): String
         fun lookupDwarfLineText(targetVa: Long): String
         fun readBytesText(va: Long, len: Int): String
+        fun readRelocatedText(va: Long): String
     }
 
     data class McpServerConfig(

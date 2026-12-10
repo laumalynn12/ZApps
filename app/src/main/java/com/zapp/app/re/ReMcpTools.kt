@@ -81,6 +81,14 @@ object ReMcpToolDefinitions {
             required = listOf("va"),
         ),
         toolSchema(
+            name = "read_relocated",
+            desc = "Read one pointer-sized word at a VA with its relocated value applied (the value the loader would write there, e.g. a RELATIVE reloc addend for a .data.rel.ro slot), annotated with the string/symbol at the target when known. Use to follow pointer chains through registration tables and vtables.",
+            props = mapOf(
+                "va" to mapOf("type" to "string", "description" to "Virtual address of the pointer slot in hex (e.g. 0x12340)"),
+            ),
+            required = listOf("va"),
+        ),
+        toolSchema(
             name = "inspect_cfg",
             desc = "Build lazy per-function CFG (basic blocks, conditional/loop/tail-call edges, and resolved switch tables).",
             props = mapOf(
