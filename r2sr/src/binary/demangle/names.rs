@@ -195,6 +195,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             _ => {
                 let mut op = self.try_parse_operator_or_cv()?;
+                let tags = self.parse_abi_tags()?;
+                op = format!("{op}{tags}");
                 if self.peek() == Some(b'I') {
                     // Template-id: the operator name is a candidate, like
                     // a source-name template name (`_ZeqI1AS0_1CEbT_` ->
@@ -283,6 +285,13 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub(super) fn parse_nested_name(&mut self, name_ctx: bool) -> Option<NameInfo> {
+        let saved_base = self.base_name.take();
+        let result = self.parse_nested_name_inner(name_ctx);
+        self.base_name = saved_base;
+        result
+    }
+
+    fn parse_nested_name_inner(&mut self, name_ctx: bool) -> Option<NameInfo> {
         if self.take()? != b'N' {
             return None;
         }
@@ -329,22 +338,23 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             // Parse one component. `is_sub` marks components that are
             // themselves substitutions (never re-added as a prefix).
-            let (piece, is_sub, has_targs) = match b {
+            let (piece, is_sub, has_targs, base_update) = match b {
                 b'C' => {
                     self.pos += 1;
                     match self.take()? {
                         b'1' | b'2' | b'3' | b'4' | b'5' => {}
                         _ => return None,
                     }
-                    // A constructor takes its name from the most recently
-                    // parsed name, not the prefix's last component
-                    // (`_Z1fN1A1BE1CNS0_C1Ev` -> `A::B::C`). With no name
-                    // parsed yet it falls back to the prefix's last
-                    // component (`_ZNSsC1ERKSs` -> `basic_string`).
+                    let tags = self.parse_abi_tags()?;
+                    // Constructor name comes from this nested name's base
+                    // (the previous component), not from names parsed in
+                    // earlier sibling template arguments.
                     let name = self
-                        .last_name
+                        .base_name
                         .clone()
                         .or_else(|| parts.last().map(|p| last_name_component(p).to_string()))?;
+                    let tagged = format!("{name}{tags}");
+                    let base_upd = Some(name.clone());
                     // A templated constructor takes template arguments
                     // (`TAttribute<...>::TAttribute<...>(...)`). It reports
                     // `has_targs=false`: a constructor has no return type,
@@ -352,16 +362,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // must stay clear.
                     if self.peek() == Some(b'I') {
                         let mut acc = parts.clone();
-                        acc.push(name.clone());
+                        acc.push(tagged.clone());
                         self.push_sub(acc.join("::"));
                         let (targs, (arg_vals, pack_range)) = self.parse_template_args()?;
                         self.last_name = Some(name.clone());
                         if name_ctx {
                             self.tpl_stack.push((arg_vals, pack_range));
                         }
-                        (format!("{name}{targs}"), false, false)
+                        (format!("{tagged}{targs}"), false, false, base_upd)
                     } else {
-                        (name, false, false)
+                        (tagged, false, false, base_upd)
                     }
                 }
                 b'D' => {
@@ -370,17 +380,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                         b'0' | b'1' | b'2' | b'4' | b'5' => {}
                         _ => return None,
                     }
-                    // A destructor takes its name from the most recently
-                    // parsed name (`_Z1fN1A1BE1CNS0_D1Ev` -> `A::B::~C`).
-                    // With no name parsed yet it falls back to the prefix's
-                    // last component. With neither the demangle fails
-                    // (`_ZND1Ev` is rejected by `c++filt`).
-                    let name = self
-                        .last_name
+                    let tags = self.parse_abi_tags()?;
+                    let base = self
+                        .base_name
                         .clone()
-                        .or_else(|| parts.last().map(|p| last_name_component(p).to_string()))
-                        .map(|n| format!("~{n}"))?;
-                    (name, false, false)
+                        .or_else(|| parts.last().map(|p| last_name_component(p).to_string()))?;
+                    (format!("~{base}{tags}"), false, false, Some(base))
                 }
                 b'S' => {
                     let (sub, _) = self.parse_substitution()?;
@@ -394,9 +399,15 @@ impl<'a, 'b> Parser<'a, 'b> {
                         // (`_ZN7SButton...NS3_I6FReplyJEE...` -> `S9_` is
                         // `TBaseDelegate<FReply>`); only a bare substitution
                         // component is never re-added.
-                        (format!("{sub}{targs}"), false, true)
+                        (
+                            format!("{sub}{targs}"),
+                            false,
+                            true,
+                            Some(last_name_component(&sub).to_string()),
+                        )
                     } else {
-                        (sub, true, false)
+                        let upd = Some(last_name_component(&sub).to_string());
+                        (sub, true, false, upd)
                     }
                 }
                 b'T' => {
@@ -410,21 +421,27 @@ impl<'a, 'b> Parser<'a, 'b> {
                         if name_ctx {
                             self.tpl_stack.push((arg_vals, pack_range));
                         }
-                        (join_template_args(&resolved, &targs), false, true)
+                        (
+                            join_template_args(&resolved, &targs),
+                            false,
+                            true,
+                            Some(last_name_component(&resolved).to_string()),
+                        )
                     } else {
-                        (resolved, true, false)
+                        let upd = Some(last_name_component(&resolved).to_string());
+                        (resolved, true, false, upd)
                     }
                 }
                 b'U' => {
                     if self.buf.get(self.pos + 1) == Some(&b'l') {
-                        (self.parse_lambda()?, false, false)
+                        (self.parse_lambda()?, false, false, None)
                     } else if self.buf.get(self.pos + 1) == Some(&b't') {
                         // An unnamed type pushes its bare form as a
                         // substitution (`S2_` is `{unnamed type#1}`, not the
                         // qualified prefix); it is never re-added.
                         let ut = self.parse_unnamed_type()?;
                         self.push_sub(ut.clone());
-                        (ut, true, false)
+                        (ut, true, false, None)
                     } else {
                         return None;
                     }
@@ -447,29 +464,39 @@ impl<'a, 'b> Parser<'a, 'b> {
                         if name_ctx {
                             self.tpl_stack.push((arg_vals, pack_range));
                         }
-                        (format!("{name_tagged}{targs}"), false, true)
+                        (
+                            format!("{name_tagged}{targs}"),
+                            false,
+                            true,
+                            Some(name.clone()),
+                        )
                     } else {
-                        (name_tagged, false, false)
+                        (name_tagged, false, false, Some(name.clone()))
                     }
                 }
                 _ => {
                     let op = self.try_parse_operator_or_cv()?;
+                    let tags = self.parse_abi_tags()?;
+                    let op_tagged = format!("{op}{tags}");
                     if self.peek() == Some(b'I') {
                         // Template-id: the qualified operator name is a
                         // candidate, like a source-name template name.
                         let mut acc = parts.clone();
-                        acc.push(op.clone());
+                        acc.push(op_tagged.clone());
                         self.push_sub(acc.join("::"));
                         let (targs, (arg_vals, pack_range)) = self.parse_template_args()?;
                         if name_ctx {
                             self.tpl_stack.push((arg_vals, pack_range));
                         }
-                        (join_template_args(&op, &targs), false, true)
+                        (join_template_args(&op_tagged, &targs), false, true, None)
                     } else {
-                        (op, false, false)
+                        (op_tagged, false, false, None)
                     }
                 }
             };
+            if let Some(b) = base_update {
+                self.base_name = Some(b);
+            }
             parts.push(piece);
             // Proper prefixes are candidates; the last component is not.
             // A substitution component is never re-added.

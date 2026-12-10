@@ -293,15 +293,15 @@
         );
         assert_eq!(
             demangle_symbol("_Z1fN1A1BE1CNS0_D1Ev"),
-            "f(A::B, C, A::B::~C, void)"
+            "f(A::B, C, A::B::~B, void)"
         );
         assert_eq!(
             demangle_symbol("_Z1fN1A1BE1CNS0_C1Ev"),
-            "f(A::B, C, A::B::C, void)"
+            "f(A::B, C, A::B::B, void)"
         );
         assert_eq!(
             demangle_symbol("_Z1fN1A1BE1XI1BENS0_D1Ev"),
-            "f(A::B, X<B>, A::B::~X, void)"
+            "f(A::B, X<B>, A::B::~B, void)"
         );
         assert_eq!(demangle_symbol("_Z1f1AND1Ev"), "f(A, ~A, void)");
         assert_eq!(demangle_symbol("_ZND1Ev"), "_ZND1Ev");
@@ -312,17 +312,17 @@
         );
         // `operator<<` / `operator<` take a space before template args;
         // `operator>>` / `operator<=` do not (real libUE4.so names).
-        assert_eq!(demangle_symbol("_ZlsIiEvv"), "void operator<< <int>()");
+        assert_eq!(demangle_symbol("_ZlsIiEvv"), "void operator<<<int>()");
         assert_eq!(demangle_symbol("_ZrsIiEvv"), "void operator>><int>()");
-        assert_eq!(demangle_symbol("_ZltIiEvv"), "void operator< <int>()");
+        assert_eq!(demangle_symbol("_ZltIiEvv"), "void operator<<int>()");
         assert_eq!(demangle_symbol("_ZleIiEvv"), "void operator<=<int>()");
         assert_eq!(
             demangle_symbol("_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc"),
-            "std::basic_ostream<char, std::char_traits<char> >& std::operator<< <std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&, char const*)"
+            "std::basic_ostream<char, std::char_traits<char> >& std::operator<<<std::char_traits<char> >(std::basic_ostream<char, std::char_traits<char> >&, char const*)"
         );
         assert_eq!(
             demangle_symbol("_ZlsI16FPerPlatformBoolbL5EName3EEvN18FStructuredArchive5FSlotER20TPerPlatformPropertyIT_T0_XT1_EE"),
-            "void operator<< <FPerPlatformBool, bool, (EName)3>(FStructuredArchive::FSlot, TPerPlatformProperty<FPerPlatformBool, bool, (EName)3>&)"
+            "void operator<<<FPerPlatformBool, bool, (EName)3>(FStructuredArchive::FSlot, TPerPlatformProperty<FPerPlatformBool, bool, (EName)3>&)"
         );
         // Multi-dimensional arrays keep every dimension (real libUE4.so).
         assert_eq!(

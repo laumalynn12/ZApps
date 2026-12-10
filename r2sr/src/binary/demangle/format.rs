@@ -82,16 +82,10 @@ pub(super) fn last_name_component(s: &str) -> &str {
     base.rsplit("::").next().unwrap_or(base)
 }
 
-/// Join a template name and its `<...>` arguments, inserting a space when
-/// the name ends with `<` so an operator like `<<` does not run into the
-/// argument bracket (`operator<< <int>`, but `operator>><int>` and
-/// `operator<=<int>` take no space).
+/// Join a template name and its `<...>` arguments. llvm-cxxfilt glues
+/// them directly even for `operator<<` (`operator<<<char, ...>`).
 pub(super) fn join_template_args(name: &str, targs: &str) -> String {
-    if name.ends_with('<') {
-        format!("{name} {targs}")
-    } else {
-        format!("{name}{targs}")
-    }
+    format!("{name}{targs}")
 }
 
 /// Index of the `(` matching the final `)` of `s` (the parameter list of a

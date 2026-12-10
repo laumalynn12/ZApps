@@ -89,6 +89,13 @@ pub(super) struct Parser<'a, 'b> {
     /// and template-ids (reset to the template name after the arguments)
     /// update it; operators and substitutions do not.
     pub(super) last_name: Option<String>,
+    /// Base name for ctor/dtor components inside the innermost nested
+    /// name being parsed (llvm-cxxfilt model): reset at nested-name
+    /// entry, updated by source-name/substitution/template-id
+    /// components, left unchanged by operators. Distinguishes the
+    /// current nested name's prefix from names parsed in earlier
+    /// sibling template arguments.
+    pub(super) base_name: Option<String>,
 }
 
 /// What kind of substitution was parsed. Only `St` is a *prefix* (a
