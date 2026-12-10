@@ -482,7 +482,7 @@
         // Unnamed type as a nested-name component (real libUE4.so).
         assert_eq!(
             demangle_symbol("_ZN3gpg27TurnBasedMultiplayerManager24TurnBasedMatchesResponseUt_C2EOS2_"),
-            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::{unnamed type#1}::TurnBasedMatchesResponse({unnamed type#1}&&)"
+            "gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::'unnamed'::(gpg::TurnBasedMultiplayerManager::TurnBasedMatchesResponse::'unnamed'&&)"
         );
         // Constructor after a std substitution takes the substitution's last
         // component (real libUE4.so).
@@ -534,6 +534,12 @@
         assert_eq!(
             demangle_symbol("_ZNSt6__ndk127__insertion_sort_incompleteB8ne210000INS_17_ClassicAlgPolicyENS_6ranges4lessEPcEEbT1_S5_T0_"),
             "bool std::__ndk1::__insertion_sort_incomplete[abi:ne210000]<std::__ndk1::_ClassicAlgPolicy, std::__ndk1::ranges::less, char*>(char*, char*, std::__ndk1::ranges::less)"
+        );
+        // `T_` in a later SFINAE argument resolves to earlier siblings;
+        // the `Tn<enable_if<...>::type>` chunk contributes no argument.
+        assert_eq!(
+            demangle_symbol("_ZNSt6__ndk119__to_chars_integralB8ne210000ImTnNS_9enable_ifIXntsr9is_signedIT_EE5valueEiE4typeELi0EEENS_17__to_chars_resultEPcS6_S2_i"),
+            "std::__ndk1::__to_chars_result std::__ndk1::__to_chars_integral[abi:ne210000]<unsigned long, 0>(char*, char*, unsigned long, int)"
         );
         // Local name in a template function keeps the return type.
         assert_eq!(

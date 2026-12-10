@@ -383,7 +383,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             n.checked_add(2)?
         };
-        Some(format!("{{unnamed type#{disc}}}"))
+        // llvm-cxxfilt spelling: `'unnamed'` for the first, `'unnamed<N>'`
+        // (N = disc-1) for later ones (disc is 1-based here).
+        if disc == 1 {
+            Some("'unnamed'".to_string())
+        } else {
+            Some(format!("'unnamed{}'", disc - 1))
+        }
     }
 
     /// Lambda: `Ul <type>* E [<discriminator>]`, printed

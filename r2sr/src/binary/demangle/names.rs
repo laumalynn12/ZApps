@@ -442,12 +442,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                     if self.buf.get(self.pos + 1) == Some(&b'l') {
                         (self.parse_lambda()?, false, false, None)
                     } else if self.buf.get(self.pos + 1) == Some(&b't') {
-                        // An unnamed type pushes its bare form as a
-                        // substitution (`S2_` is `{unnamed type#1}`, not the
-                        // qualified prefix); it is never re-added.
+                        // The unnamed type's substitution candidate is the
+                        // qualified prefix including it (`S2_` refers to
+                        // `Outer::'unnamed'` in llvm-cxxfilt output).
                         let ut = self.parse_unnamed_type()?;
-                        self.push_sub(ut.clone());
-                        (ut, true, false, None)
+                        let mut acc = parts.clone();
+                        acc.push(ut.clone());
+                        self.push_sub(acc.join("::"));
+                        // Ctor/dtor of an unnamed type print with an empty
+                        // base name (`'unnamed'::(params)`, `'unnamed'::~()`).
+                        (ut, true, false, Some(String::new()))
                     } else {
                         return None;
                     }
