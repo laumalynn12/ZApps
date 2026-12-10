@@ -541,37 +541,10 @@
             demangle_symbol("_ZNSt6__ndk119__to_chars_integralB8ne210000ImTnNS_9enable_ifIXntsr9is_signedIT_EE5valueEiE4typeELi0EEENS_17__to_chars_resultEPcS6_S2_i"),
             "std::__ndk1::__to_chars_result std::__ndk1::__to_chars_integral[abi:ne210000]<unsigned long, 0>(char*, char*, unsigned long, int)"
         );
-        // Debug: report parse position for the two remaining ndk_cxx
-        // failures (removed once fixed).
-        use super::types::Parser;
-        for raw in [
-            "_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendB8ne210000IPKcTnNS_9enable_ifIXsr31__has_forward_iterator_categoryIT_EE5valueEiE4typeELi0EEERS5_SA_SA_",
-            "_ZZSt18make_exception_ptrB8ne210000INSt6__ndk112future_errorEESt13exception_ptrT_ENUlPvE_8__invokeES4_",
-        ] {
-            let mut scratch = super::DemangleScratch::default();
-            scratch.subs.clear();
-            let bytes = raw.as_bytes();
-            let mut p = Parser {
-                buf: bytes,
-                pos: 2,
-                subs: &mut scratch.subs,
-                depth: 0,
-                tpl_stack: Vec::new(),
-                last_name: None,
-                base_name: None,
-                args_frames: Vec::new(),
-            };
-            let r = p.parse_encoding();
-            eprintln!(
-                "DBG {} ok={} pos={} len={} rest={:?} result={:?}",
-                raw,
-                r.is_some(),
-                p.pos,
-                bytes.len(),
-                &raw[p.pos..],
-                r
-            );
-        }
+        assert_eq!(
+            demangle_symbol("_ZZSt18make_exception_ptrB8ne210000INSt6__ndk112future_errorEESt13exception_ptrT_ENUlPvE_8__invokeES4_"),
+            "std::exception_ptr std::make_exception_ptr[abi:ne210000]<std::__ndk1::future_error>(std::__ndk1::future_error)::'lambda'(void*)::__invoke(void*)"
+        );
         // Local name in a template function keeps the return type.
         assert_eq!(
             demangle_symbol("_ZZNSt6__ndk112_GLOBAL__N_14makeINS_7collateIcEEJjEEERT_DpT0_E3buf"),

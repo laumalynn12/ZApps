@@ -152,7 +152,12 @@ where
             );
         }
 
-        let term = self.build_term(blk, last_cmp.as_ref(), switch_index_expr);
+        let term = self.build_term(
+            blk,
+            last_cmp.as_ref(),
+            switch_index_expr,
+            fp_versions[0].map(|id| (id, 64)),
+        );
         (
             LiftedBlock {
                 id: blk.id,
@@ -203,7 +208,7 @@ where
                 });
             }
         }
-        let term = self.build_term(blk, None, None);
+        let term = self.build_term(blk, None, None, None);
         LiftedBlock {
             id: blk.id,
             start_va: blk.start_va,

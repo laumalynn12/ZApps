@@ -37,7 +37,12 @@ where
                 &mut fp_versions,
             );
         }
-        let term = self.build_term(blk, last_cmp.as_ref(), None);
+        let term = self.build_term(
+            blk,
+            last_cmp.as_ref(),
+            None,
+            fp_versions[0].map(|id| (id, 64)),
+        );
         (
             LiftedBlock {
                 id: blk.id,

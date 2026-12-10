@@ -10,6 +10,7 @@ where
         blk: &BasicBlock,
         last_cmp: Option<&CmpFlags>,
         switch_index: Option<Expr>,
+        fp0: Option<(u32, u8)>,
     ) -> BlockTerm {
         let last_va = blk.insns.last().map(|i| i.va).unwrap_or(blk.start_va);
         let succ_edge = |kind: CfgEdgeKind| {
@@ -27,6 +28,26 @@ where
                     Arch::Mips32 => Some(Expr::Reg { reg: 2, bits: 32 }),
                     Arch::Mips64 => Some(Expr::Reg { reg: 2, bits: 64 }),
                     _ => None,
+                };
+                // FP-returning functions hand the result back in the
+                // FP slot 0 register, not the GPR: when the return
+                // block never writes the GPR but defines the FP slot,
+                // the FP version is the return value.
+                let val = match fp0 {
+                    Some((id, fbits))
+                        if !blk.insns.iter().any(|i| match self.elf.arch {
+                            Arch::AArch64 => i.a64_regs_written & 1 != 0,
+                            Arch::Arm => i.arm_regs_written & 1 != 0,
+                            Arch::X86_64 | Arch::X86 => i.x86_regs_written & 1 != 0,
+                            Arch::Mips32 | Arch::Mips64 => {
+                                mips_reg_masks(i).1 & (1u32 << 2) != 0
+                            }
+                            _ => false,
+                        }) =>
+                    {
+                        Some(Expr::Var { id, bits: fbits })
+                    }
+                    _ => val,
                 };
                 BlockTerm::Return {
                     va: last_va,
