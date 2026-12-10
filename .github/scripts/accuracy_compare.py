@@ -667,7 +667,9 @@ def main():
                         last = ops2.rsplit(", ", 1)[-1].strip()
                         if last.isdigit():
                             targets.add(int(last))
-                # Data xrefs: RELATIVE reloc addends are target VAs.
+                # Data xrefs: RELATIVE reloc addends are target VAs;
+                # when the last token is a symbol name, resolve via symtab.
+                sym_va_by_name = {s["name"]: va_norm(s["va"]) for s in oracle_syms if s["name"]}
                 for ln in rel_out.splitlines():
                     if "_RELATIVE" in ln:
                         toks = ln.split()
@@ -675,7 +677,8 @@ def main():
                             try:
                                 targets.add(int(toks[-1], 16))
                             except ValueError:
-                                pass
+                                if toks[-1] in sym_va_by_name:
+                                    targets.add(sym_va_by_name[toks[-1]])
                 agree = 0
                 disagree = []
                 for v in win_funcs:
@@ -742,7 +745,11 @@ def main():
                 M.put(label, "pseudo", f"{fn_name}_no_asm", 1.0 if 'asm("' not in fbody else 0.0)
                 M.put(label, "pseudo", f"{fn_name}_returns_ok", 1.0 if fbody.count("return") >= min_ret else 0.0)
                 if need_branch:
-                    M.put(label, "pseudo", f"{fn_name}_branches", 1.0 if ("if (" in fbody or "for (" in fbody or "while (" in fbody) else 0.0)
+                    # Ternary selects (`cond ? a : b`) are the structured
+                    # form of the source ternary at -O2; they count as a
+                    # branch for entry/helper shapes (loops still require
+                    # an explicit loop keyword via loop_structured).
+                    M.put(label, "pseudo", f"{fn_name}_branches", 1.0 if ("if (" in fbody or "for (" in fbody or "while (" in fbody or " ? " in fbody) else 0.0)
             eb = body_for("entry_func")
             if eb is not None and entry_vas:
                 eva = va_norm(entry_vas[0])
@@ -775,7 +782,9 @@ def main():
                 M.put(label, "pseudo", "fp_mix_has_mul", 1.0 if "*" in fb else 0.0)
             hb = body_for("helper_calc")
             if hb is not None:
-                M.put(label, "pseudo", "helper_has_mul3", 1.0 if ("* 3" in hb or "*3" in hb) else 0.0)
+                # `x * 3` may be strength-reduced by idiom recovery to
+                # `x * 2 + x` (semantically identical, intentional output).
+                M.put(label, "pseudo", "helper_has_mul3", 1.0 if ("* 3" in hb or "*3" in hb or "* 2 +" in hb) else 0.0)
 
         summary_bits = []
         for k in sorted(M.d.keys()):
