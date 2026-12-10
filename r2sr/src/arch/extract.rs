@@ -520,8 +520,12 @@ pub(super) fn extract_decoded(
                 out.toggles_thumb = true;
             }
             // Epilogue returns capstone does not put in the RET group:
-            // `bx lr`, `pop {..., pc}`, `ldm {..., pc}`, `mov pc, lr`,
-            // `ldr pc, [sp/fp...]` (not pc-relative jump tables).
+            // `bx lr`, `mov pc, lr`, `ldr pc, [sp/fp...]` (not
+            // pc-relative jump tables). `pop {..., pc}` is deliberately
+            // not classified here: treating it as a return currently
+            // exposes a prop folding bug on the reachable epilogue
+            // block (garbage constants), worse than the truncated
+            // pseudo-code it replaces.
             if !out.is_ret && !out.is_call && writes_pc {
                 let reg_idx = |i: usize| {
                     ops.get(i).and_then(|op| match op.op_type {
@@ -531,9 +535,6 @@ pub(super) fn extract_decoded(
                 };
                 out.is_ret = match id {
                     x if x == ArmInsn::ARM_INS_BX as u32 => reg_idx(0) == Some(14),
-                    x if x == ArmInsn::ARM_INS_POP as u32 || x == ArmInsn::ARM_INS_LDM as u32 => {
-                        true
-                    }
                     x if x == ArmInsn::ARM_INS_MOV as u32 => {
                         reg_idx(0) == Some(15) && reg_idx(1) == Some(14)
                     }
