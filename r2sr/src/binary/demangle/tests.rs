@@ -543,6 +543,7 @@
         );
         // Debug: report parse position for the two remaining ndk_cxx
         // failures (removed once fixed).
+        use super::types::{DemangleScratch, Parser};
         for raw in [
             "_ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendB8ne210000IPKcTnNS_9enable_ifIXsr31__has_forward_iterator_categoryIT_EE5valueEiE4typeELi0EEERS5_SA_SA_",
             "_ZZSt18make_exception_ptrB8ne210000INSt6__ndk112future_errorEESt13exception_ptrT_ENUlPvE_8__invokeES4_",
