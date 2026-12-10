@@ -2,6 +2,14 @@ use super::*;
 
 impl<'a, 'b> Parser<'a, 'b> {
     pub(super) fn parse_type(&mut self) -> Option<String> {
+        // SFINAE marker `Tn<type>`: transparent in type position.
+        if self.peek() == Some(b'T')
+            && self.buf.get(self.pos + 1) == Some(&b'n')
+            && self.buf.get(self.pos + 2) != Some(&b'_')
+        {
+            self.pos += 2;
+            return self.parse_type();
+        }
         if self.depth >= MAX_DEPTH {
             return None;
         }

@@ -33,6 +33,7 @@ where
                 &mut stmts,
                 &mut last_cmp,
                 &mut regs_read,
+                regs_written & !wr_mask,
                 &mut fp_versions,
             );
         }
@@ -58,6 +59,7 @@ where
         stmts: &mut Vec<Stmt>,
         last_cmp: &mut Option<CmpFlags>,
         regs_read: &mut u32,
+        regs_written_before: u32,
         fp_versions: &mut [Option<u32>; 32],
     ) {
         let is64 = self.elf.is_64;
@@ -81,7 +83,17 @@ where
             return;
         }
         if insn.is_call {
-            let (tva, tname, args) = self.resolve_call_info(insn);
+            let (tva, tname, mut args) = self.resolve_call_info(insn);
+            if args.is_empty() {
+                // No dataflow callsite args for MIPS: recover integer
+                // arguments from registers written earlier in the block
+                // ($a0..$a3); propagation substitutes their SSA values.
+                for r in 4..=7u8 {
+                    if regs_written_before & (1u32 << r) != 0 {
+                        args.push(Expr::Reg { reg: r, bits });
+                    }
+                }
+            }
             stmts.push(Stmt::Call {
                 va: insn.va,
                 ret_reg: Some(2),
@@ -304,7 +316,7 @@ where
                     return;
                 }
             }
-            "addiu" | "addi" | "ori" | "andi" | "xori" if ops.len() >= 3 => {
+            "addiu" | "addi" | "daddiu" | "daddi" | "ori" | "andi" | "xori" if ops.len() >= 3 => {
                 if let (Some(dst), Some(src)) = (reg_of(ops[0]), expr_of(ops[1], regs_read)) {
                     if let Some(imm) = parse_mips_imm(ops[2]) {
                         if dst != REG_ZERO {
@@ -327,8 +339,8 @@ where
                     }
                 }
             }
-            "addu" | "add" | "subu" | "sub" | "and" | "or" | "xor" | "nor" | "slt" | "sltu"
-            | "mul" if ops.len() >= 3 =>
+            "addu" | "add" | "daddu" | "dsubu" | "subu" | "sub" | "and" | "or" | "xor" | "nor"
+            | "slt" | "sltu" | "mul" if ops.len() >= 3 =>
             {
                 if let (Some(dst), Some(a), Some(b)) = (
                     reg_of(ops[0]),
@@ -337,8 +349,8 @@ where
                 ) {
                     if dst != REG_ZERO {
                         let (op, ty_signed) = match mn.as_str() {
-                            "addu" | "add" => (BinOp::Add, true),
-                            "subu" | "sub" => (BinOp::Sub, true),
+                            "addu" | "add" | "daddu" => (BinOp::Add, true),
+                            "subu" | "sub" | "dsubu" => (BinOp::Sub, true),
                             "and" => (BinOp::And, false),
                             "or" => (BinOp::Or, false),
                             "xor" => (BinOp::Xor, false),
@@ -422,6 +434,37 @@ where
                             bits,
                             Expr::Binary(op, Box::new(a), Box::new(b)),
                             ValType::from_bits(bits, true),
+                        );
+                    }
+                    return;
+                }
+            }
+            "mtc1" | "mtc2" | "dmtc1" | "dmtc2" if ops.len() >= 2 => {
+                if let (Some(fd), Some(src)) = (
+                    parse_mips_fp_reg(ops[1]),
+                    expr_of(ops[0], regs_read),
+                ) {
+                    let ty = ValType::from_fp_width(if mn.starts_with('d') { 8 } else { 4 });
+                    stmts.push(Stmt::Assign {
+                        va: insn.va,
+                        dst: fp_write_lval(insn.va, fp_versions, fd, ty),
+                        src,
+                        ty,
+                    });
+                    return;
+                }
+            }
+            "mfc1" | "mfc2" | "dmfc1" | "dmfc2" if ops.len() >= 2 => {
+                if let (Some(dst), Some(fr)) = (reg_of(ops[0]), parse_mips_fp_reg(ops[1])) {
+                    if dst != REG_ZERO {
+                        let fb = if mn.starts_with('d') { 64 } else { 32 };
+                        push_assign_bits(
+                            stmts,
+                            insn.va,
+                            dst,
+                            bits,
+                            fp_read_expr(fp_versions, fr, fb),
+                            ValType::from_bits(bits, false),
                         );
                     }
                     return;

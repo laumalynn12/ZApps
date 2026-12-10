@@ -894,6 +894,11 @@ pub(super) fn extract_decoded(
             }
         }
         ArchDetail::MipsDetail(d) => {
+            // `jr $ra` is the return instruction (capstone does not put
+            // it in the RET group for MIPS).
+            if id == MipsInsn::MIPS_INS_JR as u32 && out.operands.trim() == "$ra" {
+                out.is_ret = true;
+            }
             if !out.is_call {
                 out.is_call = id == MipsInsn::MIPS_INS_JAL as u32
                     || id == MipsInsn::MIPS_INS_JALR as u32

@@ -26,7 +26,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // to the caller.
                     if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                         let tail = self.read_source_name()?;
-                        let full = format!("{prefix}::{tail}");
+                        let tags = self.parse_abi_tags()?;
+                        let full = format!("{prefix}::{tail}{tags}");
                         if self.peek() == Some(b'I') {
                             // Template-id: the compound template name is a
                             // candidate (`St6vectorIiE` -> `S_` is
@@ -51,7 +52,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                         });
                     }
                     if let Some(op) = self.try_parse_operator_or_cv() {
-                        let full = format!("{prefix}::{op}");
+                        let tags = self.parse_abi_tags()?;
+                        let full = format!("{prefix}::{op}{tags}");
                         if self.peek() == Some(b'I') {
                             // Template-id: `std::operator<< <int>`. The
                             // compound template name is a candidate, like
@@ -587,6 +589,16 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// Parse one template argument; a `J` pack expands to several strings.
     pub(super) fn parse_one_template_arg(&mut self) -> Option<Vec<String>> {
         match self.peek()? {
+            // SFINAE marker (`Tn<enable_if<...>::type>`): contributes no
+            // template argument in llvm-cxxfilt output.
+            b'T'
+                if self.buf.get(self.pos + 1) == Some(&b'n')
+                    && self.buf.get(self.pos + 2) != Some(&b'_') =>
+            {
+                self.pos += 2;
+                self.parse_type()?;
+                Some(Vec::new())
+            }
             b'L' => Some(vec![self.parse_literal()?]),
             b'X' => {
                 self.pos += 1;
@@ -651,7 +663,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// name, its bare-function-type parameters (return type dropped),
     /// whether the name was a nested name (`N...E`), and whether it was a
     /// bare substitution.
-    pub(super) fn parse_address_literal(&mut self) -> Option<(String, Vec<String>, bool, bool)> {
+    pub(super) fn parse_address_literal(
+        &mut self,
+    ) -> Option<(String, Vec<String>, bool, bool, bool)> {
         if self.take()? != b'L' {
             return None;
         }
@@ -661,13 +675,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         let saved_scope = self.tpl_stack.len();
         let is_nested = self.peek() == Some(b'N');
         let name = self.parse_name(true)?;
+        let before_bare = self.pos;
         let (_, params, _) =
             self.parse_bare_function_type(name.fn_is_template, name.fn_is_template)?;
+        let had_params = self.pos > before_bare;
         self.tpl_stack.truncate(saved_scope);
         if self.take()? != b'E' {
             return None;
         }
-        Some((name.text, params, is_nested, name.is_bare_sub))
+        Some((name.text, params, is_nested, name.is_bare_sub, had_params))
     }
 
     /// Parse a literal template argument / literal expression (`L...E`),
@@ -683,7 +699,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             // template argument and prints the name only (parameters
             // dropped); a plain name keeps them (`_Z1fIL_Z1gPiEEvv` ->
             // `g(int*)`, DelegateTask-style `...::instance` bare).
-            let (name, params, is_nested, _) = self.parse_address_literal()?;
+            let (name, params, is_nested, _, _) = self.parse_address_literal()?;
             if is_nested {
                 return Some(name);
             }

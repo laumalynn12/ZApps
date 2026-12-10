@@ -23,7 +23,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // `name(params)` form, for nested names too
                     // (`_Z1fIXL_ZN1A1gEPiEEEvv` -> `A::g(int*)`). The
                     // `ad` case is handled by the unary `ad` branch below.
-                    let (name, params, _, _) = self.parse_address_literal()?;
+                    let (name, params, _, _, _) = self.parse_address_literal()?;
                     Some((format!("{}({})", name, params.join(", ")), ExprKind::Other))
                 } else {
                     Some((self.parse_literal()?, ExprKind::Literal))
@@ -77,7 +77,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     && self.buf.get(self.pos + 4) == Some(&b'Z')
                 {
                     self.pos += 2;
-                    let (name, params, _is_nested, is_bare_sub) = self.parse_address_literal()?;
+                    let (name, params, _is_nested, is_bare_sub, had_params) =
+                        self.parse_address_literal()?;
                     // `c++filt` rejects `ad` + `L_Z` with a bare-substitution
                     // name that has parameters
                     // (`_ZN1A1fIXadL_ZS0_PiEEEvv` fails).
@@ -85,7 +86,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                         return None;
                     }
                     let formatted = if params.is_empty() {
-                        format!("&{name}")
+                        if had_params {
+                            format!("&{name}()")
+                        } else {
+                            format!("&{name}")
+                        }
                     } else {
                         format!("&{}({})", name, params.join(", "))
                     };
